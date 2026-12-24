@@ -3,6 +3,7 @@
 namespace registered_callbacks {
 
 enum perfcontrol_event { CONTEXT_SWITCH, QUANTUM_EXPIRY, THREAD_GROUP_UPDATE, PERFCONTROL_ATTR_UPDATE };
+enum cluster_type_t { CLUSTER_TYPE_SMP = 0, CLUSTER_TYPE_E = 1, CLUSTER_TYPE_P = 2 };
 enum {
     PERFCONTROL_CLASS_IDLE = 1,
     PERFCONTROL_CLASS_KERNEL = 2,
@@ -12,21 +13,80 @@ enum {
     PERFCONTROL_CLASS_NONUI = 6,
     PERFCONTROL_CLASS_UI = 7,
     PERFCONTROL_CLASS_ABOVEUI = 8,
+    PERFCONTROL_CLASS_USER_INITIATED = 9,
     SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5,
+    SCHED_PERFCONTROL_CALLBACKS_VERSION_6 = 6,
 };
-struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; uint64_t scheduling_latency_at_same_basepri = 0; };
+struct thread_group_data {
+    uint64_t thread_group_id;
+    void *thread_group_data;
+    uint32_t thread_group_size;
+    uint32_t thread_group_flags;
+};
+using thread_group_data_t = thread_group_data *;
+struct perfcontrol_thread_data {
+    int perfctl_class;
+    void *perfctl_state;
+    uint64_t scheduling_latency_at_same_basepri = 0;
+    void *thread_group_data = nullptr;
+};
 struct perfcontrol_cpu_counters {};
 struct sched_perfcontrol_callbacks {
     unsigned version;
+    void (*thread_group_init)(thread_group_data_t);
+    void (*thread_group_deinit)(thread_group_data_t);
+    void (*thread_group_flags_update)(thread_group_data_t);
     void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *,
                 perfcontrol_thread_data *, perfcontrol_cpu_counters *, uint64_t *);
     void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *, uint64_t *);
 };
+struct MockTg {
+    uint64_t machineData = 0;
+    uint64_t id = 0;
+    uint32_t flags = 0;
+    cluster_type_t rec = CLUSTER_TYPE_SMP;
+    unsigned recCalls = 0;
+    thread_group_data descriptor() { return {id, &machineData, sizeof(machineData), flags}; }
+};
+constexpr unsigned kMaxMockTgs = 16;
+MockTg *registeredMockTgs[kMaxMockTgs]{};
+unsigned registeredMockTgCount = 0;
+void sched_perfcontrol_thread_group_recommend(void *data, cluster_type_t recommendation)
+{
+    for (unsigned i = 0; i < registeredMockTgCount; ++i) {
+        if (registeredMockTgs[i] && &registeredMockTgs[i]->machineData == data) {
+            registeredMockTgs[i]->rec = recommendation;
+            ++registeredMockTgs[i]->recCalls;
+            return;
+        }
+    }
+    CHECK(false);
+}
 sched_perfcontrol_callbacks installed{};
 [[maybe_unused]] void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *table, unsigned bytes)
 {
     CHECK(bytes == (table ? sizeof(governor::ThreadLoad) : 0));
-    installed = table ? *table : sched_perfcontrol_callbacks{};
+    if (table) {
+        installed = *table;
+        if (installed.thread_group_init) {
+            for (unsigned i = 0; i < registeredMockTgCount; ++i) {
+                if (registeredMockTgs[i]) {
+                    auto d = registeredMockTgs[i]->descriptor();
+                    installed.thread_group_init(&d);
+                }
+            }
+        }
+    } else {
+        if (installed.thread_group_deinit) {
+            for (unsigned i = 0; i < registeredMockTgCount; ++i) {
+                if (registeredMockTgs[i]) {
+                    auto d = registeredMockTgs[i]->descriptor();
+                    installed.thread_group_deinit(&d);
+                }
+            }
+        }
+        installed = sched_perfcontrol_callbacks{};
+    }
 }
 struct IOSimpleLock { bool held = false; unsigned misses = 0; };
 using IOInterruptState = bool;
@@ -95,6 +155,7 @@ void IOSleep(unsigned)
     std::lock_guard<std::mutex> callback(remoteCpu->callback);
 }
 int cpuMode = 2;
+int allClusters = 0;
 uint32_t memoryPeak[2];
 
 #include "../SchedulerCallbacks.inc"
@@ -147,7 +208,10 @@ struct Sm8750Thermal : IOService {
         schedState.sched[1].maxLevel = 15;
         schedState.fastSwitchReady = 1;
         schedState.inputBoostDurationAbs = uint64_t(governor::kInputBoostDurationMs) * 1000ULL;
-        tracker.halfLife = 32000;
+        schedState.ticksPerMs = 1000ULL;
+        clusterPolicy.reset();
+        tracker.halfLife = uint64_t(governor::kPeltHalfLifeMs) * 1000ULL;
+        tracker.primePeakHoldAbs = uint64_t(governor::kPrimePeakHoldMs) * 1000ULL;
         tracker.base = mach_absolute_time();
         return true;
     }
@@ -158,10 +222,16 @@ struct Sm8750Thermal : IOService {
 struct TestDomain : Sm8750Thermal {
     TestDomain() {
         clockNow = 0;
+        allClusters = 0;
+        registeredMockTgCount = 0;
         CHECK(start(nullptr));
-        CHECK(installed.version == SCHED_PERFCONTROL_CALLBACKS_VERSION_5 && installed.csw && installed.state_update);
+        CHECK(installed.version == SCHED_PERFCONTROL_CALLBACKS_VERSION_6 && installed.csw && installed.state_update &&
+              installed.thread_group_init && installed.thread_group_deinit && installed.thread_group_flags_update);
     }
-    ~TestDomain() { unregisterPerfcontrol(); }
+    ~TestDomain() {
+        unregisterPerfcontrol();
+        registeredMockTgCount = 0;
+    }
 };
 
 void testRegisteredQuantum()
@@ -264,31 +334,28 @@ void testInputBoost()
 {
     TestDomain hw;
     const auto &perf = schedState.domains[0];
-    const auto &prime = schedState.domains[1];
     const unsigned wantPerf = scmi::slowestAtLeast(perf, governor::kInputBoostFloorPerfKhz);
-    const unsigned wantPrime = scmi::slowestAtLeast(prime, governor::kInputBoostFloorPrimeKhz);
     CHECK(wantPerf > 0 && perf.levels[wantPerf].khz == governor::kInputBoostFloorPerfKhz);
-    CHECK(wantPrime > 0 && prime.levels[wantPrime].khz == governor::kInputBoostFloorPrimeKhz);
+    CHECK(governor::kInputBoostFloorPrimeKhz == 0u);
 
-    // Idle domains immediately jump to per-domain input boost floors on touch/keyboard event.
+    // Touch/keyboard events boost the 6-core Perf cluster only; Prime stays untouched in idle/CPC.
     clockNow = 500000;
     boostInputNow();
-    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
-    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 1);
-    CHECK(memoryPeak[0] == 3187 * 4000 && memoryPeak[1] == 3686 * 4000);
+    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == 0u);
+    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 0 && schedState.inputBoosts == 1);
+    CHECK(memoryPeak[0] == 3187 * 4000);
     CHECK(tracker.inputBoostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
-    CHECK(tracker.inputBoostFloorKhz(1, clockNow) == governor::kInputBoostFloorPrimeKhz);
+    CHECK(tracker.inputBoostFloorKhz(1, clockNow) == 0u);
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], 0, 0) == governor::kInputBoostFloorPerfKhz);
-    CHECK(tracker.domainDemandKhz(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], 0, 1) ==
-          governor::kInputBoostFloorPrimeKhz);
+    CHECK(tracker.domainDemandKhz(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], 0, 1) == 0u);
 
-    // Continuous drag extends the 200 ms deadline without issuing redundant MMIO writes.
+    // Continuous drag extends the 120 ms deadline without issuing redundant MMIO writes.
     clockNow += 50000;
     boostInputNow();
-    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 2);
-    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 199999) == governor::kInputBoostFloorPerfKhz);
-    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 200000) == 0u);
-    CHECK(tracker.inputBoostFloorKhz(1, clockNow + 200000) == 0u);
+    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 0 && schedState.inputBoosts == 2);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 119999) == governor::kInputBoostFloorPerfKhz);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 120000) == 0u);
+    CHECK(tracker.inputBoostFloorKhz(1, clockNow + 120000) == 0u);
 
     // Thermal ceiling strictly caps input boost.
     schedState.sched[0].maxLevel = 3;
@@ -458,6 +525,104 @@ void testEstimateFallsPerSleepNotPerPreemption()
     heavyT.scheduling_latency_at_same_basepri = 10;   // woken 10 us ago
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
     CHECK(heavy.fiEst == est - ((est - left) >> 2));
+}
+
+void testThreadGroupDynamicPlacement()
+{
+    MockTg tgApp{0, 100, cluster::kTgFlagApplication, CLUSTER_TYPE_SMP, 0};
+    MockTg tgCrit{0, 101, cluster::kTgFlagCritical, CLUSTER_TYPE_SMP, 0};
+    MockTg tgBg{0, cluster::kTgIdBackground, 0, CLUSTER_TYPE_SMP, 0};
+    MockTg tgGame{0, 102, cluster::kTgFlagGameMode, CLUSTER_TYPE_SMP, 0};
+
+    // Register existing TGs before start() to verify thread_group_resync(TRUE) initializes all to E.
+    Sm8750Thermal hw;
+    clockNow = 100000;
+    allClusters = 0;
+    registeredMockTgs[0] = &tgApp;
+    registeredMockTgs[1] = &tgCrit;
+    registeredMockTgs[2] = &tgBg;
+    registeredMockTgs[3] = &tgGame;
+    registeredMockTgCount = 4;
+    CHECK(hw.start(nullptr));
+    CHECK(tgApp.rec == CLUSTER_TYPE_E && tgCrit.rec == CLUSTER_TYPE_E &&
+          tgBg.rec == CLUSTER_TYPE_E && tgGame.rec == CLUSTER_TYPE_E);
+
+    // 1. Heavy background TG stays pinned to E even at 100% utilisation.
+    schedState.curKhz[0] = kPerfOpps[15];
+    governor::ThreadLoad bgLoad{clockNow, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, 0};
+    perfcontrol_thread_data bgT{PERFCONTROL_CLASS_NONUI, &bgLoad, 0, &tgBg.machineData};
+    for (unsigned i = 0; i < 6; ++i) {
+        clockNow += 10000;
+        installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &bgT, nullptr);
+    }
+    CHECK(tgBg.rec == CLUSTER_TYPE_E);
+
+    // 2. Uninterrupted heavy App thread on Perf promotes E -> P via QUANTUM_EXPIRY (~20 ms) and cools back to E.
+    governor::ThreadLoad appLoad{clockNow, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, 0};
+    perfcontrol_thread_data appT{PERFCONTROL_CLASS_NONUI, &appLoad, 0, &tgApp.machineData};
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr, 0, nullptr};
+    // First quantum (10 ms): dwell = 10 ms < 16 ms -> stays on E.
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &appT, nullptr, nullptr);
+    clockNow += 10000;
+    installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &appT, nullptr);
+    CHECK(tgApp.rec == CLUSTER_TYPE_E);
+    // Second quantum (+10 ms -> dwell = 20 ms >= 16 ms): promotes to Prime!
+    clockNow += 10000;
+    installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &appT, nullptr);
+    CHECK(tgApp.rec == CLUSTER_TYPE_P && clusterPolicy.upMigrations == 1u);
+
+    // Low-load phase: stays on P briefly, then demotes back to E after 48 ms below 45%.
+    appLoad.util = governor::kUtilOne / 8;
+    appLoad.fiUtil = governor::kUtilOne / 8;
+    appLoad.fiEst = governor::kUtilOne / 8;
+    for (unsigned i = 0; i < 10; ++i) {
+        clockNow += 12000;
+        appLoad.stamp = clockNow;
+        installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &appT, nullptr, nullptr);
+    }
+    CHECK(tgApp.rec == CLUSTER_TYPE_E && clusterPolicy.downMigrations == 1u);
+
+    // 3. Critical (WindowServer) promotes immediately when scheduling latency >= 2 ms.
+    governor::ThreadLoad wsLoad{clockNow, governor::kUtilOne / 2, governor::kUtilOne / 2, governor::kUtilOne / 2, 0};
+    perfcontrol_thread_data wsT{PERFCONTROL_CLASS_UI, &wsLoad, 2500, &tgCrit.machineData};
+    clockNow += 5000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &wsT, nullptr, nullptr);
+    CHECK(tgCrit.rec == CLUSTER_TYPE_P);
+
+    // 4. Game mode promotes rapidly at 50% util (>= 8 ms), and flags_update adding EFFICIENT demotes it to E.
+    governor::ThreadLoad gameLoad{clockNow, governor::kUtilOne / 2, governor::kUtilOne / 2, governor::kUtilOne / 2, 0};
+    perfcontrol_thread_data gameT{PERFCONTROL_CLASS_USER_INITIATED, &gameLoad, 0, &tgGame.machineData};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &gameT, nullptr, nullptr);
+    clockNow += 10000;
+    installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &gameT, nullptr);
+    CHECK(tgGame.rec == CLUSTER_TYPE_P);
+    tgGame.flags = cluster::kTgFlagEfficient;
+    auto desc = tgGame.descriptor();
+    installed.thread_group_flags_update(&desc);
+    CHECK(tgGame.rec == CLUSTER_TYPE_E);
+
+    // 5. Low Power Mode immediately demotes non-critical P-group back to E while letting stalled Critical survive.
+    appLoad.util = governor::kUtilOne;
+    appLoad.fiUtil = governor::kUtilOne;
+    appLoad.fiEst = governor::kUtilOne;
+    for (unsigned i = 0; i < 3; ++i) {
+        clockNow += 10000;
+        appLoad.stamp = clockNow;
+        installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &appT, nullptr, nullptr);
+    }
+    CHECK(tgApp.rec == CLUSTER_TYPE_P);
+    __atomic_store_n(&schedState.primePolicy, uint8_t(cluster::PrimePolicy::LowPower), __ATOMIC_RELEASE);
+    clockNow += 10000;
+    installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &appT, nullptr);
+    CHECK(tgApp.rec == CLUSTER_TYPE_E);
+
+    // 6. Unregister triggers thread_group_resync(FALSE) -> tgDeinit restores CLUSTER_TYPE_SMP on all groups.
+    unregisterPerfcontrol();
+    CHECK(tgApp.rec == CLUSTER_TYPE_SMP && tgCrit.rec == CLUSTER_TYPE_SMP &&
+          tgBg.rec == CLUSTER_TYPE_SMP && tgGame.rec == CLUSTER_TYPE_SMP);
+    CHECK(tgApp.machineData == 0ULL && tgCrit.machineData == 0ULL &&
+          tgBg.machineData == 0ULL && tgGame.machineData == 0ULL);
+    registeredMockTgCount = 0;
 }
 
 }  // namespace registered_callbacks

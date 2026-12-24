@@ -91,7 +91,8 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
   }
   uint32_t level[2] = {policy == Policy::max ? 15u : 0u, policy == Policy::max ? 15u : 0u};
   governor::Tracker tracker;
-  tracker.halfLife = 32000 * kTicksPerUs;
+  tracker.halfLife = uint64_t(governor::kPeltHalfLifeMs) * 1000 * kTicksPerUs;
+  tracker.primePeakHoldAbs = uint64_t(governor::kPrimePeakHoldMs) * 1000 * kTicksPerUs;
   tracker.base = 0;
   int running[kCores];
   for (auto &r : running) r = -1;
@@ -165,7 +166,7 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
       if (on) { on->core = int(c); on->last = int(c); }
       running[c] = next[c];
       if (policy == Policy::task && sched[d].shouldUpdate(now)) {
-        const uint32_t reqKhz = tracker.domainDemandKhz(domainMask[d], now, curKhz, maxKhz);
+        const uint32_t reqKhz = tracker.domainDemandKhz(domainMask[d], now, curKhz, maxKhz, 0, d);
         const unsigned target = scmi::slowestAtLeast(dom[d], reqKhz);
         switchLevel(d, now, target);
       }
@@ -197,7 +198,7 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
       } else if (policy == Policy::task) {
         // 100 ms fallback handles quiescent idle decay when no csw arrives.
         const uint32_t curKhz = dom[d].levels[level[d]].khz;
-        const uint32_t reqKhz = tracker.domainDemandKhz(domainMask[d], now, curKhz, dom[d].levels[15].khz);
+        const uint32_t reqKhz = tracker.domainDemandKhz(domainMask[d], now, curKhz, dom[d].levels[15].khz, 0, d);
         const unsigned liveTarget = scmi::slowestAtLeast(dom[d], reqKhz);
         switchLevel(d, now, liveTarget);
       }
@@ -446,8 +447,10 @@ int main()
     for (unsigned k = 42; k < 59; ++k) back &= l[k] <= 2;
     check(back, "schedutil: back in the lowest three levels within three samples after each burst");
     unsigned coreRise = 0, taskRise = 0;
-    for (unsigned k = 19; k < 23; ++k) { coreRise += r.core.levels[1][k]; taskRise += l[k]; }
-    check(taskRise >= coreRise, "schedutil: rises no later than the core estimator");
+    // Samples 19..21 cover [2000, 2200] ms while the 300 ms burst is active (at 2300 ms it has stopped).
+    for (unsigned k = 19; k < 22; ++k) { coreRise += r.core.levels[1][k]; taskRise += l[k]; }
+    check(taskRise >= coreRise && r.task.mcyclesPerSec[0] > r.core.mcyclesPerSec[0],
+          "schedutil: rises no later than the core estimator");
   }
   {
     std::vector<Thread> threads = {periodic("half6", 31, {6}, kNone, 4, 2), periodic("half7", 31, {7}, kNone, 4, 2, 2)};

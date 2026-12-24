@@ -10,12 +10,13 @@
 // controller (sched_perfcontrol csw), with the thread's own controller state;
 // from those on-core intervals each thread keeps a utilisation that travels
 // with it, as Linux PELT does (kernel/sched/pelt.c): geometric decay with a
-// 32 ms half-life, running time adds, waiting and sleeping time decays.
+// 16 ms half-life, running time adds, waiting and sleeping time decays.
 // In addition, each core maintains decaying per-CPU runqueue busy utilisation
 // across multi-thread handoffs (effective_util = max(cpu_rq_util, thread_util))
 // so rapid WindowServer / Metal / worker context switches do not reset core
-// demand, plus a decaying ~1.69 GHz interactive activity floor subordinate to
-// Sm8750Thermal's thermal ceiling.
+// demand, plus a Perf-only decaying ~1.69 GHz interactive activity floor and
+// two-stage Prime peak gating (3.072 GHz hispeed before sustained 4.32 GHz)
+// strictly subordinate to Sm8750Thermal's thermal ceiling.
 #pragma once
 #include <stdint.h>
 #include "Scmi.h"
@@ -24,23 +25,24 @@ namespace sm8750thermal::governor {
 
 constexpr unsigned kFracBits = 30;
 constexpr uint64_t kOneFrac = uint64_t(1) << kFracBits;
+constexpr unsigned kPeltHalfLifeMs = 16;  // WALT-like burst response and half the post-burst OPP tail
 constexpr uint32_t kUtilOne = 1u << 20;   // thread utilisation 1.0
+constexpr uint32_t kInitUtil = kUtilOne / 4;  // 25% initial util avoids short GCD/XPC clock spikes
 constexpr uint32_t kSlotOne = 1u << 10;   // per-core snapshot 1.0
 
-// Interactive burst activity floor (~1.69 GHz Oryon Prime OPP 3 / 1.79 GHz Perf OPP 7),
-// decaying with halfLife/2 (16 ms) back to 384 MHz idle minimum and strictly subordinate to thermalCapKhz.
+// Interactive burst activity floor (~1.69 GHz Perf OPP 7), applied to the 6-core Perf cluster (domain 0)
+// only and decaying with halfLife/4 back to 384 MHz idle minimum; strictly subordinate to thermalCapKhz.
 constexpr uint32_t kInteractiveFloorKhz = 1689600;
 constexpr uint32_t kInteractiveThreshold = 512;
 constexpr uint32_t kInteractiveMax = 1024;
 constexpr uint32_t kHandoffBoost = 384;
 constexpr uint32_t kRapidWakeBoost = 256;
-// Per-domain touch/keyboard/trackpad input boost for 200 ms (Linux cpu-boost's window), strictly subordinate to
-// thermalCapKhz via effectiveTargetKhz. Every touch frame renews it, so it holds both clusters through a whole gesture:
-// the lowest OPPs at or above 2.4 GHz, where the firmware's energy model prices a unit of work 25 % (Perf) and 41 %
-// (Prime) below 3.072 / 3.8016 GHz; demand above it still raises the clock.
-constexpr uint32_t kInputBoostFloorPerfKhz = 2400000;
-constexpr uint32_t kInputBoostFloorPrimeKhz = 2438400;
-constexpr uint32_t kInputBoostDurationMs = 200;
+// Touch/keyboard/trackpad input boost on the 6-core Perf cluster only (1.9968 GHz, OPP 8, 120 ms),
+// strictly subordinate to thermalCapKhz via effectiveTargetKhz. Prime stays at 0 so routine gestures
+// never wake or pin the 2-core Prime cluster; heavy UI/compositor work promotes via ClusterPolicy.
+constexpr uint32_t kInputBoostFloorPerfKhz = 1996800;
+constexpr uint32_t kInputBoostFloorPrimeKhz = 0;
+constexpr uint32_t kInputBoostDurationMs = 120;
 
 constexpr uint32_t inputBoostTargetKhz(unsigned domain)
 {
@@ -126,11 +128,12 @@ inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
 
 // Kept in the thread's perfcontrol state (<= 64 B); only the core switching the thread touches it.
 struct ThreadLoad {
-  uint64_t stamp;    // last update; 0 before the first switch seen
-  uint32_t util;     // wall-clock PELT, kUtilOne = always running
-  uint32_t fiUtil;   // frequency-invariant PELT (kernel/sched/pelt.c), kUtilOne = 100% at max OPP
-  uint32_t fiEst;    // UTIL_EST EWMA of fiUtil (kernel/sched/fair.c util_est_update)
+  uint64_t stamp;          // last update; 0 before the first switch seen
+  uint32_t util;           // wall-clock PELT, kUtilOne = always running
+  uint32_t fiUtil;         // frequency-invariant PELT (kernel/sched/pelt.c), kUtilOne = 100% at max OPP
+  uint32_t fiEst;          // UTIL_EST EWMA of fiUtil (kernel/sched/fair.c util_est_update)
   uint32_t pad;
+  uint64_t highLoadSince = 0;  // timestamp when this thread began sustained heavy load (0 = inactive)
 };
 
 // One core. slot/fiSlot = (stamp - base) << 12 | running << 11 | utilisation in kSlotOne units.
@@ -138,6 +141,8 @@ struct CoreLoad {
   uint64_t slot;
   uint64_t fiSlot;
   uint64_t burstSlot;      // (stamp - base) << 12 | floorEligible << 11 | interactive burst score (0..1024)
+  uint64_t highLoadSince;  // atomic timestamp when sustained heavy load began (follows task or rq; 0 = inactive)
+  uint64_t rqHighSince;    // single-writer (core csw): sustained heavy runqueue busy start
   uint64_t rqStamp;        // single-writer (core csw): last runqueue busy update
   uint64_t lastIdleStamp;  // single-writer (core csw): timestamp when core entered idle
   uint32_t rqUtil;         // single-writer (core csw): decaying per-CPU busy wall util (kUtilOne)
@@ -146,13 +151,24 @@ struct CoreLoad {
   bool rqRunning;          // single-writer (core csw): whether a non-idle thread was running
 };
 
-constexpr unsigned kTargetPermille = 800, kBoostPermille = 900;
+constexpr unsigned kTargetPermille = 800;       // Perf cluster: 25% headroom
+constexpr unsigned kPrimeTargetPermille = 850;  // Prime cluster: ~17.6% headroom for tighter efficiency
+constexpr unsigned kBoostPermille = 900;        // saturation jump threshold
+// Two-stage Prime peak gate: short bursts cap at 3.072 GHz (OPP 10, below the >3 GHz voltage wall)
+// until sustained heavy load persists for kPrimePeakHoldMs (32 ms), then unlock 3.32-4.32 GHz.
+constexpr unsigned kPrimeHighWallPermille = 850;
+constexpr unsigned kPrimeClearWallPermille = 700;
+constexpr unsigned kPrimePeakHoldMs = 32;
+constexpr uint32_t kPrimeHispeedKhz = 3072000;
+// Perf frequency threshold indicating heavy cluster saturation for multi-core spillover to Prime.
+constexpr uint32_t kPerfSpillBusyKhz = 2745600;
 
 class Tracker {
  public:
   static constexpr unsigned kCores = 64;
-  uint64_t halfLife = 0;   // timestamp units
-  uint64_t base = 0;       // a timestamp before the first switch
+  uint64_t halfLife = 0;          // timestamp units
+  uint64_t primePeakHoldAbs = 0;  // timestamp units (0 defaults to 2 * halfLife)
+  uint64_t base = 0;              // a timestamp before the first switch
   uint64_t inputBoostUntilAbs = 0;
   CoreLoad cores[kCores]{};
 
@@ -198,6 +214,11 @@ class Tracker {
     core.rqRunning = (on != nullptr);
     const uint32_t rqWallSlot = core.rqUtil >> 10;
     const uint32_t rqFiSlot = core.rqFiUtil >> 10;
+    if (rqWallSlot * 1000u >= kPrimeHighWallPermille * kSlotOne) {
+      if (!core.rqHighSince) core.rqHighSince = now;
+    } else if (rqWallSlot * 1000u < kPrimeClearWallPermille * kSlotOne) {
+      core.rqHighSince = 0;
+    }
 
     uint32_t leftWall = 0, leftFi = 0;
     if (off) {
@@ -210,6 +231,11 @@ class Tracker {
       if (off->fiUtil > off->fiEst) off->fiEst = off->fiUtil;
       leftWall = off->util >> 10;
       leftFi = off->fiUtil >> 10;
+      if (leftWall * 1000u >= kPrimeHighWallPermille * kSlotOne) {
+        if (!off->highLoadSince) off->highLoadSince = now;
+      } else if (leftWall * 1000u < kPrimeClearWallPermille * kSlotOne) {
+        off->highLoadSince = 0;
+      }
       const uint32_t peakWall = leftWall > rqWallSlot ? leftWall : rqWallSlot;
       uint32_t seen = __atomic_load_n(&core.peak, __ATOMIC_RELAXED);
       while (peakWall > seen &&
@@ -248,9 +274,8 @@ class Tracker {
     if (on) {
       core.lastIdleStamp = 0;
       if (!on->stamp) {
-        // Linux post_init_entity_util_avg (kernel/sched/fair.c): new thread starts at half capacity.
-        on->util = kUtilOne / 2;
-        on->fiUtil = kUtilOne / 2;
+        on->util = kInitUtil;
+        on->fiUtil = kInitUtil;
       } else if (now > on->stamp) {
         // The estimate follows a lower load once per sleep, not per preemption (kernel/sched/fair.c dequeue_entity,
         // util_est_update): a thread runnable all the time it was off the core did not sleep.
@@ -270,11 +295,60 @@ class Tracker {
       const uint32_t effFi = idleFi > inFiSlot ? idleFi : inFiSlot;
       slot = since << 12 | 1u << 11 | effWall;
       fiSlot = since << 12 | 1u << 11 | effFi;
+      if (inWallSlot * 1000u >= kPrimeHighWallPermille * kSlotOne) {
+        if (!on->highLoadSince) on->highLoadSince = now;
+      } else if (inWallSlot * 1000u < kPrimeClearWallPermille * kSlotOne) {
+        on->highLoadSince = 0;
+      }
+      uint64_t highSince = on->highLoadSince;
+      if (core.rqHighSince && (!highSince || core.rqHighSince < highSince)) highSince = core.rqHighSince;
+      if (!highSince && effWall * 1000u >= kPrimeHighWallPermille * kSlotOne) highSince = now;
+      __atomic_store_n(&core.highLoadSince, highSince, __ATOMIC_RELAXED);
     } else {
       core.lastIdleStamp = now;
+      core.rqHighSince = 0;
+      __atomic_store_n(&core.highLoadSince, 0ULL, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&core.slot, slot, __ATOMIC_RELAXED);
     __atomic_store_n(&core.fiSlot, fiSlot, __ATOMIC_RELAXED);
+  }
+
+  // Called on QUANTUM_EXPIRY so an uninterrupted thread that crossed kPrimeHighWallPermille
+  // mid-run starts its sustained-load dwell timer without waiting for another context switch.
+  void noteQuantumRunning(unsigned cpu, uint64_t now)
+  {
+    if (cpu >= kCores) return;
+    CoreLoad &core = cores[cpu];
+    const uint64_t slot = __atomic_load_n(&core.slot, __ATOMIC_RELAXED);
+    if (!(slot >> 11 & 1)) return;
+    const uint64_t wStamp = base + (slot >> 12);
+    const uint32_t wUtil0 = uint32_t(slot & 2047);
+    const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
+    const uint32_t wall = grow(wUtil0, kSlotOne, wf);
+    if (wall * 1000u >= kPrimeHighWallPermille * kSlotOne) {
+      if (!__atomic_load_n(&core.highLoadSince, __ATOMIC_RELAXED))
+        __atomic_store_n(&core.highLoadSince, now, __ATOMIC_RELAXED);
+    }
+  }
+
+  // Non-destructive live frequency-invariant utilisation of `t` at `now`, in kSlotOne units (0..1024).
+  uint32_t liveThreadFiSlot(const ThreadLoad *t, uint64_t now, uint32_t curKhz, uint32_t maxKhz, bool running) const
+  {
+    if (!t) return 0u;
+    uint32_t fi = t->fiUtil;
+    if (t->stamp && now > t->stamp) {
+      const uint64_t f = remains(now - t->stamp, halfLife);
+      if (running) {
+        const uint32_t scale =
+            (maxKhz && curKhz) ? (curKhz >= maxKhz ? kUtilOne : uint32_t(uint64_t(kUtilOne) * curKhz / maxKhz))
+                               : kUtilOne;
+        fi = moveToward(fi, scale, f);
+      } else {
+        fi = fade(fi, f);
+      }
+    }
+    const uint32_t active = t->fiEst > fi ? t->fiEst : fi;
+    return active >> 10;
   }
 
   // The core's task demand at `now`, kSlotOne units; starts the next peak window.
@@ -292,22 +366,20 @@ class Tracker {
   }
 
   // Non-destructive per-core frequency request at `now` matching schedutil's max(util_avg, util_est)
-  // with 25% headroom (get_next_freq) and saturation jump.
-  uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz) const
+  // with per-domain headroom (25% Perf, ~17.6% Prime), saturation jump, and two-stage Prime peak gate.
+  uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz, unsigned domain = 0) const
   {
     if (cpu >= kCores || !maxKhz) return 0;
     const CoreLoad &core = cores[cpu];
     const uint64_t slot = __atomic_load_n(&core.slot, __ATOMIC_RELAXED);
     const uint64_t fiSlot = __atomic_load_n(&core.fiSlot, __ATOMIC_RELAXED);
 
+    const unsigned targetPermille = domain ? kPrimeTargetPermille : kTargetPermille;
     const uint64_t wStamp = base + (slot >> 12);
     const uint32_t wUtil0 = uint32_t(slot & 2047);
     const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
-    const uint32_t wall = (slot >> 11 & 1) ? grow(wUtil0, kSlotOne, wf) : fade(wUtil0, wf);
-    if (wall * 1000u >= kBoostPermille * kSlotOne) return maxKhz;
-
-    const uint32_t effCur = curKhz ? curKhz : maxKhz;
-    const uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
+    const bool running = (slot >> 11 & 1) != 0;
+    const uint32_t wall = running ? grow(wUtil0, kSlotOne, wf) : fade(wUtil0, wf);
 
     const uint64_t fStamp = base + (fiSlot >> 12);
     const uint32_t fUtil0 = uint32_t(fiSlot & 2047);
@@ -321,9 +393,31 @@ class Tracker {
     } else {
       fi = fade(fUtil0, ff);
     }
-    const uint32_t fiKhz = uint32_t(uint64_t(maxKhz) * fi * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
-    const uint32_t req = wallKhz > fiKhz ? wallKhz : fiKhz;
-    return req > maxKhz ? maxKhz : req;
+
+    uint32_t req = 0;
+    if (wall * 1000u >= kBoostPermille * kSlotOne) {
+      req = maxKhz;
+    } else {
+      const uint32_t effCur = curKhz ? curKhz : maxKhz;
+      const uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(targetPermille) * kSlotOne));
+      const uint32_t fiKhz = uint32_t(uint64_t(maxKhz) * fi * 1000u / (uint64_t(targetPermille) * kSlotOne));
+      req = wallKhz > fiKhz ? wallKhz : fiKhz;
+      if (req > maxKhz) req = maxKhz;
+    }
+
+    // Two-stage Prime peak gate: hold short bursts below the >3 GHz voltage wall (3.072 GHz, OPP 10)
+    // until heavy load sustains for primePeakHoldAbs (32 ms) or an established 4.32 GHz thread resumes.
+    if (domain != 0 && req > kPrimeHispeedKhz && maxKhz > kPrimeHispeedKhz) {
+      const uint64_t holdAbs = primePeakHoldAbs ? primePeakHoldAbs : (halfLife * 2);
+      const uint64_t sinceHigh = __atomic_load_n(&core.highLoadSince, __ATOMIC_RELAXED);
+      const bool sustainedCsw = running && sinceHigh && now >= sinceHigh && (now - sinceHigh) >= holdAbs;
+      const bool sustainedRun =
+          running && wall * 1000u >= kPrimeHighWallPermille * kSlotOne &&
+          now >= wStamp && (now - wStamp) >= (holdAbs + halfLife);
+      const bool establishedPeak = running && fi * 1000u >= kBoostPermille * kSlotOne;
+      if (!sustainedCsw && !sustainedRun && !establishedPeak) req = kPrimeHispeedKhz;
+    }
+    return req;
   }
 
   uint32_t coreInteractiveFloorKhz(unsigned cpu, uint64_t now) const
@@ -352,17 +446,17 @@ class Tracker {
   }
 
   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),
-  // incorporating the interactive burst floor while staying strictly subordinate to thermalCapKhz.
+  // incorporating the Perf-only interactive burst floor while staying strictly subordinate to thermalCapKhz.
   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
                            uint32_t thermalCapKhz = 0, unsigned domain = 0) const
   {
     uint32_t peak = 0;
     for (uint64_t m = coreMask; m; m &= m - 1) {
       const unsigned cpu = unsigned(__builtin_ctzll(m));
-      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz);
+      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, domain);
       if (req > peak) peak = req;
     }
-    const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
+    const uint32_t burstFloor = domain == 0 ? domainInteractiveFloorKhz(coreMask, now) : 0u;
     const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
     const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;

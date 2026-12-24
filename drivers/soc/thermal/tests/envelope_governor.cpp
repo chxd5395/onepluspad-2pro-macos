@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Governor.h"
+#include "ClusterPolicy.h"
 #include "ThermalEnvelope.h"
 #include "Sm8750Bandwidth.h"
 
@@ -465,13 +466,135 @@ void testLowPowerCap()
     CHECK(tr.liveKhz(6, now, kPrimeOpps[0], kPrimeOpps[15]) == kPrimeOpps[15]);
     CHECK(tr.domainDemandKhz(1ULL << 6, now, kPrimeOpps[0], kPrimeOpps[15], prime.levels[primeCap].khz, 1) == 2246400u);
 
-    tr.boostInput(now, 200000ULL * kUs);
-    CHECK(tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], perf.levels[perfCap].khz, 0) == 2400000u);
+    tr.boostInput(now, 120000ULL * kUs);
+    // Input boost applies to Perf only (1.9968 GHz <= 2.4 GHz LPM cap); Prime input boost is 0.
+    CHECK(tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], perf.levels[perfCap].khz, 0) ==
+          governor::kInputBoostFloorPerfKhz);
+    CHECK(governor::inputBoostTargetKhz(1) == 0u);
+    CHECK(tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], 1785600u, 0) == 1785600u);
     governor::SchedutilDomain ds;
-    ds.maxLevel = primeCap;
-    CHECK(ds.clampLevel(scmi::slowestAtLeast(prime, governor::inputBoostTargetKhz(1))) == primeCap);
-    ds.maxLevel = 15;
-    CHECK(prime.levels[ds.clampLevel(scmi::slowestAtLeast(prime, governor::inputBoostTargetKhz(1)))].khz == 2438400u);
+    ds.maxLevel = perfCap;
+    CHECK(perf.levels[ds.clampLevel(scmi::slowestAtLeast(perf, governor::inputBoostTargetKhz(0)))].khz ==
+          governor::kInputBoostFloorPerfKhz);
+    ds.maxLevel = 5;
+    CHECK(perf.levels[ds.clampLevel(scmi::slowestAtLeast(perf, governor::inputBoostTargetKhz(0)))].khz ==
+          perf.levels[5].khz);
+}
+
+void testDualClusterDvfsAndPrimePeakGate()
+{
+    const scmi::Domain perf = makeDomain(kPerfOpps), prime = makeDomain(kPrimeOpps);
+    constexpr uint64_t kUs = 192ULL;
+
+    governor::Tracker tr;
+    tr.halfLife = uint64_t(governor::kPeltHalfLifeMs) * 1000ULL * kUs;
+    tr.primePeakHoldAbs = uint64_t(governor::kPrimePeakHoldMs) * 1000ULL * kUs;
+    tr.base = 0;
+
+    // 1. Newly seen thread starts at 25% util (kInitUtil), avoiding a >2 GHz OPP spike on short GCD tasks.
+    governor::ThreadLoad fresh{};
+    uint64_t now = 10000ULL * kUs;
+    tr.contextSwitch(0, now, nullptr, &fresh, kPerfOpps[0], kPerfOpps[15]);
+    CHECK(fresh.util == governor::kInitUtil && fresh.fiUtil == governor::kInitUtil);
+    const uint32_t freshReq = tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], 0, 0);
+    CHECK(perf.levels[scmi::slowestAtLeast(perf, freshReq)].khz <= 1363200u);
+
+    // 2. Interactive burst floor applies to Perf (domain 0) ONLY, never to Prime (domain 1).
+    governor::ThreadLoad a{100ULL * kUs, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    governor::ThreadLoad b{100ULL * kUs, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    uint64_t tp = 500000ULL * kUs;
+    tr.contextSwitch(6, tp, nullptr, &a, kPrimeOpps[0], kPrimeOpps[15]);
+    tp += 200ULL * kUs;
+    tr.contextSwitch(6, tp, &a, &b, kPrimeOpps[0], kPrimeOpps[15]);
+    tp += 200ULL * kUs;
+    tr.contextSwitch(6, tp, &b, &a, kPrimeOpps[0], kPrimeOpps[15]);
+    CHECK(tr.domainDemandKhz(1ULL << 6, tp, kPrimeOpps[0], kPrimeOpps[15], 0, 1) < governor::kInteractiveFloorKhz);
+
+    // 3. Prime uses tighter 85% targetPermille than Perf's 80% targetPermille.
+    const uint64_t tMid = tp + 1000ULL * kUs;
+    governor::ThreadLoad mid{tMid, governor::kUtilOne / 2, governor::kUtilOne / 2, 0, 0};
+    tr.contextSwitch(6, tMid, nullptr, &mid, kPrimeOpps[6], kPrimeOpps[15]);
+    const uint32_t primeMid = tr.liveKhz(6, tMid, kPrimeOpps[6], kPrimeOpps[15], 1);
+    const uint32_t perfEquiv = tr.liveKhz(6, tMid, kPrimeOpps[6], kPrimeOpps[15], 0);
+    CHECK(primeMid < perfEquiv);
+
+    // 4. Two-stage Prime peak gate: short heavy burst (< 32 ms) caps at 3.072 GHz (OPP 10);
+    //    sustained heavy load (>= 32 ms) unlocks 4.32 GHz (OPP 15).
+    uint64_t tb = 900000ULL * kUs;
+    governor::ThreadLoad burst{tb, governor::kUtilOne * 95 / 100, governor::kUtilOne * 70 / 100, 0, 0};
+    tr.contextSwitch(7, tb, nullptr, &burst, kPrimeOpps[10], kPrimeOpps[15]);
+    CHECK(tr.liveKhz(7, tb + 10000ULL * kUs, kPrimeOpps[10], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
+    CHECK(tr.liveKhz(7, tb + 31000ULL * kUs, kPrimeOpps[10], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
+    CHECK(tr.liveKhz(7, tb + 32000ULL * kUs, kPrimeOpps[10], kPrimeOpps[15], 1) == kPrimeOpps[15]);
+    // Entering idle resets the gate immediately so the next short burst starts below 3.072 GHz again.
+    tr.contextSwitch(7, tb + 33000ULL * kUs, &burst, nullptr, kPrimeOpps[15], kPrimeOpps[15]);
+    CHECK(tr.cores[7].highLoadSince == 0ULL);
+    governor::ThreadLoad short2{tb + 40000ULL * kUs, governor::kUtilOne * 95 / 100, governor::kUtilOne * 60 / 100, 0, 0};
+    tr.contextSwitch(7, tb + 40000ULL * kUs, nullptr, &short2, kPrimeOpps[10], kPrimeOpps[15]);
+    CHECK(tr.liveKhz(7, tb + 45000ULL * kUs, kPrimeOpps[10], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
+    CHECK(prime.levels[scmi::slowestAtLeast(prime, governor::kPrimeHispeedKhz)].khz == 3072000u);
+}
+
+void testClusterPolicyStateMachine()
+{
+    using namespace cluster;
+    CHECK(primePolicyFor(false, 0, 0) == PrimePolicy::Normal);
+    CHECK(primePolicyFor(false, 1, 0) == PrimePolicy::ThermalTrim);
+    CHECK(primePolicyFor(false, 0, 2) == PrimePolicy::ThermalTrim);
+    CHECK(primePolicyFor(false, 2, 0) == PrimePolicy::LowPower);
+    CHECK(primePolicyFor(true, 0, 0) == PrimePolicy::LowPower);
+
+    ClusterPolicy pol;
+    uint64_t appWord = 0, vmWord = 0, critWord = 0;
+    CHECK(pol.onInit(&appWord, 50, kTgFlagUiApp, sizeof(appWord), 1000) == Recommendation::E);
+    CHECK(pol.onInit(&vmWord, kTgIdVm, 0, sizeof(vmWord), 1000) == Recommendation::E);
+    CHECK(pol.onInit(&critWord, 51, kTgFlagCritical, sizeof(critWord), 1000) == Recommendation::E);
+    // Rejects undersized machine_data buffer cleanly.
+    CHECK(pol.onInit(&appWord, 52, 0, 4, 1000) == Recommendation::None);
+
+    // Static kernel VM group stays pinned to E when allowBgUtilP is false.
+    for (uint64_t t = 1010; t <= 1100; t += 10)
+        CHECK(pol.evaluate(&vmWord, PerfClass::Kernel, 1000, 0, true, false, t, PrimePolicy::Normal) ==
+              Recommendation::None);
+
+    // Short 10 ms spike on App group does not promote (needs 16 ms continuous dwell).
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 900, 0, false, false, 1010, PrimePolicy::Normal) ==
+          Recommendation::None);
+    // Long idle gap (500 ms) resets up-migration dwell so a single wake spike never falsely promotes.
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 900, 0, false, false, 1510, PrimePolicy::Normal) ==
+          Recommendation::None);
+    // Continuous heavy load promotes after 16 ms.
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 900, 0, false, false, 1520, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 900, 0, false, false, 1526, PrimePolicy::Normal) ==
+          Recommendation::P);
+
+    // ThermalTrim sheds medium load (500 < 650) back to E after 20 ms, while Critical keeps Normal thresholds.
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 500, 0, false, false, 1536, PrimePolicy::ThermalTrim) ==
+          Recommendation::None);  // dwell 10 ms < 20 ms
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 500, 0, false, false, 1546, PrimePolicy::ThermalTrim) ==
+          Recommendation::E);     // dwell 20 ms -> demoted to Perf
+    CHECK(pol.evaluate(&critWord, PerfClass::Ui, 600, 2500, false, false, 1570, PrimePolicy::ThermalTrim) ==
+          Recommendation::P);
+
+    // Background thread inside an App group cannot promote the App group.
+    uint64_t appWord2 = 0;
+    CHECK(pol.onInit(&appWord2, 53, kTgFlagApplication, sizeof(appWord2), 2000) == Recommendation::E);
+    for (uint64_t t = 2010; t <= 2060; t += 10)
+        CHECK(pol.evaluate(&appWord2, PerfClass::Background, 1000, 0, true, false, t, PrimePolicy::Normal) ==
+              Recommendation::None);
+
+    // Perf-busy spillover promotes medium-heavy App (600 >= 550) in 8 ms when waiting >= 2 ms.
+    CHECK(pol.evaluate(&appWord2, PerfClass::UserInitiated, 600, 2500, true, false, 2068, PrimePolicy::Normal) ==
+          Recommendation::P);
+
+    // LowPower immediately demotes non-critical P-group.
+    CHECK(pol.evaluate(&appWord2, PerfClass::UserInitiated, 1000, 0, true, false, 2070, PrimePolicy::LowPower) ==
+          Recommendation::E);
+    CHECK(pol.onDeinit(&appWord2, sizeof(appWord2)) == Recommendation::Smp && appWord2 == 0ULL);
+    // Uninitialized word is safely ignored.
+    CHECK(pol.evaluate(&appWord2, PerfClass::Ui, 1000, 5000, true, false, 2080, PrimePolicy::Normal) ==
+          Recommendation::None);
 }
 
 void testUninterruptedQuantumRise()
@@ -657,6 +780,8 @@ int main()
     testMultiThreadContinuityAndSubordinateInteractiveFloor();
     testUninterruptedQuantumRise();
     testLowPowerCap();
+    testDualClusterDvfsAndPrimePeakGate();
+    testClusterPolicyStateMachine();
     testMemorySteps();
     registered_callbacks::testRegisteredQuantum();
     registered_callbacks::testUnregister(false);
@@ -669,5 +794,6 @@ int main()
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
     registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
+    registered_callbacks::testThreadGroupDynamicPlacement();
     return 0;
 }
