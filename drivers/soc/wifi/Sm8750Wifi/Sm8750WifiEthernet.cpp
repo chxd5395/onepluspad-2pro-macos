@@ -99,6 +99,7 @@ class Sm8750WifiEthernet : public IOEthernetController {
   // Ethernet personality has no additional event work; Sm8750Wifi80211 uses
   // the hook for the sheng event pair.
   virtual void linkChanged(bool) {}
+  virtual void stateChanged() {}
   void syncRunning(bool authorized, bool force = false);
   bool setMedium11(bool on11);
 
@@ -421,6 +422,9 @@ uint32_t Sm8750WifiEthernet::queueAction(void *ctx, sm8750_wifi_queue_action act
     return __atomic_load_n(&self->fEapListeners, __ATOMIC_ACQUIRE) != 0;
   case SM8750_WIFI_TX_DROP_COUNT:
     return self->fQueue ? self->fQueue->IOBasicOutputQueue::getDropCount() : 0;
+  case SM8750_WIFI_STATE_CHANGED:
+    self->stateChanged();
+    return 0;
   }
   return 0;
 }

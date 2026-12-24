@@ -192,8 +192,25 @@ constexpr uint32_t kParfDeviceTypeRc = 4, kParfPhyTestPwrDown = 1u << 0, kParfBd
 // the requester ID's high byte then its low byte) of the requester ID; used once the bypass bit is clear.
 constexpr uint8_t kBdfHashPoly = 0x07;
 constexpr uint16_t kRootRid = 0x0000, kEndpointRid = 0x0100;
-// DBI: the type 1 header's memory window, and the PCI Express capability's link control 2 (capability + 0x30)
-constexpr uint32_t kDbiMemBaseLimit = 0x20, kExpLinkCap = 0x0c, kExpLinkCtlSta = 0x10, kExpLinkCtl2 = 0x30;
+// DBI: the type 1 header's memory window, and the PCI Express capability's link registers (PCIe Base Spec r5.0 §7.5.3)
+constexpr uint32_t kDbiMemBaseLimit = 0x20, kExpLinkCap = 0x0c, kExpLinkCtlSta = 0x10,
+                   kExpDevCap2 = 0x24, kExpDevCtl2 = 0x28, kExpLinkCtl2 = 0x30;
+constexpr uint32_t kExpLinkCapAspmL0s = 1u << 10, kExpLinkCapAspmL1 = 1u << 11, kExpLinkCapClkPm = 1u << 18;
+constexpr uint32_t kExpLinkCtlAspmMask = 0x3u, kExpLinkCtlAspmL0s = 0x1u, kExpLinkCtlAspmL1 = 0x2u,
+                   kExpLinkCtlCommonClk = 1u << 6, kExpLinkCtlClkPm = 1u << 8;
+constexpr uint32_t kExpDevCap2Ltr = 1u << 11, kExpDevCtl2LtrEn = 1u << 10;
+// PCIe L1 PM Substates extended capability (Ext Cap ID 0x001e, PCIe Base Spec r5.0 §7.8.3).
+constexpr uint32_t kExtCapL1ss = 0x001eu;
+constexpr uint32_t kL1ssCap = 0x04u, kL1ssCtl1 = 0x08u, kL1ssCtl2 = 0x0cu;
+constexpr uint32_t kL1ssCapPcpmL12 = 1u << 0, kL1ssCapPcpmL11 = 1u << 1, kL1ssCapAspmL12 = 1u << 2,
+                   kL1ssCapAspmL11 = 1u << 3, kL1ssCapSupported = 1u << 4;
+constexpr uint32_t kL1ssCapCmRestoreShift = 8, kL1ssCapCmRestoreMask = 0xffu << 8;
+constexpr uint32_t kL1ssCapTpwrScaleShift = 16, kL1ssCapTpwrScaleMask = 0x3u << 16,
+                   kL1ssCapTpwrValShift = 19, kL1ssCapTpwrValMask = 0x1fu << 19;
+constexpr uint32_t kL1ssCtl1EnableMask = 0xfu, kL1ssCtl1CmRestoreShift = 8, kL1ssCtl1CmRestoreMask = 0xffu << 8,
+                   kL1ssCtl1LtrValShift = 16, kL1ssCtl1LtrValMask = 0x3ffu << 16,
+                   kL1ssCtl1LtrScaleShift = 29, kL1ssCtl1LtrScaleMask = 0x7u << 29, kL1ssCtl1LtrScale1024ns = 2u;
+constexpr uint32_t kL1ssCtl2TpwrScaleMask = 0x3u, kL1ssCtl2TpwrValShift = 3, kL1ssCtl2TpwrValMask = 0x1fu << 3;
 constexpr uint32_t kCommandMemory = 1u << 1, kCommandMaster = 1u << 2;
 // iATU, unrolled: control 1 (+0, the TLP type), control 2 (+4, bit 31 enable), base (+8/+0xc), limit (+0x10), target (+0x14/+0x18),
 // upper limit (+0x20)

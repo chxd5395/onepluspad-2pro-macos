@@ -435,10 +435,53 @@ struct WifiAwdlBridge {
     return radioReady && dmaReady && desiredEnabled && !shuttingDown && !vdevDeleteStuck &&
            bringupFailures < kAwdlMaxBringupFailures;
   }
-  // The queues say nothing here: only a running vdev empties them, and step() drops them when none is coming.
+  // True while AWDL is truly busy on the air (peer heard, sync/MIF transmitting, or data/action active),
+  // as opposed to an idle vdev that can coexist with en0 STA power save.
+  bool radioBusy() const
+  {
+    if (state == AwdlState::Off) return false;
+    if (state != AwdlState::Running) return true;
+    if (peerHeard || rxFilterMask != 0u || desiredSyncEnabled != 0u || actionCount > 0 || dataCount > 0 ||
+        mgmtInFlight > 0 || dataWmiInFlight > 0)
+      return true;
+    for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i)
+      if (mgmtSlots[i].busy && !mgmtSlots[i].orphaned && mgmtSlots[i].retryWait) return true;
+    return false;
+  }
+  // Exact earliest future wakeup timestamp (ms) when AWDL is Running without kHttErrDst active, or Off in backoff.
+  // Returns 0 when no timed event is scheduled.
+  uint64_t nextWakeMs() const
+  {
+    uint64_t best = 0;
+    auto add = [&](uint64_t t) {
+      if (t && (!best || t < best)) best = t;
+    };
+    if (state == AwdlState::Off) {
+      if (bringupDue() && bringupBackoffUntilMs) add(bringupBackoffUntilMs);
+      return best;
+    }
+    if (state == AwdlState::Running) {
+      if (desiredSyncEnabled && mifTemplateLen >= 40) add(nextMifTxMs ? nextMifTxMs : 1u);
+      if (desiredSyncEnabled && syncTemplateLen >= 40) add(nextSyncTxMs ? nextSyncTxMs : 1u);
+      for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i) {
+        const AwdlMgmtSlot &s = mgmtSlots[i];
+        if (!s.busy || s.orphaned) continue;
+        if (s.retryWait && s.retryAtMs) add(s.retryAtMs);
+        else if (!s.retryWait && s.sentAtMs) add(s.sentAtMs + kAwdlMgmtSlotTimeoutMs);
+      }
+      return best;
+    }
+    return best;
+  }
+  // Fast 2 ms wake is needed only for state transitions, queued WMI work, or when kHttErrDst (no MSI) is active.
+  // In Running standby (rxFilterMask == 0 and queues empty), the ladder sleeps until nextWakeMs() instead of polling at 500 Hz.
   bool needsFastWake() const
   {
-    return state != AwdlState::Off || bringupDue() || rxFilterMask != 0u || mgmtInFlight > 0 || dataWmiInFlight > 0;
+    if (state == AwdlState::Off) return bringupDue() || rxFilterMask != 0u || mgmtInFlight > 0 || dataWmiInFlight > 0;
+    if (state != AwdlState::Running) return true;
+    if (rxFilterMask != 0u || peerHeard || configDirty || !desiredEnabled || shuttingDown) return true;
+    if (peerCmdCount > 0 || actionCount > 0 || dataCount > 0) return true;
+    return false;
   }
 
   AwdlRxFilter rxFilter() const
