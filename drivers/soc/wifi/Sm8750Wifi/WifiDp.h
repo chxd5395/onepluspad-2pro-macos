@@ -154,6 +154,7 @@ struct Dp {
   DpTxBuf tx[kDpTxBuffers];
   static_assert(kDpTxBuffers <= UINT16_MAX);
   uint32_t freeTx = 0;             // index of first free TX cookie, kDpTxBuffers ends the list
+  bool rxHalted = false;  // isolation failure, no new ring traffic until reset
   uint32_t delivering = kRxRefillEntries;  // valid only during a single-MSDU REO callback
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false, rxInContinuation = false, rxAmsduActive = false;
@@ -969,7 +970,7 @@ template <bool Awdl, class Deliver, class DeliverEx, class Finish>
 inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deliverEx, bool allowNonEth, Finish finish)
 {
   uint32_t seen = 0;
-  if (!dp.programmed) return 0;
+  if (!dp.programmed || dp.rxHalted) return 0;
   auto en0 = [&](const uint8_t *va, bool first, bool last, bool allowAmsdu, bool fromErrDst, DpMpduMeta *amsduMpdu,
                  bool hasAmsduMpdu) {
     if constexpr (Awdl) return deliverEn0(dp, va, first, last, allowAmsdu, fromErrDst, amsduMpdu, hasAmsduMpdu, deliverEx);
@@ -1031,16 +1032,17 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
           dp.delivering = cookie;
         const bool delivered = va && en0(va, first, last, true, false, &dp.rxAmsduMpdu, dp.rxAmsduActive);
         dp.delivering = kRxRefillEntries;
+        if (dp.rxHalted) return seen;
         dp.rxAmsduActive = delivered && !last;
         if (!dp.rxAmsduActive) dp.rxAmsduMpdu = DpMpduMeta{};
       }
       // Retain completed buffers until all synchronous deliver callbacks finish; flush once at end of poll.
       if (httRefillReturn(*rx, cookie, rx->refillBus[cookie])) ++dp.st.rxRecycled;
     }
+    // A failed drain can reset the endpoint. Stop before any further MMIO.
+    if (!finish()) return seen;
     if (moved) publishTail(dp, io, r);
   }
-  // Resolve detached pages before the refill head becomes visible to DMA.
-  if (!finish()) return seen;
   // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
   // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's, its
   // manager kDpRbmIdleDescDev0) whose MSDU details carry the receive buffers, or, with buffer type MSDU, one receive buffer

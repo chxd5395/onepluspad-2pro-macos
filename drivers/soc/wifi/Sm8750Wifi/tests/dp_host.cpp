@@ -1035,6 +1035,23 @@ int main()
     CHECK(dpTrafficPending(dp) && dpPoll(dp, io, deliver) == 0 && !dpTrafficPending(dp) && !dpWaitsForRoom(dp));
   }
 
+  // A synchronous flush at an EAPOL boundary can stop DMA mid-poll.
+  const unsigned head = dp.reo.ours;
+  for (unsigned i = 0; i < 3; ++i) {
+    const auto &bytes = i == 1 ? eapol : ip;
+    fillRx(rx, i, bytes, 0);
+    reoEntry(dp, (head + i) % dp.reo.entries, rx.refillBus[i], i, uint32_t(bytes.size()));
+  }
+  *dp.reo.theirs = ((head + 3) % dp.reo.entries) * dp.reo.words;
+  const auto writes = chip.writes.size();
+  const auto posted = rx.refillPosted;
+  unsigned callbacks = 0;
+  CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *, uint32_t, uint32_t) {
+    ++callbacks;
+    if (kind == kDpRxEapol) dp.rxHalted = true;
+  }) == 2);
+  CHECK(callbacks == 2 && dp.rxHalted && dpPoll(dp, io, deliver) == 0);
+  CHECK(chip.writes.size() == writes && rx.refillPosted == posted);
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);
