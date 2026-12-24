@@ -110,6 +110,7 @@ void erhai_wifi_release_firmware();
 #include "WifiMhi.h"
 #include "WifiNet.h"
 #include "WifiPbl.h"
+#include "WifiPower.h"
 #include "WifiProfile.h"
 #include "WifiRddm.h"
 #include "WifiSmmuWindow.h"
@@ -1298,6 +1299,15 @@ void nocVote(bool on)
   }
 }
 
+// Step SN4 down to minimum keep-alive vote (1) during sustained MHI M2 idle, and restore peak bandwidth on wake.
+void nocVoteLow(bool low)
+{
+  if (!gArgs.noc || !gNoc.voted || !gNoc.address || (gNoc.rc && gNoc.rc != -4)) return;
+  const uint32_t target = low ? 1u : (gNoc.vote ? gNoc.vote : 1u);
+  const VrmCmd cmd = {0, bcmCommand(0, target)};
+  (void)rpmhSend(kNocBcmName, gNoc.address, &cmd, 1);
+}
+
 // pciePowerDown's NoC step: the vote goes once the controller's clocks are off, before its power domain (Linux's order).
 void hwBusRelease(void *) { nocVote(false); }
 
@@ -1320,8 +1330,10 @@ void wcnPut() { (void)wcnPutOwners(); }
 // Collapse PCIe0 and its PHY after WLAN_EN is low and PERST# is asserted; the PCIe NoC's vote goes between its clocks and its
 // power domain (hwBusRelease), or here when the controller's windows were never mapped.
 void irqClose();
+void aspmDisableBeforeDown();
 PcieSleepState pcieDownNow()
 {
+  aspmDisableBeforeDown();
   irqClose();
   if (!gWin[kWinGcc].va || !gWin[kWinTcsr].va || !gWin[kWinParf].va) {
     nocVote(false);
@@ -1458,7 +1470,6 @@ IOBufferMemoryDescriptor *gDmaBuffer;
 IOMemoryMap *gDmaMap;
 Arena gArena;
 uint64_t gDmaPa;
-
 void cleanToPoc(const void *start, size_t length)
 {
   uint64_t ctr = 0;
@@ -1698,11 +1709,26 @@ void barWr(void *, uint32_t off, uint32_t value)
 }
 const MhiIo gMhiIo = {nullptr, barRd, barWr};
 
+// Mobile hardware power management state (WifiPower.h): PCIe ASPM/L1ss, MHI runtime PM (M0 <-> M2), and adaptive timers.
+uint32_t gMhiRegLen;
+PcieAspmState gAspm;
+MhiRuntimePm gMhiPm;
+bool gMhiPmActive;
+uint64_t gLastMhiIrqs, gLastHealthMs;
+StatsPolicy gStatsPolicy;
+BgScanBackoff gBgScanBackoff;
+volatile uint32_t gStatsDemand;
+void notifyFrontend();
+bool gChipDead, gDisableRuntimePm;
+bool mhiEnsureAwakeNow();
+
 // The chip's own registers above 0x80000 through its remap window; level 4 reads only the SoC version, for the log, and level 6
 // reaches the copy engine's rings the same way. One thread owns the window (the interrupt handler never touches the chip), so
 // the two accesses of a windowed read or write are never interleaved with another's.
 uint32_t chipRead(uint32_t address)
 {
+  if (__builtin_expect(gMhiPmActive && (!gMhiPm.wakeAsserted || gMhiPm.state != MhiPmState::M0Active || gMhiPm.nocLow), 0))
+    if (!mhiEnsureAwakeNow()) return 0xffffffffu;
   if (address < kChipWindowStart) return barRd(nullptr, address);
   barWr(nullptr, kChipWindowReg, kChipWindowEnable | ((address >> kChipWindowShift) & kChipWindowMask));
   (void)barRd(nullptr, kChipWindowReg);
@@ -1710,6 +1736,8 @@ uint32_t chipRead(uint32_t address)
 }
 void chipWrite(uint32_t address, uint32_t value)
 {
+  if (__builtin_expect(gMhiPmActive && (!gMhiPm.wakeAsserted || gMhiPm.state != MhiPmState::M0Active || gMhiPm.nocLow), 0))
+    if (!mhiEnsureAwakeNow()) return;
   if (address < kChipWindowStart) {
     barWr(nullptr, address, value);
     return;
@@ -1803,6 +1831,41 @@ uint32_t cfgRd(uint32_t off) { return hwRead(nullptr, kWinCfg, off); }
 void cfgWr(uint32_t off, uint32_t v) { hwWrite(nullptr, kWinCfg, off, v, "endpoint TLP counter control"); }
 uint32_t dbiRd(uint32_t off) { return hwRead(nullptr, kWinDbi, off); }
 void dbiWr(uint32_t off, uint32_t v) { hwWrite(nullptr, kWinDbi, off, v, "root port TLP counter control"); }
+
+void aspmEnableAfterBoot(const LinkState &link)
+{
+  if (!gWin[kWinDbi].va || !gWin[kWinCfg].va || !pcieAccessible(gHw)) return;
+  auto rcWr = [](uint32_t off, uint32_t v) { hwWrite(nullptr, kWinDbi, off, v, "root port ASPM/L1SS"); };
+  auto epWr = [](uint32_t off, uint32_t v) { hwWrite(nullptr, kWinCfg, off, v, "endpoint ASPM/L1SS"); };
+  const bool ok = pcieAspmEnable(gAspm, link.expCap, link.endpointCap, dbiRd, rcWr, cfgRd, epWr);
+  note("power: PCIe0 ASPM %s (L1 %u, Clock PM %u, LTR %u, L1SS %#x, cm_restore %u us, tpwr %u/%u)",
+       ok ? "enabled" : "not supported", unsigned(gAspm.aspmL1), unsigned(gAspm.clkPm), unsigned(gAspm.ltrEnabled),
+       gAspm.commonL1ss, gAspm.cmRestoreUs, gAspm.tpwrScale, gAspm.tpwrVal);
+}
+
+void aspmDisableBeforeDown()
+{
+  gMhiPmActive = false;
+  if (!gAspm.enabled) return;
+  if (!gWin[kWinDbi].va || !gWin[kWinCfg].va || !pcieAccessible(gHw)) {
+    gAspm = PcieAspmState{};
+    return;
+  }
+  auto rcWr = [](uint32_t off, uint32_t v) { hwWrite(nullptr, kWinDbi, off, v, "root port ASPM/L1SS disable"); };
+  auto epWr = [](uint32_t off, uint32_t v) { hwWrite(nullptr, kWinCfg, off, v, "endpoint ASPM/L1SS disable"); };
+  pcieAspmDisable(gAspm, dbiRd, rcWr, cfgRd, epWr);
+}
+
+bool mhiEnsureAwakeNow()
+{
+  if (!gMhiPmActive) return true;
+  if (gChipDead) return false;
+  if (gMhiRegLen && gBarVa && gMhiPm.ensureAwake(gMhiIo, gMhiRegLen, nowMs(), nocVoteLow,
+                                                [](unsigned us) { IODelay(us); })) return true;
+  // Abort this pass; leave runtime PM off on subsequent radio restarts.
+  gDisableRuntimePm = gChipDead = true;
+  return false;
+}
 
 // ---- the interrupt (WifiIrq.h) ----
 // The MSIs are addressed to a page of the DMA window nothing else uses. The receiver keeps them from it, so a changed pattern
@@ -2061,7 +2124,6 @@ void dmaReport(const LinkState &link)
 MhiContexts gContexts;
 Ipcr gIpcr;                       // level 5's two channels, planned by level 4 before the boot when level 5 follows
 bool gIpcrPlanned;
-uint32_t gMhiRegLen;
 MhiBoot gBoot;                   // level 4's register layout (BHI, BHIe), for the crash report of any later level
 const LinkState *gLinkState;      // for dmaReport after a crash
 
@@ -2092,6 +2154,8 @@ void chipQuiesce()
 template <class EndpointOff>
 PcieSuspend pcieSuspendNow(PowerState &power, const Options &opt, EndpointOff endpointOff)
 {
+  if (gMhiPmActive) mhiEnsureAwakeNow();
+  aspmDisableBeforeDown();
   irqClose();
   chipQuiesce();
   PcieSuspend s;
@@ -2455,6 +2519,9 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
     const bool rung = mhiDevWake(gMhiIo, boot.reglen, true);
     note("level 4: device wake %s", rung ? "asserted (channel 127's doorbell = 1)" : "NOT asserted: the doorbell array is outside BAR0");
   }
+  gMhiPm.reset(nowMs(), gArgs.wake != 0);
+  gLastMhiIrqs = gMsiReceiver.takenMhi;
+  gLastHealthMs = nowMs();
   rasReport();
   irqReport("at mission mode");
   const MhiHealth health = mhiHealth(gMhiIo, boot.bhi);
@@ -2613,7 +2680,7 @@ void wlfwEventNote(void *, const WlfwEvent &e)
 // chip's health read (MHISTATUS and the execution environment: two register reads). Returns how many events were seen; `stop` is
 // set when the chip reported an environment this driver cannot go on from (its crash dump environment, a system error), and
 // gChipDead says that it died rather than refused.
-bool gChipDead;
+
 unsigned gM0Events, gM1Answers;
 unsigned pump(bool &stop)
 {
@@ -2660,6 +2727,56 @@ unsigned pump(bool &stop)
   if (fatal) gChipDead = true;
   stop = fatal;
   return seen;
+}
+
+// Drain MHI primary control events (M1 -> M2, SYS_ERR, RDDM) in level 7/8 when an MHI MSI vector fired,
+// avoiding per-turn BAR0 reads that would prevent PCIe L1/L1ss and MHI M2 residency.
+bool mhiCheckEventsAndHealth(uint64_t now)
+{
+  if (gChipDead) return true;
+  uint64_t mhiIrqs = 0;
+  if (gMsiLock) withMsiReceiver([&](const MsiReceiver &r) { mhiIrqs = r.takenMhi; });
+  if (mhiIrqs != gLastMhiIrqs) {
+    gLastMhiIrqs = mhiIrqs;
+    bool fatal = false, hasState = false;
+    uint32_t lastState = 0;
+    if (gContexts.va && gIpcrPlanned) {
+      // Poll ONLY event ring 0 (MHI control) and defer MHICTRL=M2 until after ipcrPollRing acks ERDB in M1.
+      (void)ipcrPollRing(gIpcr, gContexts, gMhiIo, 0, [&](uint32_t kind, uint32_t, uint32_t code, uint32_t, uint8_t *) {
+        if (kind == kIpcrState) {
+          if (code == kStateM1 || code == kStateM0) {
+            hasState = true;
+            lastState = code;
+          } else if (code == kStateSysErr) {
+            fatal = true;
+          }
+        } else if (kind == kIpcrEe && code == kEeRddm) {
+          fatal = true;
+        }
+      });
+    }
+    if (hasState) gMhiPm.onStateEvent(gMhiIo, gMhiRegLen, lastState, now);
+    if (fatal) {
+      gChipDead = true;
+      return true;
+    }
+    if (gMhiPm.state != MhiPmState::M2Sleep) __atomic_add_fetch(&gHealthChecks, 1u, __ATOMIC_RELAXED);
+    if (gMhiPm.state != MhiPmState::M2Sleep && mhiHealth(gMhiIo, gBoot.bhi).dead()) {
+      gChipDead = true;
+      return true;
+    }
+    gLastHealthMs = now;
+    return false;
+  }
+  if (gMhiPm.state == MhiPmState::M0Active && gMhiPm.wakeAsserted && now >= gLastHealthMs + 1000) {
+    __atomic_add_fetch(&gHealthChecks, 1u, __ATOMIC_RELAXED);
+    gLastHealthMs = now;
+    if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
+      gChipDead = true;
+      return true;
+    }
+  } else __atomic_add_fetch(&gHealthSkipped, 1u, __ATOMIC_RELAXED);
+  return gChipDead;
 }
 
 // Until the chip has written an event, or `until`.
@@ -3065,6 +3182,7 @@ void publishScan(IOService *owner, const ScanList &list, bool full)
   owner->setProperty("sm8750-wifi-scan", array);
   array->release();
   __atomic_add_fetch(&gScanPublished, 1u, __ATOMIC_RELEASE);
+  notifyFrontend();
   char line[200];
   snprintf(line, sizeof line, "%u network(s), %u frame(s) (%u beacon, %u probe), %u ignored, %u dropped", list.count,
            list.frames, list.beacons, list.probes, list.ignored, list.dropped);
@@ -3196,7 +3314,10 @@ void publishRegDomain(IOService *owner, unsigned level)
   }
   const uint32_t chars = uint32_t(uint8_t(reg.alpha2[0])) << 8 | uint8_t(reg.alpha2[1]);
   const uint32_t was = __atomic_load_n(&gCountryNow, __ATOMIC_ACQUIRE);
-  if ((was & 0xffffu) != chars) __atomic_store_n(&gCountryNow, ((((was >> 16) + 1) & 0xffffu) << 16) | chars, __ATOMIC_RELEASE);
+  if ((was & 0xffffu) != chars) {
+    __atomic_store_n(&gCountryNow, ((((was >> 16) + 1) & 0xffffu) << 16) | chars, __ATOMIC_RELEASE);
+    notifyFrontend();
+  }
 }
 
 // The tablet's Wi-Fi address (WifiWmi.h boardMacFrom over /chosen/mac-address-wifi0): en0's, which Sm8750Wifi::start gives its
@@ -4036,7 +4157,10 @@ void recordAppleJoin(uint32_t generation, uint32_t result, uint64_t now)
   const bool done = gJoinRequest.finish(generation, result, now, gRestarts);
   const uint32_t terminal = gJoinRequest.result(now);
   IOLockUnlock(gProfileLock);
-  if (done) note("Sm8750WifiAppleJoinV1 terminal generation %u result %u", generation, terminal);
+  if (done) {
+    note("Sm8750WifiAppleJoinV1 terminal generation %u result %u", generation, terminal);
+    notifyFrontend();
+  }
 }
 
 // The root-only profile file against the profile in use (review of 2026-11-14, F2): the supplicant reads the same file at each
@@ -4198,6 +4322,7 @@ uint32_t liveEnd(End end)
   IOLockLock(gProfileLock);
   const uint32_t ended = end(gLive);
   IOLockUnlock(gProfileLock);
+  if (ended) notifyFrontend();
   return ended;
 }
 
@@ -4447,8 +4572,32 @@ sm8750_wifi_queue_handler gQueueHandler;
 uint32_t gTxSwaps, gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
 bool gNetAttached, gNetToldAny;
 int gNetToldState = SM8750_WIFI_LINK_DOWN;
+uint32_t gTxDataOpen;          // atomic fast gate: 1 when en0 attached & txData open
+void *gTxDirectCtx;            // atomic: attached en0 client ctx
+bool gTxDirectReady;           // under gTxLock: direct single-copy DMA TX active
+uint32_t gTxDirectCopying;     // under gTxLock: threads copying into gDp.tx[cookie].va outside gTxLock
 NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
 uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // sm8750_wifi_net_send's answers (atomics)
+
+bool txDirectStop(bool waitCopy)
+{
+  if (!gTxLock) return false;
+  IOLockLock(gTxLock);
+  const bool wasStalled = gDp.stagedStalled;
+  gTxDirectReady = false;
+  gDp.directTx = false;
+  dpRecycleReapedTx(gDp);
+  dpStagedClear(gDp);
+  if (waitCopy) {
+    while (gTxDirectCopying > 0) {
+      IOLockUnlock(gTxLock);
+      IODelay(10);
+      IOLockLock(gTxLock);
+    }
+  }
+  IOLockUnlock(gTxLock);
+  return wasStalled;
+}
 
 uint32_t netQueueAction(sm8750_wifi_queue_action action)
 {
@@ -4459,19 +4608,24 @@ uint32_t netQueueAction(sm8750_wifi_queue_action action)
   return result;
 }
 
+void notifyFrontend() { (void)netQueueAction(SM8750_WIFI_STATE_CHANGED); }
+
 int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (!gTxLock || !gNetCallLock) return ENODEV;
   const uint32_t familyDrops = netQueueAction(SM8750_WIFI_TX_DROP_COUNT);
   IOLockLock(gTxLock);
-  const uint32_t depth = netQueueCount(gTxQueue), high = gTxQueue.highWater, stalls = gTxStalls, resumes = gTxResumes;
+  const uint32_t depth = netQueueCount(gTxQueue) + gDp.stagedCount;
+  const uint32_t high = gTxQueue.highWater > gDp.stagedHighWater ? gTxQueue.highWater : gDp.stagedHighWater;
+  const uint32_t stalls = gTxStalls, resumes = gTxResumes;
   const uint32_t swaps = gTxSwaps, budget = gTxBudget, buffers = gNoBuffer, ring = gRingFull;
   IOLockUnlock(gTxLock);
   char line[768];
   snprintf(line, sizeof line, "depth=%u high_water=%u budget=%u no_buffer=%u ring_full=%u enobufs=%u "
            "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u "
            "timer_wakes=%u fallback_waits=%u awdl_state=%u ps_send_errors=%u rp_lnkctlsta=%#x ep_lnkctlsta=%#x tx_swaps=%u "
-           "rx_loaned=%u rx_copied=%u rx_quarantined=%u mhi_checks=%u mhi_skipped=%u",
+           "rx_loaned=%u rx_copied=%u rx_quarantined=%u mhi_checks=%u mhi_skipped=%u "
+           "aspm=%u l1ss=%#x m2=%u/%u noc_low=%u wake_timeouts=%u tx_direct=%u rx_coalesced=%u",
            depth, high, budget,
            buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops,
            (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
@@ -4481,7 +4635,9 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
            __atomic_load_n(&gRootCtl, __ATOMIC_RELAXED), __atomic_load_n(&gEndpointCtl, __ATOMIC_RELAXED), swaps,
            __atomic_load_n(&gRxLoaned, __ATOMIC_RELAXED), __atomic_load_n(&gRxCopied, __ATOMIC_RELAXED),
            __atomic_load_n(&gRxSyncFailed, __ATOMIC_RELAXED),
-           __atomic_load_n(&gHealthChecks, __ATOMIC_RELAXED), __atomic_load_n(&gHealthSkipped, __ATOMIC_RELAXED));
+           __atomic_load_n(&gHealthChecks, __ATOMIC_RELAXED), __atomic_load_n(&gHealthSkipped, __ATOMIC_RELAXED),
+           unsigned(gAspm.aspmL1), gAspm.commonL1ss, gMhiPm.m2Entries, gMhiPm.m2Wakes, unsigned(gMhiPm.nocLow),
+           gMhiPm.wakeTimeouts, gDp.st.txDirectFrames, gDp.st.rxCoalesced);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -4529,6 +4685,12 @@ struct NetLink {
   bool enterprise = false, eapReady = false;
 };
 NetLink gNetLink;
+
+void updateTxFastGateLocked()
+{
+  __atomic_store_n(&gTxDirectCtx, gNetAttached ? gNetClient.ctx : nullptr, __ATOMIC_RELEASE);
+  __atomic_store_n(&gTxDataOpen, (gNetAttached && gNetLink.txData) ? 1u : 0u, __ATOMIC_RELEASE);
+}
 IOService *gLevel7Owner;
 // The port (under gPortLock).
 kern_ctl_ref gCtlRef;
@@ -4557,7 +4719,7 @@ struct Level8 {
   bool on = false, selectionSent = false, live = false, txUp = false, linkUpTold = false;
   uint32_t selectionTries = 0, selections = 0;
   uint64_t associatedAt = 0, authorizedAt = 0, disconnectGraceUntil = 0, firstRxAt = 0, firstEapolAt = 0, lastStatus = 0,
-           nextPointers = 0, nextCounters = 0;
+           nextPointers = 0, nextCounters = 0, lastTrafficAt = 0;
   bool disconnectGraceLogged = false;
   uint32_t eapolLogged = 0, eapolToPort = 0, eapolDropped = 0, eapolNotFromAp = 0, eapolMsg[7] = {};
   uint32_t toEn0 = 0, en0Dropped = 0, keyCommands = 0, keyComplete = 0, keyTimeouts = 0;
@@ -4676,6 +4838,7 @@ extern "C" int sm8750_wifi_assoc_snapshot(struct sm8750_wifi_assoc_snapshot *out
   out->frequency_mhz = gSta.choice.freq ? gSta.choice.freq : gSta.choice.net.freq;
   const int32_t beacons = gL8.beacon.read();
   out->rssi_dbm = beacons ? beacons : gSta.choice.rssi ? gSta.choice.rssi : gSta.choice.net.rssi;
+  if (out->authorized) __atomic_store_n(&gStatsDemand, 1u, __ATOMIC_RELEASE);
   const PhyMetrics metrics = phyMetrics(gSta.phy, gSta.choice.net);
   out->rate_mbps = metrics.rateMbps;
   out->phy_kind = uint8_t(gSta.phy.kind);
@@ -4771,7 +4934,7 @@ extern "C" uint32_t sm8750_wifi_scan_done(int *result, uint32_t *published)
 // association of `generation`), the firmware's device counters (the last answer) and the rates over a status interval.
 volatile uint32_t gPsWanted;
 struct PsState {
-  uint32_t applied = 0, generation = 0, step = 0, changes = 0;
+  uint32_t applied = 0, generation = 0, step = 0, changes = 0, idleMs = 0;
 };
 PsState gPs;
 struct VdevCounters {
@@ -4970,7 +5133,9 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbp
   gNetLink.txEapol = txEapol;
   gNetLink.txData = txData;
   gNetLink.rateMbps = rateMbps;
+  updateTxFastGateLocked();
   IOLockUnlock(gNetLock);
+  notifyFrontend();
 }
 
 // en0's link, told on the ladder's thread (and once by the attach itself).
@@ -5012,6 +5177,7 @@ extern "C" int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client 
   gQueueHandler = handler;
   gNetClient = *client;
   gNetAttached = true;
+  updateTxFastGateLocked();
   const int state = gNetLink.txData ? SM8750_WIFI_LINK_DATA
                     : (gNetLink.enterprise && gNetLink.eapReady && gNetLink.txEapol) ? SM8750_WIFI_LINK_EAP
                                                                                      : SM8750_WIFI_LINK_DOWN;
@@ -5034,6 +5200,7 @@ extern "C" void sm8750_wifi_net_detach(void *ctx)
     gQueueHandler = nullptr;
     gNetAttached = false;
     gNetClient = sm8750_wifi_net_client{};
+    updateTxFastGateLocked();
   }
   IOLockUnlock(gNetLock);
   IOLockUnlock(gNetCallLock);
@@ -5085,6 +5252,83 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
     return EMSGSIZE;
   }
+  if (!gNetLock || !gTxLock) return ENETDOWN;
+  // Single-copy direct-DMA TX fast path: claim a coherent DMA TX buffer under a short gTxLock hold, copy the mbuf ONCE
+  // straight into DMA memory outside all locks, inspect EtherType in place (no extra header copy, no gNetLock on non-EAPOL
+  // data frames), and enqueue the cookie onto gDp.staged[].
+  IOLockLock(gTxLock);
+  if (gTxDirectReady) {
+    uint32_t cookie = kDpTxBuffers;
+    if (!dpStagedRoom(gDp) || !dpClaimTxCookie(gDp, cookie)) {
+      if (can_retry) {
+        gDp.stagedStalled = true;
+        ++gTxStalls;
+        IOLockUnlock(gTxLock);
+        return EAGAIN;
+      }
+      IOLockUnlock(gTxLock);
+      __atomic_add_fetch(&gNetSendFull, 1u, __ATOMIC_RELAXED);
+      return ENOBUFS;
+    }
+    uint8_t *va = gDp.tx[cookie].va;
+    ++gTxDirectCopying;
+    IOLockUnlock(gTxLock);
+
+    const bool copied = mbuf_copydata(packet, 0, length, va) == 0;
+    if (!copied) {
+      IOLockLock(gTxLock);
+      --gTxDirectCopying;
+      dpReleaseTxCookie(gDp, cookie);
+      IOLockUnlock(gTxLock);
+      __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+      return EMSGSIZE;
+    }
+
+    const bool isEapol = va[12] == 0x88 && va[13] == 0x8e;
+    NetInterfaceTx tx;
+    if (!isEapol && __atomic_load_n(&gTxDataOpen, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&gTxDirectCtx, __ATOMIC_ACQUIRE) == ctx &&
+        gUserControl.allowed(gUserControl.read())) {
+      tx.open = true;
+      tx.traffic = NetTraffic::data;
+    } else {
+      IOLockLock(gNetLock);
+      const bool allowed = gUserControl.allowed(gUserControl.read()) && gNetAttached && gNetClient.ctx == ctx;
+      const uint32_t hdrLen = length < kNativeEapolHeaderBytes ? length : kNativeEapolHeaderBytes;
+      tx = allowed ? netInterfaceTx(gNetLink.enterprise, gNetLink.txData, gNetLink.txEapol, va, hdrLen, length,
+                                    gNetLink.own, gNetLink.bssid)
+                   : NetInterfaceTx{};
+      IOLockUnlock(gNetLock);
+    }
+
+    IOLockLock(gTxLock);
+    --gTxDirectCopying;
+    if (!tx.open || !gTxDirectReady) {
+      dpReleaseTxCookie(gDp, cookie);
+      IOLockUnlock(gTxLock);
+      __atomic_add_fetch(&gNetSendDown, 1u, __ATOMIC_RELAXED);
+      return ENETDOWN;
+    }
+    if (!dpStagedRoom(gDp)) {
+      dpReleaseTxCookie(gDp, cookie);
+      if (can_retry) {
+        gDp.stagedStalled = true;
+        ++gTxStalls;
+        IOLockUnlock(gTxLock);
+        return EAGAIN;
+      }
+      IOLockUnlock(gTxLock);
+      __atomic_add_fetch(&gNetSendFull, 1u, __ATOMIC_RELAXED);
+      return ENOBUFS;
+    }
+    const bool wake = dpStagedEnqueue(gDp, uint16_t(cookie), uint16_t(length), csum_flags, uint8_t(tx.traffic));
+    IOLockUnlock(gTxLock);
+    if (wake) workKick();
+    __atomic_add_fetch(&gNetSendOk, 1u, __ATOMIC_RELAXED);
+    return 0;
+  }
+  IOLockUnlock(gTxLock);
+
   uint8_t header[kNativeEapolHeaderBytes] = {};
   const uint32_t headerBytes = length < sizeof header ? length : uint32_t(sizeof header);
   if (mbuf_copydata(packet, 0, headerBytes, header) != 0) {
@@ -5889,8 +6133,12 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
     const int32_t snr = int32_t(v.beaconSnr);
     if (gL8.live && snr && (gLink.caps.db2dbm || snr > 0)) {
       const int32_t dbm = gLink.caps.db2dbm ? snr : snr + kNoiseFloorDbm;
-      if (gL8.beacon.update(dbm, gL8.linkUpTold && gSta.authorized) && gArgs.bgScanS && gBgScan == kBgScanOver)
+      const int32_t prev = gL8.beacon.read();
+      if (gL8.beacon.update(dbm, gL8.linkUpTold && gSta.authorized) && gArgs.bgScanS && gBgScan == kBgScanOver) {
+        gBgScanBackoff.reset();
         gBgScan = kBgScanArmed;
+      }
+      if (gL8.beacon.read() != prev) notifyFrontend();
     }
     v.dataSnr = wmiGet(r, 2);
     v.txFrames = wmiGet(r, 3) + wmiGet(r, 4) + wmiGet(r, 5) + wmiGet(r, 6);
@@ -5909,24 +6157,28 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
 }
 
 // The station's power save (boot 10q): once the port is open, the firmware is told what is wanted (the boot argument, then the
-// sysctl), each change logged; level 7 turns it off at every join, so a new association starts from off. One command per turn.
-__attribute__((noinline)) void psTurn()
+// sysctl), each change logged; level 7 turns it off at every join, so a new association starts from off. Uses mobile adaptive
+// inactivity (100 ms quiet / 200 ms burst) and keeps STA PS enabled while AWDL is in idle standby without peers or sync.
+__attribute__((noinline)) void psTurn(uint64_t now)
 {
   if (gPs.generation != gNetLink.generation) {
     gPs.generation = gNetLink.generation;
     gPs.applied = 0;
     gPs.step = 0;
+    gPs.idleMs = 0;
   }
-  const bool awdlActive = gAwdlBridge && gAwdlBridge->state != AwdlState::Off;
-  const uint32_t want = (!awdlActive && __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE)) ? 1u : 0u;
-  if (want == gPs.applied) {
+  const bool awdlBusy = gAwdlBridge && gAwdlBridge->radioBusy();
+  const uint32_t want = (!awdlBusy && __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE)) ? 1u : 0u;
+  const uint32_t wantIdleMs = want ? staPsInactivityMs(gArgs.psIdleMs, now, gL8.lastTrafficAt) : 0u;
+  const bool needIdleUpdate = want && gPs.applied == 1u && gPs.step == 0 && wantIdleMs != gPs.idleMs;
+  if (want == gPs.applied && !needIdleUpdate) {
     if (!want) gPs.step = 0;
     if (gPs.step == 0) return;
   }
   WmiWriter w;
   uint32_t n = 0;
-  if (want && gPs.step == 0)
-    n = assocBuildStaPsParam(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, kWmiStaPsParamInactivityTime, gArgs.psIdleMs);
+  if ((want && gPs.step == 0) || needIdleUpdate)
+    n = assocBuildStaPsParam(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, kWmiStaPsParamInactivityTime, wantIdleMs);
   else
     n = assocBuildPowersaveMode(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, want ? kWmiStaPsOn : kWmiStaPsOff);
   const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
@@ -5938,16 +6190,21 @@ __attribute__((noinline)) void psTurn()
     gPs.applied = want;   // not tried again until the next change
     return;
   }
+  if (needIdleUpdate) {
+    gPs.idleMs = wantIdleMs;
+    return;
+  }
   if (want && gPs.step == 0) {
+    gPs.idleMs = wantIdleMs;
     gPs.step = 1;   // the inactivity time first, then the mode
     return;
   }
   gPs.step = 0;
   gPs.applied = want;
   ++gPs.changes;
-  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (%s)",
-       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes,
-       awdlActive ? "AWDL active" : "machdep.sm8750_wifi_ps");
+  note("level 8: power save %s (the station's mode %u, inactivity %u ms), association generation %u, change %u (%s)",
+       want ? "on" : "off", want, gPs.idleMs, gPs.generation, gPs.changes,
+       awdlBusy ? "AWDL active" : "machdep.sm8750_wifi_ps");
 }
 
 // The counters, in lines short enough for the console (boot 10e: the console and the kernel log cut a line at about 250
@@ -6249,7 +6506,15 @@ void level8Follow(uint64_t now)
   if (up && !gL8.txUp) {
     gL8.txUp = true;
     const HttPeerMap *peer = httPeerMapOf(gHtt, gLink.options.vdevId, gSta.bssid);
-    if (gArgs.l8 & kL8Tx) dpTxSetupPeer(gDp, gChipIo, gLink.options.vdevId, kDpPdevSingle, peer);
+    if (gArgs.l8 & kL8Tx) {
+      dpTxSetupPeer(gDp, gChipIo, gLink.options.vdevId, kDpPdevSingle, peer);
+      if (gDp.txReady && gTxLock) {
+        IOLockLock(gTxLock);
+        gDp.directTx = true;
+        gTxDirectReady = true;
+        IOLockUnlock(gTxLock);
+      }
+    }
     if (staEnterpriseActive(gSta) && !gSta.authorized) {
       if (gProfileLock) {
         IOLockLock(gProfileLock);
@@ -6294,10 +6559,11 @@ void level8Follow(uint64_t now)
              SM8750_WIFI_POST_JOIN_DISCONNECT_GRACE_MS,
              (unsigned long long)(now - gL8.authorizedAt));
       }
+      const bool directStalled = txDirectStop(false);
       dpTxStop(gDp);
       gL8.txUp = false;
       IOLockLock(gTxLock);
-      const bool resume = gTxQueue.stalled;
+      const bool resume = gTxQueue.stalled || directStalled;
       netQueueClear(gTxQueue);
       IOLockUnlock(gTxLock);
       if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
@@ -6310,6 +6576,7 @@ void level8Follow(uint64_t now)
     gL8.txUp = false;
     gL8.linkUpTold = false;
     gL8.lastReason = uint16_t(gSta.disconnectReason);
+    txDirectStop(false);
     dpTxStop(gDp);
     IOLockLock(gNetLock);
     gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
@@ -6322,6 +6589,7 @@ void level8Follow(uint64_t now)
     for (unsigned i = 0; i < SM8750_WIFI_ASSOC_SSID_MAX; ++i) gNetLink.ssid[i] = 0;
     gNetLink.joinGeneration = 0;
     gNetLink.rateMbps = 0;
+    updateTxFastGateLocked();
     IOLockUnlock(gNetLock);
     if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
     IOLockLock(gTxLock);
@@ -6631,11 +6899,14 @@ void level8Requests(uint64_t now)
 void level8Transmit()
 {
   // Reap completed TX cookies before taking gTxLock so PCIe MMIO never runs under gTxLock.
-  if (gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
-  // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell once outside gTxLock.
-  // One slice can fill up to kDpTxBuffers; re-enter the worker loop between slices so RX and WMI control get a turn.
+  if (gDp.programmed) dpReapTx(gDp, gChipIo);
+  const uint32_t tclFree0 = gDp.txReady ? dpTclFree(gDp) : 0u;
+  uint32_t tclBudget = tclFree0;
+  static DpStagedTx gDirectBatch[kDpTclEntries];   // ladder-thread-only: keeps 6 KiB off the kernel stack
+  uint32_t directCount = 0;
   bool staged = false;
   IOLockLock(gTxLock);
+  dpRecycleReapedTx(gDp);
   const TxSlice slice = netDrain(kDpTxBuffers, [&] {
     NetFrame *f = netQueuePeek(gTxQueue);
     if (!f) return TxStep::empty;
@@ -6650,6 +6921,7 @@ void level8Transmit()
     if (dpStageTx(gDp, f->payload(), f->length, f->csumFlags, &f->dma, &f->bus)) {
       if (f->dma) ++gTxSwaps;
       staged = true;
+      if (tclBudget) --tclBudget;
       netQueuePop(gTxQueue, true);
       return TxStep::advanced;
     }
@@ -6657,10 +6929,33 @@ void level8Transmit()
     gRingFull += gDp.st.txRingFull - ringFull;
     return TxStep::blocked;
   });
-  if (slice == TxSlice::budget && netQueueCount(gTxQueue)) ++gTxBudget;
-  const bool resume = netQueueResume(gTxQueue);
+  // Pop already-copied direct-DMA TX cookies up to available TCL ring slots (zero memcpy under gTxLock).
+  while (directCount < tclBudget && directCount < kDpTclEntries && dpStagedPop(gDp, gDirectBatch[directCount]))
+    ++directCount;
+  if ((slice == TxSlice::budget && netQueueCount(gTxQueue)) || (directCount == tclBudget && gDp.stagedCount)) ++gTxBudget;
+  if (gDp.stagedCount && tclBudget == 0u) ++gRingFull;
+  const bool resume = netQueueResume(gTxQueue) || dpStagedResume(gDp);
   if (resume) ++gTxResumes;
   IOLockUnlock(gTxLock);
+
+  // Write TCL descriptors for direct-DMA cookies completely outside gTxLock (zero memcpy, zero lock contention).
+  uint32_t releaseCount = 0;
+  for (uint32_t i = 0; i < directCount; ++i) {
+    const DpStagedTx &s = gDirectBatch[i];
+    const auto traffic = NetTraffic(s.traffic);
+    const bool allowNativeEap = traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
+    const bool allowFrame = traffic == NetTraffic::handshake || allowNativeEap || gSta.authorized;
+    if (gDp.txReady && allowFrame && dpStageTxCookie(gDp, s.cookie, s.length, s.csumFlags)) {
+      staged = true;
+    } else {
+      gDirectBatch[releaseCount++] = s;
+    }
+  }
+  if (releaseCount) {
+    IOLockLock(gTxLock);
+    for (uint32_t i = 0; i < releaseCount; ++i) dpReleaseTxCookie(gDp, gDirectBatch[i].cookie);
+    IOLockUnlock(gTxLock);
+  }
   if (staged) dpFlushTx(gDp, gChipIo);
   if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
 }
@@ -6696,17 +6991,38 @@ bool turnMoves()
 // The end of a turn of level 7's loops; `seen` and `mark` are from its beginning, `until` is the caller's own deadline.
 void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
 {
-  if (turnMark() != mark) return;
-  uint32_t ms = turnMoves() ? kStepMs : kSleepMaxMs;
   const uint64_t now = nowMs();
-  if (gAwdlBridge) {
-    const uint32_t capped = gAwdlBridge->limitSleep(now, ms);
-    ms = capped ? capped : kStepMs;   // a due template may be waiting for WMI credits
+  if (turnMark() != mark) {
+    if (gMhiPmActive) gMhiPm.noteActivity(now);
+    return;
   }
-  if (until && until <= now) return;
-  const uint64_t dues[] = {until, gL8.disconnectGraceUntil};
-  for (const uint64_t due : dues)
-    if (due > now && due - now < ms) ms = uint32_t(due - now);
+  const bool moves = turnMoves();
+  const bool allowMhiSleep = !moves && gMhiPmActive && gArgs.wake && !cePending(gCe) &&
+      !(gL8.on && dpTrafficPending(gDp)) && (!gAwdlBridge || !gAwdlBridge->radioBusy()) && gBgScan != kBgScanSent && !nameScanActive(gNameScan);
+  if (allowMhiSleep) {
+    gMhiPm.maybeIdle(gMhiIo, gMhiRegLen, now, allowMhiSleep, nocVoteLow);
+  }
+  // Bound first lost-MSI latency even before SleepWatch detects it.
+  const uint64_t idle = now >= gL8.lastTrafficAt ? now - gL8.lastTrafficAt : 0;
+  uint32_t ms = moves ? kStepMs : !gL8.live || gSleepWatch.lost ? 1000u :
+                idle < 2000 ? 250u : idle < 10000 ? 1000u : idle < 60000 ? 5000u : 30000u;
+  const bool statsDemand = __atomic_load_n(&gStatsDemand, __ATOMIC_ACQUIRE) != 0;
+  const uint64_t statsDue =
+      gL8.live ? gStatsPolicy.nextDueMs(gDp.st.txFrames, gDp.st.rxFrames, gArgs.l8status != 0 || statsDemand) : 0;
+  const uint64_t statusDue = (gArgs.l8status && gL8.live) ? gL8.lastStatus + gArgs.l8status : 0;
+  const uint64_t psDue = (gL8.live && gSta.authorized && gPs.applied == 1u && gPs.idleMs > kPsIdleDeepMs && gL8.lastTrafficAt)
+                             ? gL8.lastTrafficAt + kPsBurstWindowMs
+                             : 0;
+  const uint64_t awdlDue = gAwdlBridge ? gAwdlBridge->nextWakeMs() : 0;
+  const uint64_t mhiDue = allowMhiSleep ? gMhiPm.nextDeadlineMs() : 0;
+  const uint64_t dues[] = {until, gL8.disconnectGraceUntil > now ? gL8.disconnectGraceUntil : 0, gL8.nextPointers,
+                           gBgScan == kBgScanOver ? gBgScanNext : 0, statusDue, statsDue, psDue, awdlDue,
+                           mhiDue};
+  for (const uint64_t due : dues) {
+    if (!due) continue;
+    if (due <= now) { ms = 1; break; }
+    if (due - now < ms) ms = uint32_t(due - now);
+  }
   workSleep(seen, ms, [] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp)); });
 }
 
@@ -6781,6 +7097,7 @@ void level8Turn(uint64_t now)
   level8Selection();
   level8Follow(now);   // the association's answer of this turn first: message 1 may be in the same turn's frames
   level8PushEnterprisePmk();   // flush pending native 802.1X PMK before dpPoll() delivers EAPOL-Key M1
+  const uint32_t rxBefore = gDp.st.rxFrames, txBefore = gDp.st.txFrames;
   {
     bool attached = false;
     sm8750_wifi_net_client client = {};
@@ -6842,19 +7159,26 @@ void level8Turn(uint64_t now)
   level8Requests(now);
   awdlTurn(gLevel7Owner, now);
   level8Transmit();
+  if (gDp.st.rxFrames != rxBefore || gDp.st.txFrames != txBefore) {
+    gL8.lastTrafficAt = now;
+    if (gMhiPmActive) gMhiPm.noteActivity(now);
+  }
   if (gL8.live && gL8.nextPointers && now >= gL8.nextPointers) {
     level8Pointers(now, "after the association");
     gL8.nextPointers = now - gL8.associatedAt < 1000 ? now + 50 : now - gL8.associatedAt < 10000 ? now + 1000 : 0;
   }
   if (gL8.live && !gRelRecordsLogged && gDp.st.relRecorded >= kDpRelRecords) level8Releases("after 16 releases", true);
-  if (gL8.live && gSta.authorized) psTurn();
+  if (gL8.live && gSta.authorized) psTurn(now);
   if (gArgs.l8status && gL8.live && now >= gL8.lastStatus + gArgs.l8status) {
     gL8.lastStatus = now;
     level8Status(now, "while associated");
   }
-  if (gL8.live && now >= gL8.nextCounters) {
+  const bool statsDemand = __atomic_load_n(&gStatsDemand, __ATOMIC_ACQUIRE) != 0;
+  if (gL8.live && gStatsPolicy.due(now, gDp.st.txFrames, gDp.st.rxFrames, gArgs.l8status != 0 || statsDemand)) {
+    __atomic_store_n(&gStatsDemand, 0u, __ATOMIC_RELEASE);
     gL8.nextCounters = now + kCountersMs;
     level8AskCounters();
+    gStatsPolicy.asked(now, gDp.st.txFrames, gDp.st.rxFrames);
   }
 }
 
@@ -6869,6 +7193,7 @@ void level8End(IOService *owner, uint64_t now)
     gL8.txUp = false;
     gL8.saeArmedGeneration = 0;
     gSaeRelayDrained = 0;
+    txDirectStop(false);
     dpTxStop(gDp);
     IOLockLock(gNetLock);
     gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
@@ -6881,6 +7206,7 @@ void level8End(IOService *owner, uint64_t now)
     for (unsigned i = 0; i < SM8750_WIFI_ASSOC_SSID_MAX; ++i) gNetLink.ssid[i] = 0;
     gNetLink.joinGeneration = 0;
     gNetLink.rateMbps = 0;
+    updateTxFastGateLocked();
     IOLockUnlock(gNetLock);
     if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
     gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
@@ -7060,7 +7386,8 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
     gLink.scan.keepSet = gSta.vdevUp && !gSta.disconnect;
     for (unsigned k = 0; k < 6; ++k) gLink.scan.keepBssid[k] = gLink.scan.keepSet ? gSta.bssid[k] : 0;
     if (gBgScanIdle) scanRoundBegin(gLink.scan);
-    const uint32_t every = idle && now < gBgScanQuickUntil && gArgs.bgScanS > kBgScanQuickS ? kBgScanQuickS : gArgs.bgScanS;
+    const uint32_t baseEvery = idle && now < gBgScanQuickUntil && gArgs.bgScanS > kBgScanQuickS ? kBgScanQuickS : gArgs.bgScanS;
+    const uint32_t every = gBgScanBackoff.nextIntervalS(baseEvery, !idle && gL8.live, gL8.beacon.read());
     gBgScanNext = every ? now + uint64_t(every) * 1000 : 0;
     note("level 7: background scan: %u channel(s), %s",
          request.channelCount, rc == 1 ? "asked for" : "NOT sent (the command could not be built or was refused)");
@@ -7374,6 +7701,7 @@ void chipDown(PowerState &power, const Options &opt)
 // mappings, BAR0's, the join profile, the 802.1X port and en0's attachment are kept.
 __attribute__((noinline)) void ladderReset()
 {
+  txDirectStop(true);
   // No producer may retain an address in the arena across a radio reset.
   if (gTxLock) {
     IOLockLock(gTxLock);
@@ -7431,6 +7759,11 @@ __attribute__((noinline)) void ladderReset()
   gStaPlanned = false;
   gL7EndedOnRequest = false;
   renew(gL8);
+  gStatsPolicy.reset();
+  gBgScanBackoff.reset();
+  gMhiPmActive = false;
+  gMhiPm.reset(nowMs(), true);
+  gAspm = PcieAspmState{};
   if (gPortLock) {
     IOLockLock(gPortLock);
     netKeysRadioReset(gKeys);
@@ -7470,7 +7803,7 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
     liveScanTurn(owner, now, false);   // (between joins: an ask ends at once)
     if (gArgs.level >= 8) level8Turn(now);
     if (gDp.rxHalted) return "RX mapping lost";
-    if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
+    if (mhiCheckEventsAndHealth(now)) {
       gChipDead = true;
       return "the chip died";
     }
@@ -7682,22 +8015,6 @@ int level7(IOService *owner)
   // the night costs a join every 5 minutes and is joined again when it is back)
   static const uint32_t kRejoinBackoffMs[] = {2000, 5000, 10000, 20000, 30000, 60000, 60000, 120000, 300000};
   // (a restart's pass begins after the wake that began it: that wake is not one this pass slept through)
-  // WifiPbl.h msiEnable selects one PCI MSI message (distinct from the
-  // internal CE/DP vector numbers). ath12k_pci_start avoids forcing ASPM
-  // (MHI M2). Avoid redundant PCIe transactions without forcing L1/L1SS.
-  MhiWatch health;
-  auto chipDead = [&](bool stable) {
-    stable = stable && !gCountryServing && gLink.countryState == kCountryIdle &&
-             gBgScan != kBgScanSent && !nameScanActive(gNameScan);
-    const auto mhi = __atomic_load_n(&gMsiReceiver.takenMhi, __ATOMIC_ACQUIRE);
-    if (!health.due(nowMs(), mhi, __atomic_load_n(&gWakes, __ATOMIC_ACQUIRE),
-                    stable && gMsiLine.live() && !gSleepWatch.inARow)) {
-      __atomic_add_fetch(&gHealthSkipped, 1u, __ATOMIC_RELAXED);
-      return false;
-    }
-    __atomic_add_fetch(&gHealthChecks, 1u, __ATOMIC_RELAXED);
-    return mhiHealth(gMhiIo, gBoot.bhi).dead();
-  };
   uint32_t joins = 0, rejoinStep = 0, wakesSeen = gWakes, sleepsSeen = gSleeps;
   bool stoppedOnRequest = false;
   uint64_t stopRequestedAt = 0;
@@ -7719,7 +8036,7 @@ int level7(IOService *owner)
          unsigned(gLastNet.channel));
   }
   for (;;) {
-  health.until = 0;  // check the first turn after leaving a station
+  gLastHealthMs = 0;  // check the first turn after leaving a station
   // In native mode only a fresh SET20 can start a station attempt.
   gLink.hook = staHook;
   for (;;) {
@@ -7742,7 +8059,10 @@ int level7(IOService *owner)
       nameScanStop(ECANCELED, "a join takes the radio");
       break;
     }
-    gUserControl.stopped(user);  // no station exists between joins
+    if (gUserControl.pending(user)) {
+      gUserControl.stopped(user);  // no station exists between joins
+      notifyFrontend();
+    }
     if (request.nativeOwner && !request.terminal && request.result(now) == 9)
       recordAppleJoin(request.generation, 9, now);
     linkRun(gLink, now);
@@ -7751,8 +8071,8 @@ int level7(IOService *owner)
     if (gDp.rxHalted) { why = "RX mapping lost"; break; }
     if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, true, false, true);
     liveScanTurn(owner, now, true);
-    if (gLink.step == kLinkStopped || chipDead(true)) { why = "the idle firmware stopped"; break; }
-    turnSleep(seen, mark, health.until);
+    if (gLink.step == kLinkStopped || mhiCheckEventsAndHealth(now)) { why = "the idle firmware stopped"; break; }
+    turnSleep(seen, mark);
   }
   if (stoppedOnRequest || why) break;
   ++joins;
@@ -7795,7 +8115,7 @@ int level7(IOService *owner)
   uint32_t userStop = 0;
   bool userStopped = false;
   why = nullptr;
-  health.until = 0;
+  gLastHealthMs = 0;
   while (!staFinished(gSta)) {
     const uint32_t seen = gWork.now();
     const uint64_t mark = turnMark(), now = nowMs();
@@ -7932,7 +8252,7 @@ int level7(IOService *owner)
         break;
       }
     }
-    if (chipDead(!stopping && gSta.step == kStaAssociated && gSta.authorized)) {
+    if (mhiCheckEventsAndHealth(now)) {
       note("level 7: the chip reported a system error or its crash dump environment during %s (the last command went out at "
            "step %u)",
            staStepName(gSta.step), gSta.lastCommandStep);
@@ -7940,7 +8260,7 @@ int level7(IOService *owner)
       why = "the chip died";
       break;
     }
-    turnSleep(seen, mark, health.until);
+    turnSleep(seen, mark);
   }
   if (gDp.rxHalted) break;
   // the next pass may be a rejoin whose own scans need the radio, or the loop's end
@@ -7979,7 +8299,10 @@ int level7(IOService *owner)
     if (gUserControl.radioStop()) stoppedOnRequest = true;
     // A power cycle is acknowledged only after physical power down. A
     // station leave completes here, before any new profile is allowed to run.
-    if (!(userStop & WifiUserControl::kCycle)) gUserControl.stopped(userStop);
+    if (!(userStop & WifiUserControl::kCycle)) {
+      gUserControl.stopped(userStop);
+      notifyFrontend();
+    }
     note("Sm8750WifiPowerLifecycleV1 station stopped serial %u: down %u, peer %u, stop %u",
          WifiUserControl::serial(userStop), gSta.downSent ? 1u : 0u, gSta.peerDeleted ? 1u : 0u,
          gSta.vdevStopped ? 1u : 0u);
@@ -8750,6 +9073,9 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   }
   if (stopAsked()) return kPassEnd;
 
+  // Enable PCIe0 ASPM L1, Clock PM, and L1 PM Substates now that MHI/QMI boot has completed (ath12k_pci_aspm_restore).
+  aspmEnableAfterBoot(link);
+
   // ---- level 6 ---------------------------------------------------------------------------------------------------------
   if (gArgs.defer == 3) {
     gSyncAfterLevel5 = 1;
@@ -8791,7 +9117,10 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
                          gArgs.clientWaitMs + 15000;
     if (gArgs.l7hold) levelBegin(7, own > 0xffffffffull ? 0xffffffffu : uint32_t(own));
     else levelEnd();
+    gMhiPm.reset(nowMs(), gArgs.wake != 0);
+    gMhiPmActive = !gDisableRuntimePm && gArgs.level >= 8 && gArgs.wake != 0;
     rc = level7(this);
+    gMhiPmActive = false;
     levelEnd();
     writeSummary("level 7");
     stage(rc ? -718 : 718, rc                  ? "level 7 stopped before its end"
@@ -8873,8 +9202,10 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
       return false;
     }
     const uint32_t idleUser = gUserControl.read();
-    if (gUserControl.pending(idleUser) && !(idleUser & WifiUserControl::kCycle))
+    if (gUserControl.pending(idleUser) && !(idleUser & WifiUserControl::kCycle)) {
       gUserControl.stopped(idleUser);  // level7/its station have ended
+      notifyFrontend();
+    }
     if (gUserControl.radioStop() && (!userParked || (idleUser & WifiUserControl::kCycle))) {
       if (chipOn) { chipDown(power, opt); chipOn = false; }
       const uint32_t user = gUserControl.read();
@@ -8886,7 +9217,10 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
       } else if (!off && !userParked) {
         note("Sm8750WifiPowerLifecycleV1 radio off readback failed serial %u", WifiUserControl::serial(user));
       }
-      if (off) gUserControl.radioOff(user);
+      if (off) {
+        gUserControl.radioOff(user);
+        notifyFrontend();
+      }
       userParked = true;
     }
     if (userParked && WifiUserControl::power(gUserControl.read()) && !gUserControl.radioStop() &&

@@ -310,6 +310,8 @@ int main()
   auto stage = [&](unsigned i) {
     return pool->stage(*restarted, i, restarted->refillVa[i] + kRxDescBytes, 100, 0);
   };
+  // Simulate outstanding loans from earlier batches.
+  for (unsigned i = kDpRxBudget; i < RxPages::loans; ++i) pool->tickets[i].busy = 1;
   for (unsigned i = 0; i < kDpRxBudget - 1; ++i) CHECK(stage(i));
   CHECK(!stage(kDpRxBudget));
   std::thread release([copy = std::move(clone)]() mutable { copy.reset(); });
@@ -730,7 +732,8 @@ int main()
     reoEntry(dp, slot, rx.refillBus[72], 72, uint32_t(sub0.size()), kDpMsduFirst | kDpMsduContinuation);
     slot = (slot + 1) % dp.reo.entries;
     *dp.reo.theirs = slot * dp.reo.words;
-    CHECK(dpPoll(dp, io, deliver) == 1 && got.empty() && dp.rxInContinuation && dp.st.rxMulti == multiCont + 1);
+    CHECK(dpPoll(dp, io, deliver) == 1 && got.empty() && dp.rxInContinuation && dp.reoReasmCount == 1u &&
+          dp.st.rxMulti == multiCont);
     reoEntry(dp, slot, rx.refillBus[73], 73, uint32_t(sub1.size()), kDpMsduFirst);  // trailing buffer of sub0
     slot = (slot + 1) % dp.reo.entries;
     reoEntry(dp, slot, rx.refillBus[74], 74, uint32_t(sub2.size()), kDpMsduLast);   // tainted sub1 of same A-MSDU
@@ -1052,6 +1055,108 @@ int main()
   }) == 2);
   CHECK(callbacks == 2 && dp.rxHalted && dpPoll(dp, io, deliver) == 0);
   CHECK(chip.writes.size() == writes && rx.refillPosted == posted);
+  dp.rxHalted = false;
+  // ---- Stage 3.1: Direct-DMA single-copy TX staging, batched completion reap, and stall/resume hysteresis
+  {
+    arena.used = 0;
+    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx));
+    httFill(rx);
+    dpProgram(dp, io, kMsiAddress);
+    dpTxSetup(dp, io, 0, 0, 0, 0);
+    dp.directTx = true;
+    uint32_t c0 = kDpTxBuffers, c1 = kDpTxBuffers;
+    CHECK(dpClaimTxCookie(dp, c0) && dpClaimTxCookie(dp, c1) && c0 != c1);
+    CHECK(dp.tx[c0].busy && dp.tx[c1].busy);
+    memcpy(dp.tx[c0].va, ip.data(), ip.size());
+    memcpy(dp.tx[c1].va, eapol.data(), eapol.size());
+    CHECK(dpStagedEnqueue(dp, uint16_t(c0), uint16_t(ip.size()), SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4, 0));
+    CHECK(!dpStagedEnqueue(dp, uint16_t(c1), uint16_t(eapol.size()), 0, 1));
+    CHECK(dp.stagedCount == 2u && dp.stagedHighWater == 2u);
+    DpStagedTx s0, s1;
+    CHECK(dpStagedPop(dp, s0) && dpStagedPop(dp, s1) && dp.stagedCount == 0u);
+    CHECK(dpStageTxCookie(dp, s0.cookie, s0.length, s0.csumFlags));
+    CHECK(dpStageTxCookie(dp, s1.cookie, s1.length, s1.csumFlags));
+    dpFlushTx(dp, io);
+    CHECK(dp.st.txDirectFrames == 2u && dp.st.txFrames == 2u && dp.st.txEapol == 1u);
+    // Simulate hardware completions on WBM2SW0: directTx mode collects into dp.reaped[] without mutating freeTx.
+    const uint32_t freeBeforeReap = dp.freeTx;
+    for (uint32_t i = 0; i < 2; ++i) {
+      const uint32_t ck = i == 0 ? c0 : c1;
+      uint8_t *ce = dp.txComp.va + i * dp.txComp.words * 4;
+      put32(ce + 0, uint32_t(dp.tx[ck].bus));
+      put32(ce + 4, (uint32_t(dp.tx[ck].bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | ck << 12);
+      put32(ce + 8, kDpRelSrcTqm);
+    }
+    *dp.txComp.theirs = 2 * dp.txComp.words;
+    CHECK(dpReapTx(dp, io) == 2u && dp.reapedCount == 2u && dp.freeTx == freeBeforeReap);
+    CHECK(dpRecycleReapedTx(dp) == 2u && dp.reapedCount == 0u && !dp.tx[c0].busy && !dp.tx[c1].busy);
+    // Stall/resume hysteresis at kDpTclEntries / 4.
+    dp.stagedStalled = true;
+    CHECK(dpStagedResume(dp) && !dp.stagedStalled);
+  }
+
+  // ---- Stage 3.3: REO2SW1 multi-buffer Ethernet MSDU coalescing (split across 2 dpPoll turns) + owned link desc return
+  {
+    arena.used = 0;
+    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx));
+    httFill(rx);
+    dpProgram(dp, io, kMsiAddress);
+    rx.ring[kHttRefill].announced = true;
+    *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+
+    const uint32_t firstCap = kRxBufferBytes - kRxDescBytes;
+    const uint32_t bigLen = firstCap + 240u;  // 1896 bytes > single-buffer capacity
+    std::vector<uint8_t> big(bigLen);
+    for (uint32_t i = 0; i < bigLen; ++i) big[i] = uint8_t((i * 13u + 7u) & 0xffu);
+    big[0] = 0x00;  // unicast DA
+    big[12] = 0x08; big[13] = 0x00;  // IPv4
+
+    // Populate buffer 30 (firstCap bytes) and buffer 31 (remaining 240 bytes + msdu_done + checksum).
+    uint8_t *va0 = rx.refillVa[30], *va1 = rx.refillVa[31];
+    memset(va0, 0, kRxBufferBytes);
+    memset(va1, 0, kRxBufferBytes);
+    memcpy(va0 + kRxDescBytes, big.data(), firstCap);
+    memcpy(va1 + kRxDescBytes, big.data() + firstCap, bigLen - firstCap);
+    put32(va1 + kRxDescInfo14, kRxDescMsduDone);
+    put32(va1 + kRxDescInfo10, bigLen);
+    put32(va1 + kRxDescInfo11,
+          (kRxDecapEthernet << kRxDescDecapShift) | kRxDescIpv4 | kRxDescTcp | kRxDescIpFixedHdrValid | kRxDescTcpUdpHdrValid);
+
+    got.clear();
+    // Turn 1: continuation buffer 30 only.
+    reoEntry(dp, 0, rx.refillBus[30], 30, bigLen, kDpMsduFirst | kDpMsduContinuation);
+    *dp.reo.theirs = 1 * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 1u && got.empty() && dp.rxInContinuation && dp.reoReasmCount == 1u);
+    // Turn 2: final buffer 31 completes the 2-buffer MSDU.
+    reoEntry(dp, 1, rx.refillBus[31], 31, bigLen, kDpMsduLast);
+    *dp.reo.theirs = 2 * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 1u && !dp.rxInContinuation && dp.reoReasmCount == 0u);
+    CHECK(dp.st.rxCoalesced == 1u && got.size() == 1u && got[0].bytes == big);
+    CHECK(got[0].csumValid == (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4));
+
+    // Owned link descriptor on REO2SW1 recycles its RX buffers and returns the link descriptor via SW2WBM0.
+    const uint32_t linkIdx = 5;
+    uint8_t *link = dp.linkVa + uint64_t(linkIdx) * kDpLinkDescBytes;
+    memset(link, 0, kDpLinkDescBytes);
+    for (uint32_t m = 0; m < 2; ++m) {
+      const uint32_t ck = 40u + m;
+      uint8_t *det = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+      put32(det + 0, uint32_t(rx.refillBus[ck]));
+      put32(det + 4, (uint32_t(rx.refillBus[ck] >> 32) & 0xffu) | kDpRbmSw1 << 8 | ck << 12);
+    }
+    uint8_t *le = dp.reo.va + 2 * dp.reo.words * 4;
+    const uint64_t linkBus = dp.linkBus + uint64_t(linkIdx) * kDpLinkDescBytes;
+    memset(le, 0, dp.reo.words * 4);
+    put32(le + 0, uint32_t(linkBus));
+    put32(le + 4, (uint32_t(linkBus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | linkIdx << 12);
+    put32(le + 28, kDpReoBufTypeLinkDesc);
+    *dp.reo.theirs = 3 * dp.reo.words;
+    const uint32_t recBefore = dp.st.rxRecycled, swBefore = dp.linkReturn.ours;
+    CHECK(dpPoll(dp, io, deliver) == 1u);
+    CHECK(dp.st.rxLinkDesc == 1u && dp.st.rxLinkDescReturned == 1u && dp.st.rxRecycled == recBefore + 2u);
+    CHECK(dp.linkReturn.ours == (swBefore + 1u) % dp.linkReturn.entries);
+  }
+
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);

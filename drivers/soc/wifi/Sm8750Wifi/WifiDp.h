@@ -79,6 +79,13 @@ struct DpTxBuf {
   bool busy = false;
 };
 
+struct DpStagedTx {
+  uint16_t cookie = 0;
+  uint16_t length = 0;
+  uint32_t csumFlags = 0;
+  uint8_t traffic = 0;
+};
+
 // An A-MSDU's rx_mpdu_start, from its first MSDU: the receive DMA does not write it into the later MSDUs' buffers (Linux
 // reads it per MSDU, but drops no unicast frame on it; en0's check while AWDL receives does).
 struct DpMpduMeta {
@@ -128,7 +135,8 @@ constexpr unsigned kDpRelRecords = 16;
 struct DpStats {
   // receive
   uint32_t rxEntries = 0, rxFrames = 0, rxEapol = 0, rxBytes = 0, rxNotDone = 0, rxBadCookie = 0, rxErrors = 0, rxNullData = 0,
-           rxMulti = 0, rxNotEthernet = 0, rxTooLong = 0, rxLinkDesc = 0, rxRecycled = 0, rxRecycleFull = 0;
+           rxMulti = 0, rxNotEthernet = 0, rxTooLong = 0, rxLinkDesc = 0, rxRecycled = 0, rxRecycleFull = 0,
+           rxCoalesced = 0, rxLinkDescReturned = 0;
   uint32_t excEntries = 0, relEntries = 0, relRecycled = 0, relOther = 0, relDelivered = 0;
   uint32_t excLinks = 0, excBufRecycled = 0, excBufOther = 0, excLinkForeign = 0;   // the exception ring's buffers taken back
   uint32_t excLinksReturned = 0, excLinkReturnFull = 0;                             // SW2WBM0 link descriptor returns
@@ -141,8 +149,8 @@ struct DpStats {
   uint32_t relRecorded = 0;
   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
   // transmit
-  uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
-           txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
+  uint32_t txFrames = 0, txDirectFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0,
+           txCompletions = 0, txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
   uint32_t lastTxReason = 0, lastTxSource = 0;
 };
 
@@ -156,15 +164,25 @@ struct Dp {
   uint32_t freeTx = 0;             // index of first free TX cookie, kDpTxBuffers ends the list
   bool rxHalted = false;  // isolation failure, no new ring traffic until reset
   uint32_t delivering = kRxRefillEntries;  // valid only during a single-MSDU REO callback
+  bool directTx = false;           // true when producer copies mbufs directly into tx[cookie].va via staged[]
+  DpStagedTx staged[kDpTclEntries];
+  uint32_t stagedHead = 0, stagedTail = 0, stagedCount = 0, stagedHighWater = 0;
+  bool stagedStalled = false;
+  uint16_t reaped[kDpTxBuffers] = {};
+  uint32_t reapedCount = 0;
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false, rxInContinuation = false, rxAmsduActive = false;
   DpMpduMeta rxAmsduMpdu;
+  uint16_t reoReasmCookies[kDpReasmMaxBufs] = {};
+  uint32_t reoReasmCount = 0;
+  bool reoReasmFirst = false, reoReasmPoisoned = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
   uint32_t writes = 0;
   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
   uint32_t probeGen = 0, probeIdleMisc = 0;          // block 0's two reads
   uint32_t blocksDone = 0;                           // how many of dpProgramBlocks' blocks ran
   uint8_t errDstReasm[kDpReasmBytes] = {};           // an AWDL MSDU over several buffers of the non-monitor destination ring
+  uint8_t reoReasm[kDpReasmBytes] = {};              // a multi-buffer Ethernet MSDU on REO2SW1
   DpStats st;
 };
 
@@ -252,6 +270,14 @@ inline bool linkReturnFull(const Dp &dp)
 {
   const CeRing &release = dp.linkReturn;
   return (release.ours + 1) % release.entries == slotOf(release, load(release.theirs));
+}
+
+inline bool reoPending(const Dp &dp)
+{
+  if (!pending(dp.reo)) return false;
+  if (!linkReturnFull(dp)) return true;
+  const uint8_t *e = dp.reo.va + dp.reo.ours * dp.reo.words * 4;
+  return !isOwnedLinkDesc(dp, e);
 }
 
 inline bool reoExcPending(const Dp &dp)
@@ -524,6 +550,16 @@ inline void dpTxStop(Dp &dp)
   dp.rxInContinuation = false;
   dp.rxAmsduActive = false;
   dp.rxAmsduMpdu = DpMpduMeta{};
+  if (dp.rx && dp.reoReasmCount) {
+    for (uint32_t i = 0; i < dp.reoReasmCount; ++i) {
+      const uint32_t c = dp.reoReasmCookies[i];
+      if (httRefillReturn(*dp.rx, c, dp.rx->refillBus[c])) ++dp.st.rxRecycled;
+    }
+    httRefillFlush(*dp.rx);
+  }
+  dp.reoReasmCount = 0;
+  dp.reoReasmFirst = false;
+  dp.reoReasmPoisoned = false;
 }
 
 // The receive DMA's ring selection for radio buffer ring `radio` (0, 1): what this chip's host sends for each of them — data
@@ -573,9 +609,13 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
       ++dp.st.txOtherRelease;
     }
     if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
-      dp.tx[cookie].busy = false;
-      dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
-      dp.freeTx = cookie;
+      if (dp.directTx && dp.reapedCount < kDpTxBuffers) {
+        dp.reaped[dp.reapedCount++] = uint16_t(cookie);
+      } else {
+        dp.tx[cookie].busy = false;
+        dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
+        dp.freeTx = cookie;
+      }
     } else ++dp.st.txBadCookie;
     r.ours = (r.ours + 1) % r.entries;
     moved = true;
@@ -583,6 +623,80 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
   }
   if (moved) publishTail(dp, io, r);
   return seen;
+}
+
+// Direct-DMA single-copy TX helpers (protected by caller's TX lock for freeTx/staged; TCL descriptor writes are lockless).
+inline bool dpClaimTxCookie(Dp &dp, uint32_t &cookieOut)
+{
+  const uint32_t c = dp.freeTx;
+  if (c >= kDpTxBuffers) return false;
+  dp.freeTx = dp.tx[c].nextFree;
+  dp.tx[c].busy = true;
+  cookieOut = c;
+  return true;
+}
+
+inline void dpReleaseTxCookie(Dp &dp, uint32_t cookie)
+{
+  if (cookie >= kDpTxBuffers || !dp.tx[cookie].busy) return;
+  dp.tx[cookie].busy = false;
+  dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
+  dp.freeTx = cookie;
+}
+
+inline uint32_t dpRecycleReapedTx(Dp &dp)
+{
+  const uint32_t n = dp.reapedCount;
+  for (uint32_t i = 0; i < n; ++i) dpReleaseTxCookie(dp, dp.reaped[i]);
+  dp.reapedCount = 0;
+  return n;
+}
+
+inline bool dpStagedRoom(const Dp &dp) { return dp.stagedCount < kDpTclEntries; }
+
+// Returns true when the queue transitioned from empty (caller should kick the worker thread).
+inline bool dpStagedEnqueue(Dp &dp, uint16_t cookie, uint16_t length, uint32_t csumFlags, uint8_t traffic)
+{
+  if (dp.stagedCount >= kDpTclEntries) return false;
+  dp.staged[dp.stagedTail] = DpStagedTx{cookie, length, csumFlags, traffic};
+  dp.stagedTail = (dp.stagedTail + 1u) % kDpTclEntries;
+  ++dp.stagedCount;
+  if (dp.stagedCount > dp.stagedHighWater) dp.stagedHighWater = dp.stagedCount;
+  return dp.stagedCount == 1u;
+}
+
+inline bool dpStagedPop(Dp &dp, DpStagedTx &out)
+{
+  if (!dp.stagedCount) return false;
+  out = dp.staged[dp.stagedHead];
+  dp.stagedHead = (dp.stagedHead + 1u) % kDpTclEntries;
+  --dp.stagedCount;
+  return true;
+}
+
+inline bool dpStagedResume(Dp &dp)
+{
+  if (!dp.stagedStalled || dp.stagedCount > kDpTclEntries / 4u) return false;
+  dp.stagedStalled = false;
+  return true;
+}
+
+inline void dpStagedClear(Dp &dp)
+{
+  DpStagedTx s;
+  while (dpStagedPop(dp, s)) dpReleaseTxCookie(dp, s.cookie);
+  dp.stagedHead = dp.stagedTail = dp.stagedCount = 0;
+  dp.stagedStalled = false;
+}
+
+inline uint32_t dpTclFree(const Dp &dp)
+{
+  using namespace dpdetail;
+  const CeRing &r = dp.tcl;
+  if (!r.entries) return 0;
+  const uint32_t theirs = slotOf(r, load(r.theirs));
+  const uint32_t used = (r.ours + r.entries - theirs) % r.entries;
+  return r.entries - 1u - used;
 }
 
 // Translate SM8750_WIFI_CSUM_* transmit offload requests into TCL descriptor info2 enable bits.
@@ -673,6 +787,43 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
   ++dp.st.txFrames;
   dp.st.txBytes += length;
   if (frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
+  return true;
+}
+
+// Write a TCL descriptor for a DMA TX buffer already populated by the producer (zero memcpy, zero MMIO).
+inline bool dpStageTxCookie(Dp &dp, uint16_t cookie, uint16_t length, uint32_t csumFlags = 0)
+{
+  using namespace dpdetail;
+  if (!dp.txReady) {
+    ++dp.st.txNotReady;
+    return false;
+  }
+  if (cookie >= kDpTxBuffers || !dp.tx[cookie].busy || length < 14 || length > kDpTxBufferBytes) {
+    ++dp.st.txTooLong;
+    return false;
+  }
+  CeRing &r = dp.tcl;
+  const uint32_t theirs = slotOf(r, load(r.theirs));
+  if ((r.ours + 1u) % r.entries == theirs) {
+    ++dp.st.txRingFull;
+    return false;
+  }
+  DpTxBuf &b = dp.tx[cookie];
+  b.length = length;
+  uint8_t *e = r.va + r.ours * r.words * 4;
+  put32(e + 0, uint32_t(b.bus & 0xffffffffu));
+  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(cookie) & 0xfffffu) << 12);
+  put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);
+  put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
+  put32(e + 16, (uint32_t(length) & 0xffffu) | dpTclCksumBits(csumFlags));
+  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
+  put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
+  put32(e + 28, 0);
+  r.ours = (r.ours + 1u) % r.entries;
+  ++dp.st.txFrames;
+  ++dp.st.txDirectFrames;
+  dp.st.txBytes += length;
+  if (b.va[12] == 0x88 && b.va[13] == 0x8e) ++dp.st.txEapol;
   return true;
 }
 
@@ -888,6 +1039,75 @@ inline bool deliverOther(const uint8_t *va, bool first, bool last, bool continua
   return true;
 }
 
+// Multi-buffer Ethernet MSDU coalescing on REO2SW1 (2..kDpReasmMaxBufs buffers): mpdu_start and L3 pad from buffer 0,
+// msdu_end (done, length, decap, errors, checksum) from last buffer. Preserves CVE-2020-24588 A-MSDU checks.
+template <bool Awdl, class Deliver, class DeliverEx>
+inline bool deliverCoalescedEn0(Dp &dp, const uint8_t *const *vas, uint32_t count, bool first, bool last,
+                                DpMpduMeta *amsduMpdu, bool hasAmsduMpdu, Deliver &deliver, DeliverEx &deliverEx)
+{
+  if (!vas || count < 2u || count > kDpReasmMaxBufs) return false;
+  if (!first && (!amsduMpdu || !hasAmsduMpdu)) return false;
+  const uint8_t *firstVa = vas[0], *lastVa = vas[count - 1u];
+  if (!firstVa || !lastVa) return false;
+  const uint32_t info14 = get32(lastVa + kRxDescInfo14), info13 = get32(lastVa + kRxDescInfo13);
+  const uint32_t info5 = get16(lastVa + kRxDescInfo5), info7 = get16(lastVa + kRxDescInfo7), info11 = get32(lastVa + kRxDescInfo11);
+  const uint32_t mpduInfo6 = get32(firstVa + kRxDescMpduInfo6);
+  const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
+  const uint32_t totalLen = get32(lastVa + kRxDescInfo10) & kRxDescMsduLenMask;
+  const uint32_t decap = (info11 >> kRxDescDecapShift) & kRxDescDecapMask;
+  const bool amsdu = !first || !last || ((mpduInfo6 & kRxDescMpduAmsduPresent) != 0);
+  if (!(info14 & kRxDescMsduDone) || (info13 & kRxDescErrors) || (info7 & kRxDescAmsduParserErr) ||
+      (info13 & kRxDescNullData) || decap != kRxDecapEthernet)
+    return false;
+  if (totalLen < 14u || totalLen > kDpReasmBytes || kRxDescBytes + pad >= kRxBufferBytes) return false;
+  const uint32_t firstCap = kRxBufferBytes - kRxDescBytes - pad;
+  const uint32_t contCap = kRxBufferBytes - kRxDescBytes;
+  uint32_t rem = totalLen, outOff = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!vas[i]) return false;
+    const uint32_t hdrOff = (i == 0u) ? (kRxDescBytes + pad) : kRxDescBytes;
+    const uint32_t cap = (i == 0u) ? firstCap : contCap;
+    uint32_t take = 0;
+    if (i + 1u < count) {
+      if (rem <= cap) return false;  // malformed/short continuation chain
+      take = cap;
+    } else {
+      if (rem == 0u || rem > cap) return false;
+      take = rem;
+    }
+    __builtin_memcpy(dp.reoReasm + outOff, vas[i] + hdrOff, take);
+    outOff += take;
+    rem -= take;
+  }
+  if (rem != 0u || outOff != totalLen) return false;
+  const bool eapol = dp.reoReasm[12] == 0x88 && dp.reoReasm[13] == 0x8e;
+  const bool group = (info13 & kRxDescMcbc) != 0;
+  if (amsdu && ((first && isRfc1042Da(dp.reoReasm)) || eapol || group)) return false;
+  ++dp.st.rxFrames;
+  ++dp.st.rxCoalesced;
+  dp.st.rxBytes += totalLen;
+  if (eapol) {
+    ++dp.st.rxEapol;
+    dp.st.lastEapolLength = totalLen;
+  }
+  const uint32_t csumValid = eapol ? 0u : dpRxCksumValid(info11, info13);
+  if constexpr (Awdl) {
+    DpRxMeta meta;
+    if (!first && amsduMpdu && hasAmsduMpdu) {
+      extractRxMetaWithMpdu(meta, *amsduMpdu, lastVa, first, last);
+    } else {
+      extractRxMeta(meta, firstVa, lastVa, first, last);
+      if (first && !last && amsduMpdu) captureMpduMeta(*amsduMpdu, meta);
+    }
+    meta.fromErrDst = false;
+    meta.csumValid = csumValid;
+    deliverEx(eapol ? kDpRxEapol : kDpRxEthernet, meta, dp.reoReasm, totalLen);
+  } else {
+    deliver(eapol ? kDpRxEapol : kDpRxEthernet, dp.reoReasm, totalLen, csumValid);
+  }
+  return true;
+}
+
 // An AWDL MSDU over 2..kDpReasmMaxBufs buffers of the non-monitor destination ring, copied into dp.errDstReasm and delivered
 // as kDpRxOther: mpdu_start and the payload's L3 padding in buffer 0, the finished msdu_end (done, total length, decapsulation,
 // errors) in the last buffer, each later buffer's payload right after its descriptor.
@@ -940,7 +1160,7 @@ inline bool deliverCoalescedEx(Dp &dp, const uint8_t *const *vas, uint32_t count
 inline bool dpTrafficPending(const Dp &dp)
 {
   if (!dp.programmed) return false;
-  return dpdetail::pending(dp.reo) || dpdetail::pending(dp.txComp) || dpdetail::reoExcPending(dp) ||
+  return dpdetail::reoPending(dp) || dpdetail::pending(dp.txComp) || dpdetail::reoExcPending(dp) ||
          dpdetail::errDstPending(dp) || dpdetail::pending(dp.rel3) || (dp.rx && dp.rx->returnCount && httRefillFree(*dp.rx));
 }
 
@@ -948,7 +1168,7 @@ inline bool dpTrafficPending(const Dp &dp)
 // refill ring).
 inline bool dpWaitsForRoom(const Dp &dp)
 {
-  return dp.programmed && (dpdetail::pending(dp.reoExc) || (dp.rx && dp.rx->returnCount));
+  return dp.programmed && (dpdetail::pending(dp.reo) || dpdetail::pending(dp.reoExc) || (dp.rx && dp.rx->returnCount));
 }
 
 // AWDL's receive on or off (WifiAwdlBridge.h, from the MD/MO selection's first send until it is taken back): while on, the
@@ -981,22 +1201,64 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
   // ---- received MSDUs
   {
     CeRing &r = dp.reo;
+    CeRing &release = dp.linkReturn;
     const uint32_t available = pending(r);
     const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
+    uint32_t releaseFree = linkReturnFree(dp);
+    const uint32_t releaseStart = release.ours;
     bool moved = false;
+    auto abortReoReasm = [&](HttRx *rx) {
+      if (dp.reoReasmCount) {
+        dp.st.rxMulti += dp.reoReasmCount;
+        if (rx) {
+          for (uint32_t k = 0; k < dp.reoReasmCount; ++k) {
+            const uint32_t c = dp.reoReasmCookies[k];
+            if (httRefillReturn(*rx, c, rx->refillBus[c])) ++dp.st.rxRecycled;
+          }
+        }
+      }
+      dp.reoReasmCount = 0;
+      dp.reoReasmFirst = false;
+      dp.reoReasmPoisoned = false;
+      dp.rxInContinuation = false;
+    };
     for (uint32_t i = 0; i < budget; ++i) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
+      const uint32_t info0 = get32(e + 28), msdu = get32(e + 16);
+      if (info0 & kDpReoBufTypeLinkDesc) {
+        const bool owned = isOwnedLinkDesc(dp, e);
+        if (owned && releaseFree == 0u) {
+          ++dp.st.excLinkReturnFull;
+          break;
+        }
+        r.ours = (r.ours + 1) % r.entries;
+        moved = true;
+        ++seen;
+        ++dp.st.rxEntries;
+        ++dp.st.rxLinkDesc;
+        abortReoReasm(dp.rx);
+        dp.rxAmsduActive = false;
+        dp.rxAmsduMpdu = DpMpduMeta{};
+        if (owned) {
+          const uint32_t index = cookieOf(e);
+          const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+          HttRx *rx = dp.rx;
+          for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+            const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+            const uint64_t bus = addrOf(info);
+            if (!bus) break;
+            if (rx && httRefillReturn(*rx, cookieOf(info), bus)) ++dp.st.rxRecycled;
+          }
+          pushLinkReturn(release, get32(e + 0), get32(e + 4));
+          --releaseFree;
+          ++dp.st.rxLinkDescReturned;
+        }
+        continue;
+      }
       r.ours = (r.ours + 1) % r.entries;
       moved = true;
       ++seen;
       ++dp.st.rxEntries;
-      const uint32_t info0 = get32(e + 28), msdu = get32(e + 16);
-      if (info0 & kDpReoBufTypeLinkDesc) {   // a link descriptor on the data ring: not ours to read at this level
-        dp.rxAmsduActive = false;
-        dp.rxAmsduMpdu = DpMpduMeta{};
-        ++dp.st.rxLinkDesc;
-        continue;
-      }
       // Track multi-buffer MSDU continuation chains (ath12k/wifi7/dp_rx.c:778-783) and per-MPDU A-MSDU allow-list state
       // (CVE-2020-24588): non-first subframes are delivered only while every prior subframe of the same MPDU passed cleanly
       // on REO2SW1, preventing forged subframe-2 delivery after subframe 1 fails or is diverted to another ring.
@@ -1004,7 +1266,6 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       const bool first = (msdu & kDpMsduFirst) != 0;
       const bool last = (msdu & kDpMsduLast) != 0;
       const bool wasInCont = dp.rxInContinuation;
-      const bool inCont = wasInCont || cont;
       dp.rxInContinuation = cont;
       if (first && !wasInCont) {
         dp.rxAmsduActive = false;
@@ -1013,17 +1274,65 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       const uint32_t cookie = cookieOf(e);
       HttRx *rx = dp.rx;
       if (!rx || cookie + 1 >= kRxRefillEntries || addrOf(e) != rx->refillBus[cookie]) {
+        abortReoReasm(rx);
+        dp.rxInContinuation = cont;
+        if (cont) dp.reoReasmPoisoned = true;
         dp.rxAmsduActive = false;
         dp.rxAmsduMpdu = DpMpduMeta{};
         ++dp.st.rxBadCookie;
         continue;
       }
-      const uint8_t *va = rx->refillVa[cookie];
+      uint8_t *va = rx->refillVa[cookie];
+      if (cont) {
+        if (dp.reoReasmCount == 0u && !dp.reoReasmPoisoned) dp.reoReasmFirst = first;
+        if (!dp.reoReasmPoisoned && va && dp.reoReasmCount + 1u < kDpReasmMaxBufs) {
+          dp.reoReasmCookies[dp.reoReasmCount++] = uint16_t(cookie);
+          continue;   // hold until the final buffer of this MSDU arrives
+        }
+        dp.reoReasmPoisoned = true;
+        dp.rxAmsduActive = false;
+        dp.rxAmsduMpdu = DpMpduMeta{};
+        ++dp.st.rxMulti;
+        if (httRefillReturn(*rx, cookie, rx->refillBus[cookie])) ++dp.st.rxRecycled;
+        continue;
+      }
+      if (dp.reoReasmCount > 0u || dp.reoReasmPoisoned) {
+        bool delivered = false;
+        if (!dp.reoReasmPoisoned && va && dp.reoReasmCount < kDpReasmMaxBufs) {
+          const uint8_t *vas[kDpReasmMaxBufs] = {};
+          for (uint32_t k = 0; k < dp.reoReasmCount; ++k) vas[k] = rx->refillVa[dp.reoReasmCookies[k]];
+          vas[dp.reoReasmCount] = va;
+          if (!dp.reoReasmFirst && !dp.rxAmsduActive) {
+            delivered = false;
+          } else {
+            delivered = deliverCoalescedEn0<Awdl>(dp, vas, dp.reoReasmCount + 1u, dp.reoReasmFirst, last,
+                                                  &dp.rxAmsduMpdu, dp.rxAmsduActive, deliver, deliverEx);
+            if (dp.rxHalted) return seen;
+          }
+        }
+        if (!delivered) {
+          dp.rxAmsduActive = false;
+          dp.rxAmsduMpdu = DpMpduMeta{};
+          dp.st.rxMulti += dp.reoReasmCount + 1u;
+        } else {
+          dp.rxAmsduActive = !last;
+          if (!dp.rxAmsduActive) dp.rxAmsduMpdu = DpMpduMeta{};
+        }
+        for (uint32_t k = 0; k < dp.reoReasmCount; ++k) {
+          const uint32_t c = dp.reoReasmCookies[k];
+          if (httRefillReturn(*rx, c, rx->refillBus[c])) ++dp.st.rxRecycled;
+        }
+        if (httRefillReturn(*rx, cookie, rx->refillBus[cookie])) ++dp.st.rxRecycled;
+        dp.reoReasmCount = 0;
+        dp.reoReasmFirst = false;
+        dp.reoReasmPoisoned = false;
+        continue;
+      }
       if (Awdl && allowNonEth && va && decapOf(va) != kRxDecapEthernet) {
         dp.rxAmsduActive = false;
         dp.rxAmsduMpdu = DpMpduMeta{};
-        if (!inCont) deliverOther(va, first, last, false, false, false, deliverEx);
-      } else if (inCont || (!first && !dp.rxAmsduActive)) {
+        deliverOther(va, first, last, false, false, false, deliverEx);
+      } else if (!first && !dp.rxAmsduActive) {
         dp.rxAmsduActive = false;
         dp.rxAmsduMpdu = DpMpduMeta{};
         ++dp.st.rxMulti;
@@ -1038,6 +1347,10 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       }
       // Retain completed buffers until all synchronous deliver callbacks finish; flush once at end of poll.
       if (httRefillReturn(*rx, cookie, rx->refillBus[cookie])) ++dp.st.rxRecycled;
+    }
+    if (release.ours != releaseStart) {
+      mb();
+      write(dp, io, release.r2, release.ours * release.words);
     }
     // A failed drain can reset the endpoint. Stop before any further MMIO.
     if (!finish()) return seen;

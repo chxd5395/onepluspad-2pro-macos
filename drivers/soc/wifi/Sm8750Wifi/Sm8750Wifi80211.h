@@ -68,7 +68,6 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   using State = sm8750wifi::a80211::State;
   using Seen = sm8750wifi::a80211::Seen;
   static constexpr unsigned kReportMs = 60000;
-  static constexpr unsigned kAssociationTickMs = 250;
   static constexpr unsigned kAssociateWaitMs = 8000, kAssociateWaitStepMs = 20;   // ASSOCIATE's bounded wait for an outcome
   static constexpr uint32_t kScanLinesMax = 400;   // two lines a scan: about 200 scans, the first half hour of a boot
 
@@ -140,6 +139,7 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   void setOverride(bool on, bool onInterface);
   void applyInterfaceBinding(bool on);
   void linkChanged(bool up) override;
+  void stateChanged() override { arm(fAssociationCall, 0); }
   errno_t mediaIoctl(struct ifmediareq *m);
   void applyMedium();
   void applyGrant(bool on);
@@ -147,11 +147,12 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   // Armed only while the driver runs, and counted: stop() waits for every call to be out of its callback (review F4).
   void arm(thread_call_t call, unsigned ms)
   {
-    if (fStopping) return;
+    if (fStopping || !call) return;
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     __atomic_fetch_add(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
-    thread_call_enter_delayed(call, deadline);
+    if (thread_call_enter_delayed(call, deadline))
+      __atomic_fetch_sub(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
   }
   // A callback's own frame: it holds the count while it runs, so stop() cannot free under it.
   struct Tick {
@@ -483,7 +484,7 @@ bool Sm8750Wifi80211::start(IOService *provider)
     own->release();
   }
   if (!fPublished) note80211("cannot watch the interface's publication: the apple80211 requests are not answered");
-  arm(fAssociationCall, kAssociationTickMs);
+  arm(fAssociationCall, 0);
   return true;
 }
 
@@ -1336,7 +1337,6 @@ void Sm8750Wifi80211::associationTick(thread_call_param_t p, thread_call_param_t
   self->syncAssociation(true);
   self->countryChanged(false);
   self->radioScanEnds();
-  self->arm(self->fAssociationCall, kAssociationTickMs);
 }
 
 // sheng bit 0x20's answer, their if_ioctl form word for word (WifiNet.cpp:712-719): "the framework lists wireless interfaces

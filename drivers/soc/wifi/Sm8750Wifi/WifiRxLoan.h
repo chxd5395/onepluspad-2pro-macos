@@ -7,7 +7,7 @@
 
 namespace sm8750wifi {
 struct RxPages {
-  static constexpr uint32_t page = 4096, slots = kRxRefillEntries - 1, count = slots + kDpRxBudget;
+  static constexpr uint32_t page = 4096, slots = kRxRefillEntries - 1, loans = 512, count = slots + loans;
   static constexpr uint32_t tables = (count + iova::kL2Entries - 1) / iova::kL2Entries;
   static_assert(kRxBufferBytes <= page && count <= UINT16_MAX && page * iova::kL2Entries == kIovaBlockBytes);
   struct Ticket {
@@ -20,7 +20,7 @@ struct RxPages {
   uint8_t *memory;
   uint64_t *pte, leaf[count], base;
   uint16_t active[slots];
-  Ticket tickets[kDpRxBudget], *batch[kDpRxBudget];
+  Ticket tickets[loans], *batch[kDpRxBudget];
   uint32_t cursor, pending;
   bool disabled;
 
@@ -68,8 +68,8 @@ struct RxPages {
     if (rx.refillVa[cookie] != va || rx.refillBus[cookie] != base + old * page ||
         offset < kRxDescBytes || offset > kRxDescBytes + kRxDescL3PadMask || offset + len > kRxBufferBytes ||
         pte[old] != leaf[old]) return false;
-    for (unsigned i = 0; i < kDpRxBudget; ++i) {
-      Ticket &t = tickets[cursor++ % kDpRxBudget];
+    for (unsigned i = 0; i < loans; ++i) {
+      Ticket &t = tickets[cursor++ % loans];
       if (__atomic_load_n(&t.busy, __ATOMIC_ACQUIRE)) continue;
       __atomic_store_n(&t.busy, 1u, __ATOMIC_RELAXED);
       // A returned page can contain network stack writes. Clear its entire
