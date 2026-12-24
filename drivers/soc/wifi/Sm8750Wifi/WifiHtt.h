@@ -59,9 +59,14 @@ struct HttRx {
   uint64_t refillBus[kRxRefillEntries] = {};
   uint8_t *refillVa[kRxRefillEntries] = {};   // level 8 reads the received frames out of them
   static_assert(kRxRefillEntries - 1 <= UINT16_MAX && kRxRefillEntries - 1 <= kRxBufCookieMask);
+  // Zero-copy RX cluster loans: keep at least half of the 8191 buffers in hardware/refill reserve so mbuf backlog
+  // in user sockets can never starve the radio's MAC buffer rings.
+  static constexpr uint32_t kRxZeroCopyMax = (kRxRefillEntries - 1u) / 2u;
   uint16_t returned[kRxRefillEntries] = {};
   bool held[kRxRefillEntries] = {};
+  uint8_t loaned[kRxRefillEntries] = {};
   uint32_t returnFirst = 0, returnCount = 0;
+  uint32_t loanedCount = 0, loanTotal = 0, loanReclaimed = 0, loanFallback = 0;
   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
   uint32_t rbm = kRxBufRbmFw;
@@ -136,8 +141,10 @@ inline uint32_t slotOf(const HttRing &r, uint32_t words) { return r.entryWords ?
 
 }  // namespace httdetail
 
-// The rings and their buffers out of the window. False when it has no room (nothing the chip knows of has been changed then).
-inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
+// Plan rings from `arena` while reusing a permanent pre-carved RX buffer pool (`poolVa`/`poolBus`). Any cookie still
+// marked loaned in `poolLoaned` (from a prior radio pass) is held out of httFill until extfree reclaims it.
+inline bool httPlanWithPool(HttRx &rx, Arena &arena, bool rbmSw1, uint8_t *const *poolVa, const uint64_t *poolBus,
+                            const uint8_t *poolLoaned)
 {
   using namespace httdetail;
   renew(rx);
@@ -146,8 +153,6 @@ inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
   uint8_t *pointers = arenaAlloc(arena, 4 * 2 * kHttRings, &pointersBus);
   if (!pointers) return false;
   uint32_t index = 0;
-  // The refill ring belongs to radio 0 with no offset (a host-to-firmware ring); the receive DMA's rings carry the radio's
-  // number plus one, as the chip's own host writes them.
   if (!planRing(rx.ring[kHttRefill], arena, kRxRefillEntries, kRxBufEntryWords, kHttRingHost1ToFwRxbuf, kHttSwToSw, 0, pointers,
                 pointersBus, index))
     return false;
@@ -162,13 +167,29 @@ inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
     if (!planRing(rx.ring[kHttStatus0 + radio], arena, kRxMonStatusEntries, kRxBufEntryWords, kHttRingRxdmaMonitorStatus,
                   kHttSwToHw, radio + 1, pointers, pointersBus, index))
       return false;
-  // The buffers: 2 KiB each, from the window (at least 128-byte aligned: the arena aligns them to their own size).
-  for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i)
-    if (!(rx.refillVa[i] = arenaAlloc(arena, kRxBufferBytes, &rx.refillBus[i]))) return false;
+  for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i) {
+    if (poolVa && poolBus) {
+      rx.refillVa[i] = poolVa[i];
+      rx.refillBus[i] = poolBus[i];
+      if (!rx.refillVa[i] || !rx.refillBus[i]) return false;
+      if (poolLoaned && poolLoaned[i]) {
+        rx.loaned[i] = 1;
+        ++rx.loanedCount;
+      }
+    } else if (!(rx.refillVa[i] = arenaAlloc(arena, kRxBufferBytes, &rx.refillBus[i]))) {
+      return false;
+    }
+  }
   for (uint32_t radio = 0; radio < kRxRadios; ++radio)
     for (uint32_t i = 0; i + 1 < kRxMonStatusEntries; ++i)
       if (!arenaAlloc(arena, kRxBufferBytes, &rx.statusBus[radio][i])) return false;
   return true;
+}
+
+// The rings and their buffers out of the window. False when it has no room (nothing the chip knows of has been changed then).
+inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
+{
+  return httPlanWithPool(rx, arena, rbmSw1, nullptr, nullptr, nullptr);
 }
 
 // Every buffer into its ring and the head pointers written — before the rings are announced, as the chip's own host has them
@@ -177,11 +198,14 @@ inline void httFill(HttRx &rx)
 {
   using namespace httdetail;
   HttRing &refill = rx.ring[kHttRefill];
+  uint32_t posted = 0;
   for (uint32_t i = 0; i + 1 < refill.entries; ++i) {
-    putBuffer(refill.va + i * refill.entryWords * 4, rx.refillBus[i], rx.rbm, i);
+    if (rx.loaned[i]) continue;
+    putBuffer(refill.va + posted * refill.entryWords * 4, rx.refillBus[i], rx.rbm, i);
+    ++posted;
     ++rx.refillPosted;
   }
-  refill.ours = refill.entries - 1;
+  refill.ours = posted;
   dmaWmb();
   store(refill.head, refill.ours * refill.entryWords);
   for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
@@ -294,13 +318,45 @@ inline uint32_t httRefillFree(const HttRx &rx)
 // ath12k/dp_rx.c ath12k_dp_rx_bufs_replenish() / rx_desc_free_list.
 inline bool httRefillReturn(HttRx &rx, uint32_t cookie, uint64_t bus)
 {
-  if (cookie + 1 >= kRxRefillEntries || !bus || bus != rx.refillBus[cookie] || rx.held[cookie]) return false;
+  if (cookie + 1 >= kRxRefillEntries || !bus || bus != rx.refillBus[cookie] || rx.held[cookie] || rx.loaned[cookie])
+    return false;
   // While AWDL receives (errDstOwnedByDp), a buffer given back loses its done word, so a deferred or reposted one never
   // replays a stale descriptor.
   if (rx.errDstOwnedByDp && rx.refillVa[cookie]) httdetail::put32(rx.refillVa[cookie] + kRxDescInfo14, 0u);
   rx.held[cookie] = true;
   rx.returned[(rx.returnFirst + rx.returnCount++) % kRxRefillEntries] = uint16_t(cookie);
   return true;
+}
+
+// Zero-copy RX cluster loan/reclaim (en0 external-cluster mbufs backed directly by refillVa[cookie]).
+inline bool httRxCanLoan(const HttRx &rx) { return rx.loanedCount < HttRx::kRxZeroCopyMax; }
+
+inline bool httRxLoan(HttRx &rx, uint32_t cookie)
+{
+  if (cookie + 1 >= kRxRefillEntries || !rx.refillVa[cookie] || !rx.refillBus[cookie] || rx.held[cookie] ||
+      rx.loaned[cookie] || rx.loanedCount >= HttRx::kRxZeroCopyMax)
+    return false;
+  rx.loaned[cookie] = 1;
+  ++rx.loanedCount;
+  ++rx.loanTotal;
+  return true;
+}
+
+inline void httRxCancelLoan(HttRx &rx, uint32_t cookie)
+{
+  if (cookie + 1 >= kRxRefillEntries || !rx.loaned[cookie]) return;
+  rx.loaned[cookie] = 0;
+  if (rx.loanedCount) --rx.loanedCount;
+  ++rx.loanFallback;
+}
+
+inline bool httRxReclaim(HttRx &rx, uint32_t cookie)
+{
+  if (cookie + 1 >= kRxRefillEntries || !rx.loaned[cookie]) return false;
+  rx.loaned[cookie] = 0;
+  if (rx.loanedCount) --rx.loanedCount;
+  ++rx.loanReclaimed;
+  return httRefillReturn(rx, cookie, rx.refillBus[cookie]);
 }
 
 // Sample firmware refill tail once and publish the entire batch with one DMA write barrier.

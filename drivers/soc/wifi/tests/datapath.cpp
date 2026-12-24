@@ -11,7 +11,7 @@
 using namespace sm8750wifi;
 
 static_assert(kNetQueueSlots == SM8750_WIFI_NET_QUEUE_SLOTS, "TX queue size must match Sm8750WifiNet.h");
-static_assert(SM8750_WIFI_NET_VERSION == 3u, "network client ABI v3 carries three-state link (down/data/eap), flush, link speed, and checksum flags");
+static_assert(SM8750_WIFI_NET_VERSION == 4u, "network client ABI v4 carries zero-copy RX input_zc, three-state link (down/data/eap), flush, link speed, and checksum flags");
 static_assert(SM8750_WIFI_NET_QUEUE_SLOTS == 512u, "TX queue depth matches TCL ring");
 
 namespace {

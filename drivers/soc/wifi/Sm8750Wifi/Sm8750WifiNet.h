@@ -40,7 +40,7 @@ extern "C" {
  * `link(ctx, SM8750_WIFI_LINK_EAP, mac, 0)` during an enterprise association before authorization (opens en0's TX queue
  * for PF_NDRV EAPOL-EAP frames only, keeping IFF_RUNNING and kIONetworkLinkActive clear), and
  * `link(ctx, SM8750_WIFI_LINK_DOWN, mac, 0)` when the association ends. */
-#define SM8750_WIFI_NET_VERSION 3u
+#define SM8750_WIFI_NET_VERSION 4u
 #define SM8750_WIFI_NET_FRAME_MAX 1600u
 #define SM8750_WIFI_NET_QUEUE_SLOTS 512u
 
@@ -59,10 +59,17 @@ enum {
 #define SM8750_WIFI_CSUM_MASK \
   (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4 | SM8750_WIFI_CSUM_UDP4 | SM8750_WIFI_CSUM_TCP6 | SM8750_WIFI_CSUM_UDP6)
 
+/* External-cluster free callback matching XNU mbuf_attachcluster()'s extfree(caddr_t, u_int, caddr_t). */
+typedef void (*sm8750_wifi_rx_extfree_fn)(char *extbuf, unsigned int size, char *extarg);
+
 struct sm8750_wifi_net_client {
   uint32_t version;                                                                      /* SM8750_WIFI_NET_VERSION */
   void *ctx;                                                                             /* given back to callbacks */
-  void (*input)(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);  /* a received frame */
+  void (*input)(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);  /* a received frame (copy) */
+  /* Optional zero-copy RX delivery: attach [buf_base, buf_base + buf_size) via mbuf_attachcluster with extfree(extarg).
+   * Return 0 on success (client owns buffer until extfree runs); non-zero falls back to copying via `input`. */
+  int (*input_zc)(void *ctx, uint8_t *buf_base, uint32_t buf_size, const uint8_t *frame, uint32_t length,
+                  uint32_t csum_valid, sm8750_wifi_rx_extfree_fn extfree, void *extarg);
   void (*flush)(void *ctx);                                                              /* submit queued input frames */
   void (*link)(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps);            /* SM8750_WIFI_LINK_*, MAC (6 B), rate */
 };

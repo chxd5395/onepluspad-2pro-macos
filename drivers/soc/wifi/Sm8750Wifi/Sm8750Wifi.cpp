@@ -1469,6 +1469,33 @@ IOBufferMemoryDescriptor *gDmaBuffer;
 IOMemoryMap *gDmaMap;
 Arena gArena;
 uint64_t gDmaPa;
+// Permanent RX zero-copy DMA buffer pool carved once from gArena (coherent cached iova=1 mode only) so external-cluster
+// mbufs loaned to macOS stay valid across radio restarts without blocking ladderReset().
+uint32_t gArenaPermanentUsed;
+uint8_t *gRxPoolVa[kRxRefillEntries];
+uint64_t gRxPoolBus[kRxRefillEntries];
+bool gRxPoolReady;
+IOSimpleLock *gRxReturnLock;
+uint8_t gRxPoolLoaned[kRxRefillEntries];
+uint16_t gRxReclaimRing[kRxRefillEntries];
+uint32_t gRxReclaimHead, gRxReclaimTail, gRxReclaimCount;
+void workKick();
+
+void sm8750_wifi_rx_extfree(char *, unsigned int, char *extarg)
+{
+  const uint32_t cookie = uint32_t(uintptr_t(extarg));
+  if (cookie + 1u >= kRxRefillEntries || !gRxReturnLock) return;
+  const IOInterruptState was = IOSimpleLockLockDisableInterrupt(gRxReturnLock);
+  gRxPoolLoaned[cookie] = 0;
+  uint32_t pending = gRxReclaimCount;
+  if (gRxReclaimCount < kRxRefillEntries) {
+    gRxReclaimRing[gRxReclaimTail] = uint16_t(cookie);
+    gRxReclaimTail = (gRxReclaimTail + 1u) % kRxRefillEntries;
+    pending = ++gRxReclaimCount;
+  }
+  IOSimpleLockUnlockEnableInterrupt(gRxReturnLock, was);
+  if (pending >= 256u) workKick();
+}
 
 void cleanToPoc(const void *start, size_t length)
 {
@@ -1526,9 +1553,26 @@ bool dmaWindow()
   // sm8750-wifi-iova=1: the chip's addresses are the 32-bit window's, which the SMMU translates to this range (iovaWindow()
   // below, called once stream 0x1401 has its bank); otherwise they are physical, which only works while the stream bypasses.
   arenaInit(gArena, va, gArgs.iova ? uint64_t(kIovaWindowBase) : pa, uint32_t(bytes));
-  note("dma: %llu MiB at %#llx (%s mapping %p), the endpoint's addresses are %s",
+  if (gArgs.iova && !gRxPoolReady) {
+    bool poolOk = true;
+    for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i) {
+      gRxPoolVa[i] = arenaAlloc(gArena, kRxBufferBytes, &gRxPoolBus[i]);
+      if (!gRxPoolVa[i]) { poolOk = false; break; }
+    }
+    if (poolOk) {
+      gArenaPermanentUsed = gArena.used;
+      gRxPoolReady = true;
+    } else {
+      gArena.used = 0;
+      gArena.allocations = 0;
+      gArena.failures = 0;
+      gArenaPermanentUsed = 0;
+    }
+  }
+  note("dma: %llu MiB at %#llx (%s mapping %p), the endpoint's addresses are %s%s",
        (unsigned long long)gArgs.dmaMib, (unsigned long long)pa, gArgs.iova ? "cached dma-coherent" : "write-combined", va,
-       gArgs.iova ? "this window's 32-bit addresses (stream 0x1401 translates)" : "physical (stream 0x1401 bypasses)");
+       gArgs.iova ? "this window's 32-bit addresses (stream 0x1401 translates)" : "physical (stream 0x1401 bypasses)",
+       gRxPoolReady ? "; permanent zero-copy RX pool ready" : "");
   return true;
 }
 
@@ -3286,7 +3330,16 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   }
   gHttPlanned = false;
   if (wantRx) {
-    gHttPlanned = httPlan(gHtt, gArena, (gArgs.l6pre & kPreRbmSw1) || (gArgs.level >= 8 && (gArgs.l8 & kL8RbmSw1)));
+    const bool rbmSw1 = (gArgs.l6pre & kPreRbmSw1) || (gArgs.level >= 8 && (gArgs.l8 & kL8RbmSw1));
+    if (gRxPoolReady && gRxReturnLock) {
+      const IOInterruptState was = IOSimpleLockLockDisableInterrupt(gRxReturnLock);
+      gHttPlanned = httPlanWithPool(gHtt, gArena, rbmSw1, gRxPoolVa, gRxPoolBus, gRxPoolLoaned);
+      // Any extfree that ran before this snapshot is already cleared in gRxPoolLoaned; discard stale queue entries.
+      gRxReclaimHead = gRxReclaimTail = gRxReclaimCount = 0;
+      IOSimpleLockUnlockEnableInterrupt(gRxReturnLock, was);
+    } else {
+      gHttPlanned = httPlan(gHtt, gArena, rbmSw1);
+    }
     if (gHttPlanned) httFill(gHtt);
     note("level 6: the receive rings: %s (a refill ring of %u buffers of %u bytes for the firmware, %u radio buffer rings of "
          "%u, an error ring of %u, %u status rings of %u buffers; the buffers return to %s)",
@@ -4512,8 +4565,59 @@ sm8750_wifi_queue_handler gQueueHandler;
 uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
 bool gNetAttached, gNetToldAny;
 int gNetToldState = SM8750_WIFI_LINK_DOWN;
+uint32_t gTxDataOpen;          // atomic fast gate: 1 when en0 attached & txData open
+void *gTxDirectCtx;            // atomic: attached en0 client ctx
+bool gTxDirectReady;           // under gTxLock: direct single-copy DMA TX active
+uint32_t gTxDirectCopying;     // under gTxLock: threads copying into gDp.tx[cookie].va outside gTxLock
 NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
 uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // sm8750_wifi_net_send's answers (atomics)
+
+void updateTxFastGateLocked()
+{
+  __atomic_store_n(&gTxDirectCtx, gNetAttached ? gNetClient.ctx : nullptr, __ATOMIC_RELEASE);
+  __atomic_store_n(&gTxDataOpen, (gNetAttached && gNetLink.txData) ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+bool txDirectStop(bool waitCopy)
+{
+  if (!gTxLock) return false;
+  IOLockLock(gTxLock);
+  const bool wasStalled = gDp.stagedStalled;
+  gTxDirectReady = false;
+  gDp.directTx = false;
+  dpRecycleReapedTx(gDp);
+  dpStagedClear(gDp);
+  if (waitCopy) {
+    while (gTxDirectCopying > 0) {
+      IOLockUnlock(gTxLock);
+      IODelay(10);
+      IOLockLock(gTxLock);
+    }
+  }
+  IOLockUnlock(gTxLock);
+  return wasStalled;
+}
+
+void reclaimRxClusters()
+{
+  if (!gHttPlanned || !gRxReturnLock) return;
+  uint32_t reclaimed = 0;
+  for (;;) {
+    uint16_t batch[64];
+    uint32_t n = 0;
+    const IOInterruptState was = IOSimpleLockLockDisableInterrupt(gRxReturnLock);
+    while (n < 64u && gRxReclaimCount > 0) {
+      batch[n++] = gRxReclaimRing[gRxReclaimHead];
+      gRxReclaimHead = (gRxReclaimHead + 1u) % kRxRefillEntries;
+      --gRxReclaimCount;
+    }
+    IOSimpleLockUnlockEnableInterrupt(gRxReturnLock, was);
+    if (!n) break;
+    for (uint32_t i = 0; i < n; ++i)
+      if (httRxReclaim(gHtt, batch[i])) ++reclaimed;
+  }
+  if (reclaimed) httRefillFlush(gHtt);
+}
 
 uint32_t netQueueAction(sm8750_wifi_queue_action action)
 {
@@ -4531,17 +4635,20 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   if (!gTxLock || !gNetCallLock) return ENODEV;
   const uint32_t familyDrops = netQueueAction(SM8750_WIFI_TX_DROP_COUNT);
   IOLockLock(gTxLock);
-  const uint32_t depth = netQueueCount(gTxQueue), high = gTxQueue.highWater, stalls = gTxStalls, resumes = gTxResumes;
+  const uint32_t depth = netQueueCount(gTxQueue) + gDp.stagedCount;
+  const uint32_t high = gTxQueue.highWater > gDp.stagedHighWater ? gTxQueue.highWater : gDp.stagedHighWater;
+  const uint32_t stalls = gTxStalls, resumes = gTxResumes;
   const uint32_t budget = gTxBudget, buffers = gNoBuffer, ring = gRingFull;
   IOLockUnlock(gTxLock);
-  char line[480];
+  char line[560];
   snprintf(line, sizeof line, "depth=%u high_water=%u budget=%u no_buffer=%u ring_full=%u enobufs=%u "
            "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u "
-           "aspm=%u l1ss=%#x m2=%u/%u noc_low=%u", depth, high, budget,
+           "aspm=%u l1ss=%#x m2=%u/%u noc_low=%u tx_direct=%u rx_zc=%u/%u rx_coalesced=%u", depth, high, budget,
            buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops,
            (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
            (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost,
-           unsigned(gAspm.aspmL1), gAspm.commonL1ss, gMhiPm.m2Entries, gMhiPm.m2Wakes, unsigned(gMhiPm.nocLow));
+           unsigned(gAspm.aspmL1), gAspm.commonL1ss, gMhiPm.m2Entries, gMhiPm.m2Wakes, unsigned(gMhiPm.nocLow),
+           gDp.st.txDirectFrames, gDp.st.rxZeroCopy, gHtt.loanedCount, gDp.st.rxCoalesced);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -5031,6 +5138,7 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbp
   gNetLink.txEapol = txEapol;
   gNetLink.txData = txData;
   gNetLink.rateMbps = rateMbps;
+  updateTxFastGateLocked();
   IOLockUnlock(gNetLock);
   notifyFrontend();
 }
@@ -5074,6 +5182,7 @@ extern "C" int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client 
   gQueueHandler = handler;
   gNetClient = *client;
   gNetAttached = true;
+  updateTxFastGateLocked();
   const int state = gNetLink.txData ? SM8750_WIFI_LINK_DATA
                     : (gNetLink.enterprise && gNetLink.eapReady && gNetLink.txEapol) ? SM8750_WIFI_LINK_EAP
                                                                                      : SM8750_WIFI_LINK_DOWN;
@@ -5096,6 +5205,7 @@ extern "C" void sm8750_wifi_net_detach(void *ctx)
     gQueueHandler = nullptr;
     gNetAttached = false;
     gNetClient = sm8750_wifi_net_client{};
+    updateTxFastGateLocked();
   }
   IOLockUnlock(gNetLock);
   IOLockUnlock(gNetCallLock);
@@ -5147,6 +5257,83 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
     return EMSGSIZE;
   }
+  if (!gNetLock || !gTxLock) return ENETDOWN;
+  // Single-copy direct-DMA TX fast path: claim a coherent DMA TX buffer under a short gTxLock hold, copy the mbuf ONCE
+  // straight into DMA memory outside all locks, inspect EtherType in place (no extra header copy, no gNetLock on non-EAPOL
+  // data frames), and enqueue the cookie onto gDp.staged[].
+  IOLockLock(gTxLock);
+  if (gTxDirectReady) {
+    uint32_t cookie = kDpTxBuffers;
+    if (!dpStagedRoom(gDp) || !dpClaimTxCookie(gDp, cookie)) {
+      if (can_retry) {
+        gDp.stagedStalled = true;
+        ++gTxStalls;
+        IOLockUnlock(gTxLock);
+        return EAGAIN;
+      }
+      IOLockUnlock(gTxLock);
+      __atomic_add_fetch(&gNetSendFull, 1u, __ATOMIC_RELAXED);
+      return ENOBUFS;
+    }
+    uint8_t *va = gDp.tx[cookie].va;
+    ++gTxDirectCopying;
+    IOLockUnlock(gTxLock);
+
+    const bool copied = mbuf_copydata(packet, 0, length, va) == 0;
+    if (!copied) {
+      IOLockLock(gTxLock);
+      --gTxDirectCopying;
+      dpReleaseTxCookie(gDp, cookie);
+      IOLockUnlock(gTxLock);
+      __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+      return EMSGSIZE;
+    }
+
+    const bool isEapol = va[12] == 0x88 && va[13] == 0x8e;
+    NetInterfaceTx tx;
+    if (!isEapol && __atomic_load_n(&gTxDataOpen, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&gTxDirectCtx, __ATOMIC_ACQUIRE) == ctx &&
+        gUserControl.allowed(gUserControl.read())) {
+      tx.open = true;
+      tx.traffic = NetTraffic::data;
+    } else {
+      IOLockLock(gNetLock);
+      const bool allowed = gUserControl.allowed(gUserControl.read()) && gNetAttached && gNetClient.ctx == ctx;
+      const uint32_t hdrLen = length < kNativeEapolHeaderBytes ? length : kNativeEapolHeaderBytes;
+      tx = allowed ? netInterfaceTx(gNetLink.enterprise, gNetLink.txData, gNetLink.txEapol, va, hdrLen, length,
+                                    gNetLink.own, gNetLink.bssid)
+                   : NetInterfaceTx{};
+      IOLockUnlock(gNetLock);
+    }
+
+    IOLockLock(gTxLock);
+    --gTxDirectCopying;
+    if (!tx.open || !gTxDirectReady) {
+      dpReleaseTxCookie(gDp, cookie);
+      IOLockUnlock(gTxLock);
+      __atomic_add_fetch(&gNetSendDown, 1u, __ATOMIC_RELAXED);
+      return ENETDOWN;
+    }
+    if (!dpStagedRoom(gDp)) {
+      dpReleaseTxCookie(gDp, cookie);
+      if (can_retry) {
+        gDp.stagedStalled = true;
+        ++gTxStalls;
+        IOLockUnlock(gTxLock);
+        return EAGAIN;
+      }
+      IOLockUnlock(gTxLock);
+      __atomic_add_fetch(&gNetSendFull, 1u, __ATOMIC_RELAXED);
+      return ENOBUFS;
+    }
+    const bool wake = dpStagedEnqueue(gDp, uint16_t(cookie), uint16_t(length), csum_flags, uint8_t(tx.traffic));
+    IOLockUnlock(gTxLock);
+    if (wake) workKick();
+    __atomic_add_fetch(&gNetSendOk, 1u, __ATOMIC_RELAXED);
+    return 0;
+  }
+  IOLockUnlock(gTxLock);
+
   uint8_t header[kNativeEapolHeaderBytes] = {};
   const uint32_t headerBytes = length < sizeof header ? length : uint32_t(sizeof header);
   if (mbuf_copydata(packet, 0, headerBytes, header) != 0) {
@@ -5228,6 +5415,7 @@ void netRegister()
   gNetLock = IOLockAlloc();
   gNetCallLock = IOLockAlloc();
   gTxLock = IOLockAlloc();
+  gRxReturnLock = IOSimpleLockAlloc();
 }
 
 // ============================================================== AWDL radio bridge (Sm8750WifiRadio.h)
@@ -6321,7 +6509,15 @@ void level8Follow(uint64_t now)
   if (up && !gL8.txUp) {
     gL8.txUp = true;
     const HttPeerMap *peer = httPeerMapOf(gHtt, gLink.options.vdevId, gSta.bssid);
-    if (gArgs.l8 & kL8Tx) dpTxSetupPeer(gDp, gChipIo, gLink.options.vdevId, kDpPdevSingle, peer);
+    if (gArgs.l8 & kL8Tx) {
+      dpTxSetupPeer(gDp, gChipIo, gLink.options.vdevId, kDpPdevSingle, peer);
+      if (gDp.txReady && gTxLock) {
+        IOLockLock(gTxLock);
+        gDp.directTx = true;
+        gTxDirectReady = true;
+        IOLockUnlock(gTxLock);
+      }
+    }
     if (staEnterpriseActive(gSta) && !gSta.authorized) {
       if (gProfileLock) {
         IOLockLock(gProfileLock);
@@ -6366,10 +6562,11 @@ void level8Follow(uint64_t now)
              SM8750_WIFI_POST_JOIN_DISCONNECT_GRACE_MS,
              (unsigned long long)(now - gL8.authorizedAt));
       }
+      const bool directStalled = txDirectStop(false);
       dpTxStop(gDp);
       gL8.txUp = false;
       IOLockLock(gTxLock);
-      const bool resume = gTxQueue.stalled;
+      const bool resume = gTxQueue.stalled || directStalled;
       netQueueClear(gTxQueue);
       IOLockUnlock(gTxLock);
       if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
@@ -6382,6 +6579,7 @@ void level8Follow(uint64_t now)
     gL8.txUp = false;
     gL8.linkUpTold = false;
     gL8.lastReason = uint16_t(gSta.disconnectReason);
+    txDirectStop(false);
     dpTxStop(gDp);
     IOLockLock(gNetLock);
     gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
@@ -6394,6 +6592,7 @@ void level8Follow(uint64_t now)
     for (unsigned i = 0; i < SM8750_WIFI_ASSOC_SSID_MAX; ++i) gNetLink.ssid[i] = 0;
     gNetLink.joinGeneration = 0;
     gNetLink.rateMbps = 0;
+    updateTxFastGateLocked();
     IOLockUnlock(gNetLock);
     if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
     IOLockLock(gTxLock);
@@ -6703,11 +6902,14 @@ void level8Requests(uint64_t now)
 void level8Transmit()
 {
   // Reap completed TX cookies before taking gTxLock so PCIe MMIO never runs under gTxLock.
-  if (gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
-  // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell once outside gTxLock.
-  // One slice can fill up to kDpTxBuffers; re-enter the worker loop between slices so RX and WMI control get a turn.
+  if (gDp.programmed) dpReapTx(gDp, gChipIo);
+  const uint32_t tclFree0 = gDp.txReady ? dpTclFree(gDp) : 0u;
+  uint32_t tclBudget = tclFree0;
+  static DpStagedTx gDirectBatch[kDpTclEntries];   // ladder-thread-only: keeps 6 KiB off the kernel stack
+  uint32_t directCount = 0;
   bool staged = false;
   IOLockLock(gTxLock);
+  dpRecycleReapedTx(gDp);
   const TxSlice slice = netDrain(kDpTxBuffers, [&] {
     const NetFrame *f = netQueuePeek(gTxQueue);
     if (!f) return TxStep::empty;
@@ -6721,6 +6923,7 @@ void level8Transmit()
     const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
     if (dpStageTx(gDp, f->bytes, f->length, f->csumFlags)) {
       staged = true;
+      if (tclBudget) --tclBudget;
       netQueuePop(gTxQueue, true);
       return TxStep::advanced;
     }
@@ -6728,10 +6931,33 @@ void level8Transmit()
     gRingFull += gDp.st.txRingFull - ringFull;
     return TxStep::blocked;
   });
-  if (slice == TxSlice::budget && netQueueCount(gTxQueue)) ++gTxBudget;
-  const bool resume = netQueueResume(gTxQueue);
+  // Pop already-copied direct-DMA TX cookies up to available TCL ring slots (zero memcpy under gTxLock).
+  while (directCount < tclBudget && directCount < kDpTclEntries && dpStagedPop(gDp, gDirectBatch[directCount]))
+    ++directCount;
+  if ((slice == TxSlice::budget && netQueueCount(gTxQueue)) || (directCount == tclBudget && gDp.stagedCount)) ++gTxBudget;
+  if (gDp.stagedCount && tclBudget == 0u) ++gRingFull;
+  const bool resume = netQueueResume(gTxQueue) || dpStagedResume(gDp);
   if (resume) ++gTxResumes;
   IOLockUnlock(gTxLock);
+
+  // Write TCL descriptors for direct-DMA cookies completely outside gTxLock (zero memcpy, zero lock contention).
+  uint32_t releaseCount = 0;
+  for (uint32_t i = 0; i < directCount; ++i) {
+    const DpStagedTx &s = gDirectBatch[i];
+    const auto traffic = NetTraffic(s.traffic);
+    const bool allowNativeEap = traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
+    const bool allowFrame = traffic == NetTraffic::handshake || allowNativeEap || gSta.authorized;
+    if (gDp.txReady && allowFrame && dpStageTxCookie(gDp, s.cookie, s.length, s.csumFlags)) {
+      staged = true;
+    } else {
+      gDirectBatch[releaseCount++] = s;
+    }
+  }
+  if (releaseCount) {
+    IOLockLock(gTxLock);
+    for (uint32_t i = 0; i < releaseCount; ++i) dpReleaseTxCookie(gDp, gDirectBatch[i].cookie);
+    IOLockUnlock(gTxLock);
+  }
   if (staged) dpFlushTx(gDp, gChipIo);
   if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
 }
@@ -6805,6 +7031,7 @@ void level8Turn(uint64_t now)
   level8Selection();
   level8Follow(now);   // the association's answer of this turn first: message 1 may be in the same turn's frames
   level8PushEnterprisePmk();   // flush pending native 802.1X PMK before dpPoll() delivers EAPOL-Key M1
+  reclaimRxClusters();
   const uint32_t rxBefore = gDp.st.rxFrames, txBefore = gDp.st.txFrames;
   {
     bool attached = false;
@@ -6847,11 +7074,39 @@ void level8Turn(uint64_t now)
           },
           awdlRx);
     } else {
-      dpPoll(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
-        level8Deliver(kind, frame, length, csumValid, now, batch);
-      });
+      dpPollZc(
+          gDp, gChipIo,
+          [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+            level8Deliver(kind, frame, length, csumValid, now, batch);
+          },
+          [&](uint32_t cookie, uint8_t *bufBase, const uint8_t *frame, uint32_t length, uint32_t csumValid) -> bool {
+            if (!gRxPoolReady || !gRxReturnLock || __atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DATA)
+              return false;
+            if (!gL8.firstRxAt) {
+              gL8.firstRxAt = now;
+              note("level 8: the first frame of the data path: %u bytes, Ethernet, %llu ms after the association", length,
+                   (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0));
+            }
+            const IOInterruptState was = IOSimpleLockLockDisableInterrupt(gRxReturnLock);
+            gRxPoolLoaned[cookie] = 1;
+            IOSimpleLockUnlockEnableInterrupt(gRxReturnLock, was);
+            const bool ok = batch.deliverWith([&] {
+              return attached && client.input_zc &&
+                     client.input_zc(client.ctx, bufBase, kRxBufferBytes, frame, length, csumValid,
+                                     sm8750_wifi_rx_extfree, reinterpret_cast<void *>(uintptr_t(cookie))) == 0;
+            });
+            if (ok) {
+              ++gL8.toEn0;
+              return true;
+            }
+            const IOInterruptState was2 = IOSimpleLockLockDisableInterrupt(gRxReturnLock);
+            gRxPoolLoaned[cookie] = 0;
+            IOSimpleLockUnlockEnableInterrupt(gRxReturnLock, was2);
+            return false;
+          });
     }
   }
+  reclaimRxClusters();
   level8Follow(now);
   level8Requests(now);
   awdlTurn(gLevel7Owner, now);
@@ -6890,6 +7145,7 @@ void level8End(IOService *owner, uint64_t now)
     gL8.txUp = false;
     gL8.saeArmedGeneration = 0;
     gSaeRelayDrained = 0;
+    txDirectStop(false);
     dpTxStop(gDp);
     IOLockLock(gNetLock);
     gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
@@ -6902,6 +7158,7 @@ void level8End(IOService *owner, uint64_t now)
     for (unsigned i = 0; i < SM8750_WIFI_ASSOC_SSID_MAX; ++i) gNetLink.ssid[i] = 0;
     gNetLink.joinGeneration = 0;
     gNetLink.rateMbps = 0;
+    updateTxFastGateLocked();
     IOLockUnlock(gNetLock);
     if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
     gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
@@ -7396,7 +7653,8 @@ void chipDown(PowerState &power, const Options &opt)
 // mappings, BAR0's, the join profile, the 802.1X port and en0's attachment are kept.
 __attribute__((noinline)) void ladderReset()
 {
-  gArena.used = 0;
+  txDirectStop(true);
+  gArena.used = gArenaPermanentUsed;
   gArena.allocations = 0;
   gArena.failures = 0;
   sm8750_wifi_firmware_close();

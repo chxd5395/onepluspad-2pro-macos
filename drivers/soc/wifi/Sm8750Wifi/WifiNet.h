@@ -530,6 +530,16 @@ class NetRxBatch {
     return true;
   }
 
+  template <class Fn>
+  bool deliverWith(Fn fn)
+  {
+    if (!holding_) holding_ = acquire_();
+    if (!holding_) return false;
+    if (!fn()) return false;
+    queued_ = true;
+    return true;
+  }
+
   void flush()
   {
     if (!holding_) return;

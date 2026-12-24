@@ -77,7 +77,7 @@ class Sm8750WifiEthernet : public IOEthernetController {
   UInt32 sendPacket(mbuf_t packet, bool queued);
   UInt32 queuedOutput(mbuf_t packet, void *) { return sendPacket(packet, true); }
   static uint32_t queueAction(void *ctx, sm8750_wifi_queue_action action);
-  UInt64 fTxFrames = 0, fTxDrops = 0, fRxFrames = 0, fRxDrops = 0, fLinkChanges = 0;
+  UInt64 fTxFrames = 0, fTxDrops = 0, fRxFrames = 0, fRxZcFrames = 0, fRxDrops = 0, fLinkChanges = 0;
   // after boot 10f-c (the port open, en0 "link up", and not one frame of en0's ever handed to Sm8750Wifi): why each output was
   // dropped, whether the stack brought the interface up at all, and the first frames each way (length, type, group bit)
   UInt64 fTxDown = 0, fTxSize = 0, fTxRefused = 0, fEnables = 0, fDisables = 0;
@@ -87,7 +87,10 @@ class Sm8750WifiEthernet : public IOEthernetController {
   unsigned fRxLogged = 0;
   void counters(const char *why);
 
+  void submitRxMbuf(mbuf_t m, const uint8_t *frame, uint32_t length, uint32_t csum_valid);
   static void netInput(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);
+  static int netInputZc(void *ctx, uint8_t *buf_base, uint32_t buf_size, const uint8_t *frame, uint32_t length,
+                        uint32_t csum_valid, sm8750_wifi_rx_extfree_fn extfree, void *extarg);
   static void netFlush(void *ctx);
   static void netLink(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps);
 
@@ -179,10 +182,42 @@ void Sm8750WifiEthernet::counters(const char *why)
   const uint32_t flags = ifp ? uint32_t(ifnet_flags(ifp)) : 0;
   OSString *name = fInterface ? OSDynamicCast(OSString, fInterface->getProperty(kIOBSDNameKey)) : nullptr;
   note("%s: %s (%s), interface flags %#x (up %u, running %u), enables %llu; out %llu sent, dropped %llu (link down %llu, "
-       "size %llu, refused %llu, last %d); family queue dropped %u; in %llu, dropped %llu",
+       "size %llu, refused %llu, last %d); family queue dropped %u; in %llu (zc %llu), dropped %llu",
        why, name ? name->getCStringNoCopy() : "no BSD name yet", ifp ? "attached to the network stack" : "not attached",
        flags, (flags & IFF_UP) ? 1u : 0u, (flags & IFF_RUNNING) ? 1u : 0u, fEnables, fTxFrames, fTxDrops, fTxDown, fTxSize,
-       fTxRefused, fLastRefusal, fQueue ? fQueue->IOBasicOutputQueue::getDropCount() : 0, fRxFrames, fRxDrops);
+       fTxRefused, fLastRefusal, fQueue ? fQueue->IOBasicOutputQueue::getDropCount() : 0, fRxFrames, fRxZcFrames, fRxDrops);
+}
+
+void Sm8750WifiEthernet::submitRxMbuf(mbuf_t m, const uint8_t *frame, uint32_t length, uint32_t csum_valid)
+{
+  if (csum_valid) {
+    UInt32 validMask = 0;
+    if (csum_valid & SM8750_WIFI_CSUM_IP4) validMask |= kChecksumIP;
+    if (csum_valid & SM8750_WIFI_CSUM_TCP4) validMask |= kChecksumTCP;
+    if (csum_valid & SM8750_WIFI_CSUM_UDP4) validMask |= kChecksumUDP;
+    if (csum_valid & SM8750_WIFI_CSUM_TCP6) validMask |= kChecksumTCPIPv6;
+    if (csum_valid & SM8750_WIFI_CSUM_UDP6) validMask |= kChecksumUDPIPv6;
+    if (validMask) setChecksumResult(m, kChecksumFamilyTCPIP, validMask, validMask);
+  }
+  const UInt32 submitted = fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
+  if (submitted) {
+    const UInt64 bytes = fRxBatchBytes + length;
+    fRxBatchCount = 0;
+    fRxBatchBytes = 0;
+    if (ifnet_t ifp = fInterface->getIfnet()) {
+      if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
+        ifnet_stat_increment_in(ifp, submitted, bytes, 0);
+    }
+  } else {
+    ++fRxBatchCount;
+    fRxBatchBytes += length;
+  }
+  ++fRxFrames;
+  if (fRxLogged < 6) {
+    ++fRxLogged;
+    note("in: frame %llu, %u bytes, type %#06x, %s", fRxFrames, length, unsigned(frame[12] << 8 | frame[13]),
+         (frame[0] & 1) ? "group addressed" : "to us");
+  }
 }
 
 // A received frame, on Sm8750Wifi's thread (serialized by Sm8750Wifi's gNetCallLock): into an mbuf of the family's input
@@ -201,34 +236,31 @@ void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t leng
     ++self->fRxDrops;
     return;
   }
-  if (csum_valid) {
-    UInt32 validMask = 0;
-    if (csum_valid & SM8750_WIFI_CSUM_IP4) validMask |= kChecksumIP;
-    if (csum_valid & SM8750_WIFI_CSUM_TCP4) validMask |= kChecksumTCP;
-    if (csum_valid & SM8750_WIFI_CSUM_UDP4) validMask |= kChecksumUDP;
-    if (csum_valid & SM8750_WIFI_CSUM_TCP6) validMask |= kChecksumTCPIPv6;
-    if (csum_valid & SM8750_WIFI_CSUM_UDP6) validMask |= kChecksumUDPIPv6;
-    if (validMask) self->setChecksumResult(m, kChecksumFamilyTCPIP, validMask, validMask);
+  self->submitRxMbuf(m, frame, length, csum_valid);
+}
+
+// Zero-copy RX path: attach the hardware-coherent 2 KiB DMA buffer directly to an mbuf header via mbuf_attachcluster().
+// Returns 0 on success (Sm8750Wifi holds the buffer out of the refill ring until XNU invokes extfree); non-zero falls back
+// to netInput().
+int Sm8750WifiEthernet::netInputZc(void *ctx, uint8_t *buf_base, uint32_t buf_size, const uint8_t *frame, uint32_t length,
+                                   uint32_t csum_valid, sm8750_wifi_rx_extfree_fn extfree, void *extarg)
+{
+  auto *self = static_cast<Sm8750WifiEthernet *>(ctx);
+  if (!self || !self->fInterface || !buf_base || !frame || !extfree || length < 14 || length > SM8750_WIFI_NET_FRAME_MAX)
+    return EINVAL;
+  if (frame < buf_base || frame + length > buf_base + buf_size) return EINVAL;
+  mbuf_t m = nullptr;
+  if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 || !m) return ENOMEM;
+  if (mbuf_attachcluster(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m, reinterpret_cast<caddr_t>(buf_base), extfree, buf_size,
+                         reinterpret_cast<caddr_t>(extarg)) != 0) {
+    mbuf_freem(m);
+    return ENOMEM;
   }
-  const UInt32 submitted = self->fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
-  if (submitted) {
-    const UInt64 bytes = self->fRxBatchBytes + length;
-    self->fRxBatchCount = 0;
-    self->fRxBatchBytes = 0;
-    if (ifnet_t ifp = self->fInterface->getIfnet()) {
-      if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
-        ifnet_stat_increment_in(ifp, submitted, bytes, 0);
-    }
-  } else {
-    ++self->fRxBatchCount;
-    self->fRxBatchBytes += length;
-  }
-  ++self->fRxFrames;
-  if (self->fRxLogged < 6) {
-    ++self->fRxLogged;
-    note("in: frame %llu, %u bytes, type %#06x, %s", self->fRxFrames, length, unsigned(frame[12] << 8 | frame[13]),
-         (frame[0] & 1) ? "group addressed" : "to us");
-  }
+  mbuf_setdata(m, const_cast<uint8_t *>(frame), length);
+  mbuf_pkthdr_setlen(m, length);
+  ++self->fRxZcFrames;
+  self->submitRxMbuf(m, frame, length, csum_valid);
+  return 0;
 }
 
 void Sm8750WifiEthernet::netFlush(void *ctx)
@@ -490,6 +522,7 @@ bool Sm8750WifiEthernet::start(IOService *provider)
   client.version = SM8750_WIFI_NET_VERSION;
   client.ctx = this;
   client.input = &Sm8750WifiEthernet::netInput;
+  client.input_zc = &Sm8750WifiEthernet::netInputZc;
   client.flush = &Sm8750WifiEthernet::netFlush;
   client.link = &Sm8750WifiEthernet::netLink;
   const int rc = sm8750_wifi_net_attach_queue(&client, &Sm8750WifiEthernet::queueAction);
