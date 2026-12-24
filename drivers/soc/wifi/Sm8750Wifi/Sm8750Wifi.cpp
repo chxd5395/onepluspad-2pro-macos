@@ -1850,7 +1850,7 @@ void irqReport(const char *when)
   const bool open = gMsiReceiver.open;
   note("interrupts %s: %llu taken (MHI %llu, copy engine %llu, data path %llu); SPI %u %s, %llu delivered, %llu stray; receiver "
        "status %08x mask %08x enable %08x; the MSIs' page %s", when, (unsigned long long)gMsiReceiver.taken,
-       (unsigned long long)gMsiReceiver.takenMhi, (unsigned long long)gMsiReceiver.takenCe,
+       (unsigned long long)__atomic_load_n(&gMsiReceiver.takenMhi, __ATOMIC_ACQUIRE), (unsigned long long)gMsiReceiver.takenCe,
        (unsigned long long)gMsiReceiver.takenDp, kMsiSpi, gMsiLine.live() ? "on" : gMsiLine.tripped ? "off (a storm)" : "not attached",
        (unsigned long long)gMsiLine.count(), (unsigned long long)gMsiLine.strays, open ? dbi.read(kDbiMsiStatus) : 0,
        open ? dbi.read(kDbiMsiMask) : 0, open ? dbi.read(kDbiMsiEnable) : 0,
@@ -1888,7 +1888,7 @@ bool irqOpen(const LinkState &link)
 // Before the controller loses its power: the handler touches no register of it after this, and the line of a block without power
 // says nothing.
 // Snapshot during powered bring-up. Reading sysctl must never touch a suspended PCIe link.
-uint32_t gRootCtl, gEndpointCtl, gAwdlSnapshot, gTimerWakes, gShortWaits, gPsSendErrors;
+uint32_t gHealthChecks, gHealthSkipped, gRootCtl, gEndpointCtl, gAwdlSnapshot, gTimerWakes, gShortWaits, gPsSendErrors;
 void irqClose()
 {
   if (!gMsiLock) return;
@@ -4471,7 +4471,7 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   snprintf(line, sizeof line, "depth=%u high_water=%u budget=%u no_buffer=%u ring_full=%u enobufs=%u "
            "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u "
            "timer_wakes=%u fallback_waits=%u awdl_state=%u ps_send_errors=%u rp_lnkctlsta=%#x ep_lnkctlsta=%#x tx_swaps=%u "
-           "rx_loaned=%u rx_copied=%u rx_quarantined=%u",
+           "rx_loaned=%u rx_copied=%u rx_quarantined=%u mhi_checks=%u mhi_skipped=%u",
            depth, high, budget,
            buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops,
            (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
@@ -4480,7 +4480,8 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
            __atomic_load_n(&gAwdlSnapshot, __ATOMIC_RELAXED), __atomic_load_n(&gPsSendErrors, __ATOMIC_RELAXED),
            __atomic_load_n(&gRootCtl, __ATOMIC_RELAXED), __atomic_load_n(&gEndpointCtl, __ATOMIC_RELAXED), swaps,
            __atomic_load_n(&gRxLoaned, __ATOMIC_RELAXED), __atomic_load_n(&gRxCopied, __ATOMIC_RELAXED),
-           __atomic_load_n(&gRxSyncFailed, __ATOMIC_RELAXED));
+           __atomic_load_n(&gRxSyncFailed, __ATOMIC_RELAXED),
+           __atomic_load_n(&gHealthChecks, __ATOMIC_RELAXED), __atomic_load_n(&gHealthSkipped, __ATOMIC_RELAXED));
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -6701,6 +6702,7 @@ void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
     const uint32_t capped = gAwdlBridge->limitSleep(now, ms);
     ms = capped ? capped : kStepMs;   // a due template may be waiting for WMI credits
   }
+  if (until && until <= now) return;
   const uint64_t dues[] = {until, gL8.disconnectGraceUntil};
   for (const uint64_t due : dues)
     if (due > now && due - now < ms) ms = uint32_t(due - now);
@@ -7661,6 +7663,19 @@ int level7(IOService *owner)
   // the night costs a join every 5 minutes and is joined again when it is back)
   static const uint32_t kRejoinBackoffMs[] = {2000, 5000, 10000, 20000, 30000, 60000, 60000, 120000, 300000};
   // (a restart's pass begins after the wake that began it: that wake is not one this pass slept through)
+  // ath12k/pci.c ath12k_pci_start leaves ASPM alone with single MSI
+  // (MHI M2). Avoid redundant PCIe transactions without forcing L1/L1SS.
+  MhiWatch health;
+  auto chipDead = [&](bool stable) {
+    const auto mhi = __atomic_load_n(&gMsiReceiver.takenMhi, __ATOMIC_ACQUIRE);
+    if (!health.due(nowMs(), mhi, __atomic_load_n(&gWakes, __ATOMIC_ACQUIRE),
+                    stable && gMsiLine.live() && !gSleepWatch.inARow)) {
+      __atomic_add_fetch(&gHealthSkipped, 1u, __ATOMIC_RELAXED);
+      return false;
+    }
+    __atomic_add_fetch(&gHealthChecks, 1u, __ATOMIC_RELAXED);
+    return mhiHealth(gMhiIo, gBoot.bhi).dead();
+  };
   uint32_t joins = 0, rejoinStep = 0, wakesSeen = gWakes, sleepsSeen = gSleeps;
   bool stoppedOnRequest = false;
   uint64_t stopRequestedAt = 0;
@@ -7712,8 +7727,8 @@ int level7(IOService *owner)
     if (gArgs.level >= 8) level8Turn(now);
     if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, true, false, true);
     liveScanTurn(owner, now, true);
-    if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
-    turnSleep(seen, mark);
+    if (gLink.step == kLinkStopped || chipDead(true)) { why = "the idle firmware stopped"; break; }
+    turnSleep(seen, mark, health.until);
   }
   if (stoppedOnRequest || why) break;
   ++joins;
@@ -7891,7 +7906,7 @@ int level7(IOService *owner)
         break;
       }
     }
-    if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
+    if (chipDead(!stopping && gSta.step == kStaAssociated && gSta.authorized)) {
       note("level 7: the chip reported a system error or its crash dump environment during %s (the last command went out at "
            "step %u)",
            staStepName(gSta.step), gSta.lastCommandStep);
@@ -7899,7 +7914,7 @@ int level7(IOService *owner)
       why = "the chip died";
       break;
     }
-    turnSleep(seen, mark);
+    turnSleep(seen, mark, health.until);
   }
   // the next pass may be a rejoin whose own scans need the radio, or the loop's end
   nameScanStop(ECANCELED, "the station's join ended");

@@ -50,7 +50,7 @@ struct MsiReceiver {
     io.write(kDbiMsiStatus, vectors);
     (void)io.read(kDbiMsiMask);   // a level line: down before the end of the interrupt
     ++taken;
-    if (vectors & ((1u << kMsiVectorCe) - 1)) ++takenMhi;
+    if (vectors & ((1u << kMsiVectorCe) - 1)) __atomic_add_fetch(&takenMhi, 1ull, __ATOMIC_RELEASE);
     if (vectors & 1u << kMsiVectorCe) ++takenCe;
     if (vectors & 1u << kMsiVectorDp) ++takenDp;
     return vectors;
@@ -74,6 +74,22 @@ constexpr uint32_t kSleepLostMs = 10;
 constexpr uint32_t kSleepJudgedMs = 5;
 
 enum class Slept : uint8_t { no, interrupt, kick, clock, lost };   // what ended the sleep; lost: the clock, with entries nobody announced
+
+// MHI health costs two endpoint reads. During stable service, data-only
+// interrupts and mailbox kicks need not pull the link out of low power for
+// status. Preserve the existing idle deadline, even with continuous traffic.
+struct MhiWatch {
+  uint64_t until = 0, interrupts = 0;
+  uint32_t wake = 0;
+  bool due(uint64_t now, uint64_t mhi, uint32_t generation, bool stable)
+  {
+    if (stable && now < until && interrupts == mhi && wake == generation) return false;
+    interrupts = mhi;
+    wake = generation;
+    until = now + kSleepMaxMs;
+    return true;
+  }
+};
 
 struct SleepWatch {
   uint32_t lost = 0, inARow = 0;   // interrupts lost since the boot, and since the last one that came

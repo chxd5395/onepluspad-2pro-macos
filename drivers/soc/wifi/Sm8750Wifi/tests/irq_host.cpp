@@ -237,6 +237,14 @@ static void ladder()
 
 int main()
 {
+  MhiWatch health;
+  CHECK(health.due(0, 0, 0, true));
+  for (unsigned ms = 1; ms < kSleepMaxMs; ++ms) CHECK(!health.due(ms, 0, 0, true));
+  CHECK(health.due(kSleepMaxMs, 0, 0, true));
+  CHECK(health.due(kSleepMaxMs + 1, 1, 0, true));  // MHI interrupt
+  CHECK(health.due(kSleepMaxMs + 2, 1, 1, true));  // system wake
+  CHECK(health.due(kSleepMaxMs + 3, 1, 1, false)); // no IRQ or transitioning
+  CHECK(!health.due(kSleepMaxMs + 4, 1, 1, true));
   receiver();
   sleep();
   ladder();
