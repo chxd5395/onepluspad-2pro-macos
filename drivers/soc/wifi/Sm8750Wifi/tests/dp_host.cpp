@@ -10,12 +10,45 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <thread>
+#include <atomic>
 #include <vector>
 
 using namespace sm8750wifi;
 static constexpr uint64_t kMsiAddress = 0x120c01000ull;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+
+// Host-only RX handoff. A shared owner models the final external-cluster
+// callback. Real hardware would need an independently revocable DMA mapping
+// and backing outside the resettable arena before it can satisfy isolate().
+struct RxLoan {
+  uint8_t *spare;
+  uint64_t bus;
+  std::atomic<bool> busy{false};
+  template <class Isolate>
+  std::shared_ptr<const uint8_t> take(HttRx &rx, unsigned id, const uint8_t *frame, uint32_t length, Isolate isolate)
+  {
+    if (id >= kRxRefillEntries - 1 || rx.held[id] || !length) return {};
+    auto *old = rx.refillVa[id];
+    const auto offset = uintptr_t(frame) - uintptr_t(old);
+    if (!old || offset < kRxDescBytes || offset > kRxDescBytes + kRxDescL3PadMask ||
+        length > kRxBufferBytes - offset || busy.exchange(true)) return {};
+    const uint64_t oldBus = rx.refillBus[id];
+    if (!spare || !bus || !isolate(oldBus)) {
+      busy.store(false);
+      return {};
+    }
+    rx.refillVa[id] = spare;
+    rx.refillBus[id] = bus;
+    return {frame, [this, old, oldBus](const uint8_t *) {
+      spare = old;
+      bus = oldBus;
+      busy.store(false);
+    }};
+  }
+};
 
 static void put32(uint8_t *at, uint32_t v)
 {
@@ -245,14 +278,40 @@ int main()
     std::vector<uint8_t> bytes;
   };
   std::vector<Got> got;
+  uint64_t spareBus = 0;
+  auto *spare = arenaAlloc(arena, kRxBufferBytes, &spareBus);
+  CHECK(spare);
+  RxLoan loan{spare, spareBus};
+  auto *original = rx.refillVa[6];
+  const uint64_t originalBus = rx.refillBus[6];
+  std::shared_ptr<const uint8_t> held;
   const uint32_t postedBefore = rx.refillPosted;
   auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     got.push_back({kind, length, csumValid, std::vector<uint8_t>(frame, frame + length)});
   };
   CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     CHECK(rx.refillPosted == postedBefore && *refill.head == refillBefore * refill.entryWords);
+    if (kind == kDpRxEthernet) {
+      auto isolate = [&](uint64_t addr) { return addr == originalBus; };
+      CHECK(!loan.take(rx, 6, frame, kRxBufferBytes, isolate));
+      CHECK(!loan.take(rx, 6, frame, length, [](uint64_t) { return false; }));
+      CHECK(rx.refillVa[6] == original && rx.refillBus[6] == originalBus);
+      held = loan.take(rx, 6, frame, length, isolate);
+      CHECK(held.get() == frame && rx.refillVa[6] == spare);
+      CHECK(!loan.take(rx, 6, spare + kRxDescBytes, length, isolate));
+    }
     deliver(kind, frame, length, csumValid);
   }) == 2);
+  const auto *reposted = refill.va + ((refillBefore + 1) % refill.entries) * refill.entryWords * 4;
+  CHECK(dpdetail::addrOf(reposted) == spareBus && spareBus != originalBus);
+  memset(spare, 0, kRxBufferBytes);
+  CHECK(held && !memcmp(held.get(), ip.data(), ip.size()));
+  auto clone = held;
+  held.reset();
+  CHECK(loan.busy.load());
+  std::thread release([copy = std::move(clone)]() mutable { copy.reset(); });
+  release.join();
+  CHECK(!loan.busy.load() && loan.spare == original && loan.bus == originalBus);
   CHECK(got.size() == 2);
   CHECK(got[0].kind == kDpRxEapol && got[0].length == 99 && got[0].bytes == eapol);
   CHECK(got[1].kind == kDpRxEthernet && got[1].length == ip.size() && got[1].bytes == ip);
@@ -738,7 +797,21 @@ int main()
     const uint32_t c0 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4;
     const uint32_t c1 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_UDP4;
     const uint32_t c2 = SM8750_WIFI_CSUM_TCP6;
-    CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c0));
+    uint64_t bus = 0;
+    uint8_t *va = arenaAlloc(arena, kDpTxBufferBytes, &bus);
+    CHECK(va && bus);
+    memcpy(va, ip.data(), ip.size());
+    const uint32_t id = dp.freeTx;
+    const auto old = dp.tx[id];
+    const auto *payload = va;
+    const uint64_t originalBus = bus;
+    CHECK(!dpStageTx(dp, va, 1, c0, &va, &bus));
+    CHECK(va == payload && bus == originalBus && dp.freeTx == id);
+    CHECK(dpStageTx(dp, va, uint32_t(ip.size()), c0, &va, &bus));
+    CHECK(dp.tx[id].va == payload && dp.tx[id].bus == originalBus && dp.tx[id].busy);
+    CHECK(va == old.va && bus == old.bus && va != payload);
+    memset(va, 0, ip.size());
+    CHECK(memcmp(dp.tx[id].va, ip.data(), ip.size()) == 0);
     CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c1));
     CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c2));
     CHECK(chip.writes.size() == writesBefore);  // strictly zero MMIO while staging
@@ -789,10 +862,11 @@ int main()
     CHECK(!dp.tx[cookie].busy);
   }
   // the limits: too short, too long, every buffer in flight
-  CHECK(!sendOne(out.data(), 10) && dp.st.txTooLong == 1);
+  const auto rejected = dp.st.txTooLong;
+  CHECK(!sendOne(out.data(), 10) && dp.st.txTooLong == rejected + 1);
   {
     std::vector<uint8_t> big(kDpTxBufferBytes + 1, 0);
-    CHECK(!sendOne(big.data(), uint32_t(big.size())) && dp.st.txTooLong == 2);
+    CHECK(!sendOne(big.data(), uint32_t(big.size())) && dp.st.txTooLong == rejected + 2);
   }
   uint32_t sent = 0;
   while (true) {

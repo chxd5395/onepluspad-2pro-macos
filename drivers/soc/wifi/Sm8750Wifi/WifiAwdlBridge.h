@@ -435,9 +435,30 @@ struct WifiAwdlBridge {
     return radioReady && dmaReady && desiredEnabled && !shuttingDown && !vdevDeleteStuck &&
            bringupFailures < kAwdlMaxBringupFailures;
   }
-  // The queues say nothing here: only a running vdev empties them, and step() drops them when none is coming.
+  // Before the first peer, discovery actions arrive through WMI (CE interrupt)
+  // and mailbox writers kick the worker. Once a peer is heard, kHttErrDst
+  // carries data without an interrupt. Keep polling until filters are removed.
+  uint32_t limitSleep(uint64_t now, uint32_t ms) const
+  {
+    if (state != AwdlState::Running || !desiredSyncEnabled) return ms;
+    auto limit = [&](uint64_t due) {
+      if (due <= now) ms = 0;
+      else if (due - now < ms) ms = uint32_t(due - now);
+    };
+    if (mifTemplateLen >= 40) limit(nextMifTxMs);
+    if (syncTemplateLen >= 40) limit(nextSyncTxMs);
+    return ms;
+  }
+
   bool needsFastWake() const
   {
+    if (state == AwdlState::Running) {
+      if (!desiredEnabled || shuttingDown || configDirty || peerCmdCount || actionCount || dataCount ||
+          mgmtInFlight || dataWmiInFlight || peerHeard || rxFilterMask) return true;
+      for (const auto &slot : mgmtSlots)
+        if (slot.retryWait) return true;
+      return false;
+    }
     return state != AwdlState::Off || bringupDue() || rxFilterMask != 0u || mgmtInFlight > 0 || dataWmiInFlight > 0;
   }
 

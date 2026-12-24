@@ -397,6 +397,9 @@ struct NetFrame {
   uint8_t csumFlags = 0;
   NetTraffic traffic = NetTraffic::data;
   uint8_t bytes[SM8750_WIFI_NET_FRAME_MAX];
+  uint8_t *dma = nullptr;
+  uint64_t bus = 0;
+  uint8_t *payload() { return dma ? dma : bytes; }
   bool isControl() const { return traffic != NetTraffic::data; }
 };
 struct NetQueue {
@@ -456,7 +459,7 @@ inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, ui
 inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool eapol)
 {
   return frame && netOffer(q, true, eapol ? NetTraffic::handshake : NetTraffic::data, false, length, [&](NetFrame &f) {
-    netdetail::copy(f.bytes, frame, length);
+    netdetail::copy(f.payload(), frame, length);
     return true;
   }) == NetOffer::queued;
 }
@@ -473,7 +476,7 @@ inline bool netQueueResume(NetQueue &q)
   return true;
 }
 
-inline const NetFrame *netQueuePeek(const NetQueue &q) { return q.head == q.tail ? nullptr : &q.slot[q.tail]; }
+inline NetFrame *netQueuePeek(NetQueue &q) { return q.head == q.tail ? nullptr : &q.slot[q.tail]; }
 
 inline void netQueuePop(NetQueue &q, bool sent)
 {

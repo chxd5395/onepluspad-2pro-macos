@@ -619,7 +619,8 @@ inline uint32_t dpRxCksumValid(uint32_t info11, uint32_t info13)
 
 // Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO.
 // Caller must reap completions beforehand if dp.freeTx == kDpTxBuffers and call dpFlushTx() after a non-empty batch.
-inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
+inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0,
+                      uint8_t **queuedVa = nullptr, uint64_t *queuedBus = nullptr)
 {
   using namespace dpdetail;
   if (!dp.txReady) {
@@ -643,7 +644,18 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
   }
   DpTxBuf &b = dp.tx[buffer];
   dp.freeTx = b.nextFree;
-  __builtin_memcpy(b.va, frame, length);
+  // Commit ownership only after both ring credit and a free completion cookie
+  // exist. The producer can immediately reuse the old, idle DMA buffer.
+  if (queuedVa && queuedBus && *queuedVa == frame && *queuedBus) {
+    uint8_t *idle = b.va;
+    const uint64_t idleBus = b.bus;
+    b.va = *queuedVa;
+    b.bus = *queuedBus;
+    *queuedVa = idle;
+    *queuedBus = idleBus;
+  } else {
+    __builtin_memcpy(b.va, frame, length);
+  }
   b.length = length;
   b.busy = true;
   uint8_t *e = r.va + r.ours * r.words * 4;

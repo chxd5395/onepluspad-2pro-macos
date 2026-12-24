@@ -1045,6 +1045,29 @@ static void testQueuedFramesWithoutAVdev()
 
 int main()
 {
+  static WifiAwdlBridge idle;
+  idle.state = AwdlState::Running;
+  idle.desiredEnabled = true;
+  assert(!idle.needsFastWake() && idle.limitSleep(100, 1000) == 1000);
+  idle.desiredSyncEnabled = true;
+  idle.mifTemplateLen = idle.syncTemplateLen = 40;
+  idle.nextSyncTxMs = 250;
+  idle.nextMifTxMs = 140;
+  assert(idle.limitSleep(100, 1000) == 40 && idle.limitSleep(100, 2) == 2);
+  assert(idle.limitSleep(140, 1000) == 0);
+  idle.nextMifTxMs = 400;
+  assert(idle.limitSleep(150, 1000) == 100);
+  idle.dataCount = 1;
+  assert(idle.needsFastWake());
+  idle.dataCount = 0;
+  idle.peerHeard = true;
+  assert(idle.needsFastWake());
+  idle.peerHeard = false;
+  idle.rxFilterMask = kAwdlRxFilterAllRadios;
+  assert(idle.needsFastWake());
+  idle.rxFilterMask = 0;
+  idle.desiredEnabled = false;
+  assert(idle.needsFastWake());
   testFullLifecycleAndData();
   testRxFilterRetryAndTeardownTimeouts();
   testTwoCreditHtcBudget();

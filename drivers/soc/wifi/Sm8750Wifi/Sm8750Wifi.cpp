@@ -1849,9 +1849,14 @@ bool irqOpen(const LinkState &link)
 
 // Before the controller loses its power: the handler touches no register of it after this, and the line of a block without power
 // says nothing.
+// Snapshot during powered bring-up. Reading sysctl must never touch a suspended PCIe link.
+uint32_t gRootCtl, gEndpointCtl, gAwdlSnapshot, gTimerWakes, gShortWaits, gPsSendErrors;
 void irqClose()
 {
   if (!gMsiLock) return;
+  __atomic_store_n(&gRootCtl, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&gEndpointCtl, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&gAwdlSnapshot, 0u, __ATOMIC_RELAXED);
   gMsiLine.disable();
   withMsiReceiver([](MsiReceiver &r) { r.stop(DbiIo()); });
 }
@@ -1881,8 +1886,13 @@ struct WorkPort {
 template <class Entries>
 __attribute__((noinline)) void workSleep(uint32_t seen, uint32_t ms, Entries entries)
 {
+  const bool capped = ms > kSleepLostMs && (!gMsiLine.live() || gSleepWatch.inARow);
   const Slept slept = sleepForWork(gSleepWatch, WorkPort<Entries>{seen, entries}, ms);
   if (slept == Slept::no) return;
+  if (slept == Slept::clock || slept == Slept::lost)
+    __atomic_add_fetch(&gTimerWakes, 1u, __ATOMIC_RELAXED);
+  if (capped)
+    __atomic_add_fetch(&gShortWaits, 1u, __ATOMIC_RELAXED);
   gWakeStats.count(slept == Slept::interrupt ? sm8750irq::Woke::irq : slept == Slept::kick ? sm8750irq::Woke::kick : sm8750irq::Woke::timeout);
   // (one lost alone may be an entry that came as the sleep ran out)
   if (slept == Slept::lost && gSleepWatch.inARow == 3) irqReport("lost (three sleeps in a row ended with entries in a ring)");
@@ -2268,6 +2278,10 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   gMhiRegLen = boot.reglen;
   gBoot = boot;
   gLinkState = &link;
+  if (link.expCap)
+    __atomic_store_n(&gRootCtl, hwRead(nullptr, kWinDbi, link.expCap + kExpLinkCtlSta), __ATOMIC_RELAXED);
+  if (link.endpointCap)
+    __atomic_store_n(&gEndpointCtl, cfgRd(link.endpointCap + kExpLinkCtlSta), __ATOMIC_RELAXED);
   const uint32_t version = chipRead(kChipTcsrSocHwVersion);
   note("level 4: BHI at %#x, BHIe at %#x, EE %s, state %#x; chip TCSR version %08x (major %u)", boot.bhi, boot.bhie,
        mhiEeName(mhiEeRead(boot)), mhiStateRead(boot), version, (version >> 8) & 0xfu);
@@ -4392,7 +4406,7 @@ IOLock *gTxLock;         // the frame queue
 IOLock *gPortLock;       // the 802.1X port: its client's unit, its requests, the keys
 sm8750_wifi_net_client gNetClient;
 sm8750_wifi_queue_handler gQueueHandler;
-uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
+uint32_t gTxSwaps, gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
 bool gNetAttached, gNetToldAny;
 int gNetToldState = SM8750_WIFI_LINK_DOWN;
 NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
@@ -4413,14 +4427,19 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   const uint32_t familyDrops = netQueueAction(SM8750_WIFI_TX_DROP_COUNT);
   IOLockLock(gTxLock);
   const uint32_t depth = netQueueCount(gTxQueue), high = gTxQueue.highWater, stalls = gTxStalls, resumes = gTxResumes;
-  const uint32_t budget = gTxBudget, buffers = gNoBuffer, ring = gRingFull;
+  const uint32_t swaps = gTxSwaps, budget = gTxBudget, buffers = gNoBuffer, ring = gRingFull;
   IOLockUnlock(gTxLock);
-  char line[400];
+  char line[576];
   snprintf(line, sizeof line, "depth=%u high_water=%u budget=%u no_buffer=%u ring_full=%u enobufs=%u "
-           "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u", depth, high, budget,
+           "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u "
+           "timer_wakes=%u fallback_waits=%u awdl_state=%u ps_send_errors=%u rp_lnkctlsta=%#x ep_lnkctlsta=%#x tx_swaps=%u",
+           depth, high, budget,
            buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops,
            (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
-           (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost);
+           (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost,
+           __atomic_load_n(&gTimerWakes, __ATOMIC_RELAXED), __atomic_load_n(&gShortWaits, __ATOMIC_RELAXED),
+           __atomic_load_n(&gAwdlSnapshot, __ATOMIC_RELAXED), __atomic_load_n(&gPsSendErrors, __ATOMIC_RELAXED),
+           __atomic_load_n(&gRootCtl, __ATOMIC_RELAXED), __atomic_load_n(&gEndpointCtl, __ATOMIC_RELAXED), swaps);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -5012,7 +5031,7 @@ extern "C" int sm8750_wifi_net_send(const uint8_t *frame, uint32_t length)
 {
   if (!frame) return EMSGSIZE;
   return offerFrame(nullptr, frame, length, length, false, 0, [&](NetFrame &f) {
-    netdetail::copy(f.bytes, frame, length);
+    netdetail::copy(f.payload(), frame, length);
     return true;
   });
 }
@@ -5031,7 +5050,7 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
     return EMSGSIZE;
   }
   return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](NetFrame &f) {
-    return mbuf_copydata(packet, 0, length, f.bytes) == 0;
+    return mbuf_copydata(packet, 0, length, f.payload()) == 0;
   });
 }
 
@@ -5314,6 +5333,7 @@ __attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
   }
   const AwdlBridgeIo io = awdlBridgeIo();
   gAwdlBridge->step(io, now, nowUs(), gHttPlanned ? &gHtt : nullptr);
+  __atomic_store_n(&gAwdlSnapshot, uint32_t(gAwdlBridge->state), __ATOMIC_RELAXED);
   awdlPublishProperty(owner, now, false);
 }
 
@@ -5870,6 +5890,7 @@ __attribute__((noinline)) void psTurn()
   const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
   if (rc == 0) return;   // the transport is busy: the next turn
   if (rc < 0) {
+    __atomic_add_fetch(&gPsSendErrors, 1u, __ATOMIC_RELAXED);
     note("level 8: power save %s: the command could not be sent (it stays %s)", want ? "on" : "off", gPs.applied ? "on" : "off");
     gPs.step = 0;
     gPs.applied = want;   // not tried again until the next change
@@ -6573,7 +6594,7 @@ void level8Transmit()
   bool staged = false;
   IOLockLock(gTxLock);
   const TxSlice slice = netDrain(kDpTxBuffers, [&] {
-    const NetFrame *f = netQueuePeek(gTxQueue);
+    NetFrame *f = netQueuePeek(gTxQueue);
     if (!f) return TxStep::empty;
     if (f->traffic == NetTraffic::handshake && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) return TxStep::blocked;
     const bool allowNativeEap = f->traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
@@ -6583,7 +6604,8 @@ void level8Transmit()
       return TxStep::advanced;
     }
     const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
-    if (dpStageTx(gDp, f->bytes, f->length, f->csumFlags)) {
+    if (dpStageTx(gDp, f->payload(), f->length, f->csumFlags, &f->dma, &f->bus)) {
+      if (f->dma) ++gTxSwaps;
       staged = true;
       netQueuePop(gTxQueue, true);
       return TxStep::advanced;
@@ -6619,8 +6641,8 @@ uint64_t turnMark()
 }
 
 // A machine between two steps of its own: the join and its teardown, a country on its way through the firmware, a key for the
-// 802.1X client that its socket had no room for, an EAP request kept until eapolclient listens. And AWDL while it is on: its
-// frames come over a ring ath12k gives no interrupt (WifiHtt.h kHttErrDst), and its windows follow the clock.
+// 802.1X client that its socket had no room for, an EAP request kept until eapolclient listens. And AWDL after peer discovery: its
+// data comes over a ring ath12k gives no interrupt (WifiHtt.h kHttErrDst).
 bool turnMoves()
 {
   const bool joining = gSta.step != kStaIdle && gSta.step != kStaProfileWait && gSta.step != kStaAssociated && !staFinished(gSta);
@@ -6634,6 +6656,10 @@ void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
   if (turnMark() != mark) return;
   uint32_t ms = turnMoves() ? kStepMs : kSleepMaxMs;
   const uint64_t now = nowMs();
+  if (gAwdlBridge) {
+    const uint32_t capped = gAwdlBridge->limitSleep(now, ms);
+    ms = capped ? capped : kStepMs;   // a due template may be waiting for WMI credits
+  }
   const uint64_t dues[] = {until, gL8.disconnectGraceUntil};
   for (const uint64_t due : dues)
     if (due > now && due - now < ms) ms = uint32_t(due - now);
@@ -7230,6 +7256,16 @@ void chipDown(PowerState &power, const Options &opt)
 // mappings, BAR0's, the join profile, the 802.1X port and en0's attachment are kept.
 __attribute__((noinline)) void ladderReset()
 {
+  // No producer may retain an address in the arena across a radio reset.
+  if (gTxLock) {
+    IOLockLock(gTxLock);
+    netQueueClear(gTxQueue);
+    for (uint32_t i = 0; i < gTxQueue.slots; ++i) {
+      gTxQueue.slot[i].dma = nullptr;
+      gTxQueue.slot[i].bus = 0;
+    }
+    IOLockUnlock(gTxLock);
+  }
   gArena.used = 0;
   gArena.allocations = 0;
   gArena.failures = 0;
@@ -7450,6 +7486,19 @@ int level7(IOService *owner)
            "memory until the chip is powered down)",
            gReoPoolMem.va ? "planned" : "NOT planned (no room in the window): the queues alternate between two blocks",
            kReoPoolBytes >> 10);
+    }
+    // Only use coherent spare window space after the mandatory station allocations.
+    // Leave room for the alternate REO block and late AWDL allocations, including alignment.
+    static_assert(SM8750_WIFI_NET_FRAME_MAX <= kDpTxBufferBytes);
+    const uint64_t reserve = 2 * arenaAlign(kStaReoqBytes) + (kAwdlMgmtBufCount + 1) * arenaAlign(kAwdlMgmtBufBytes)
+                           + 2 * arenaAlign(kAwdlReoqBytes * kAwdlReoqSlots);
+    if (ok && gArgs.iova && gTxLock && gArgs.level >= 8) {
+      IOLockLock(gTxLock);
+      for (uint32_t i = 0; i < gTxQueue.slots && gArena.bytes - gArena.used >= reserve + 2 * kDpTxBufferBytes; ++i) {
+        NetFrame &slot = gTxQueue.slot[i];
+        if (!slot.length) slot.dma = arenaAlloc(gArena, kDpTxBufferBytes, &slot.bus);
+      }
+      IOLockUnlock(gTxLock);
     }
     gStaPlanned = ok;
   }
