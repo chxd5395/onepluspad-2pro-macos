@@ -99,6 +99,7 @@ using sm8750smmu::planSmmuStream;
 #include "WifiBringup.h"
 #include "WifiChannels.h"
 #include "WifiDp.h"
+#include "WifiRxLoan.h"
 #include "WifiFirmware.h"
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSDictionary.h>
@@ -1527,21 +1528,56 @@ IOBufferMemoryDescriptor *gIovaTable;
 iova::Window gIovaWindow;
 iova::Plan gIovaPlan;
 
+RxPages *gRxPages;
+IOBufferMemoryDescriptor *gRxMemory;
+uint32_t gRxLoaned, gRxCopied, gRxSyncFailed;
+
+// RX pages and tables remain prepared for the same lifetime as gDmaBuffer.
+// The radio restart path rewinds only gArena. Each 4 KiB leaf has one IOVA.
+void rxPrepare(uint64_t *words, uint64_t tablePa)
+{
+  const uint32_t bytes = RxPages::count * RxPages::page;
+  auto *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, bytes, 0x0000000ffffff000ull);
+  if (!mem) return;
+  if (mem->prepare() != kIOReturnSuccess) { mem->release(); return; }
+  auto *va = static_cast<uint8_t *>(mem->getBytesNoCopy());
+  void *storage = IOMallocZeroData(sizeof(RxPages));
+  if (storage && va) {
+    auto *pool = ::new (storage) RxPages{};
+    bzero(va, bytes);
+    if (pool->init(words + 512, words + 1024, tablePa + iova::kTableBytes, va, gArena.bus + gArena.bytes,
+                   [&](uint32_t off) -> uint64_t {
+                     IOByteCount contiguous = 0;
+                     const auto pa = mem->getPhysicalSegment(off, &contiguous, kIOMemoryMapperNone);
+                     return contiguous >= RxPages::page ? pa : 0;
+                   })) {
+      gRxPages = pool;
+      gRxMemory = mem;
+      return;
+    }
+  }
+  if (storage) IOFreeData(storage, sizeof(RxPages));
+  mem->complete();
+  mem->release();
+}
+
 bool iovaWindow()
 {
+  if (gRxPages) return false;  // never replace a prepared pool after a failed bank activation
   if (!mapSmmu()) return false;
+  const auto tableBytes = iova::kTableBytes + (gArgs.level >= 8 ? RxPages::tables * RxPages::page : 0u);
   IOBufferMemoryDescriptor *table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-      kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), iova::kTableBytes,
+      kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), tableBytes,
       0x0000000ffffff000ull);   // 36 bits, 4 KiB aligned
   if (!table || table->prepare() != kIOReturnSuccess) {
     if (table) table->release();
-    note("iova: no page table of %llu bytes", (unsigned long long)iova::kTableBytes);
+    note("iova: no page table of %llu bytes", (unsigned long long)tableBytes);
     return false;
   }
   IOByteCount contiguous = 0;
   const uint64_t tablePa = table->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
   uint64_t *words = static_cast<uint64_t *>(table->getBytesNoCopy());
-  if (!tablePa || !words || contiguous < iova::kTableBytes) {
+  if (!tablePa || !words || contiguous < tableBytes) {
     table->complete();
     table->release();
     note("iova: the page table is not usable (pa %#llx)", (unsigned long long)tablePa);
@@ -1555,6 +1591,8 @@ bool iovaWindow()
          (unsigned long long)gDmaPa);
     return false;
   }
+
+  if (gArgs.level >= 8) rxPrepare(words, tablePa);
   dsb();   // order coherent page-table writes before SMMU bank activation
   gIovaTable = table;
   // The self-check before the chip is given any of these addresses: every block translates to where the window really is.
@@ -3187,7 +3225,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   }
   gHttPlanned = false;
   if (wantRx) {
-    gHttPlanned = httPlan(gHtt, gArena, (gArgs.l6pre & kPreRbmSw1) || (gArgs.level >= 8 && (gArgs.l8 & kL8RbmSw1)));
+    gHttPlanned = httPlan(gHtt, gArena, (gArgs.l6pre & kPreRbmSw1) || (gArgs.level >= 8 && (gArgs.l8 & kL8RbmSw1)), gRxPages);
     if (gHttPlanned) httFill(gHtt);
     note("level 6: the receive rings: %s (a refill ring of %u buffers of %u bytes for the firmware, %u radio buffer rings of "
          "%u, an error ring of %u, %u status rings of %u buffers; the buffers return to %s)",
@@ -4429,17 +4467,20 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   const uint32_t depth = netQueueCount(gTxQueue), high = gTxQueue.highWater, stalls = gTxStalls, resumes = gTxResumes;
   const uint32_t swaps = gTxSwaps, budget = gTxBudget, buffers = gNoBuffer, ring = gRingFull;
   IOLockUnlock(gTxLock);
-  char line[576];
+  char line[768];
   snprintf(line, sizeof line, "depth=%u high_water=%u budget=%u no_buffer=%u ring_full=%u enobufs=%u "
            "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u "
-           "timer_wakes=%u fallback_waits=%u awdl_state=%u ps_send_errors=%u rp_lnkctlsta=%#x ep_lnkctlsta=%#x tx_swaps=%u",
+           "timer_wakes=%u fallback_waits=%u awdl_state=%u ps_send_errors=%u rp_lnkctlsta=%#x ep_lnkctlsta=%#x tx_swaps=%u "
+           "rx_loaned=%u rx_copied=%u rx_quarantined=%u",
            depth, high, budget,
            buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops,
            (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
            (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost,
            __atomic_load_n(&gTimerWakes, __ATOMIC_RELAXED), __atomic_load_n(&gShortWaits, __ATOMIC_RELAXED),
            __atomic_load_n(&gAwdlSnapshot, __ATOMIC_RELAXED), __atomic_load_n(&gPsSendErrors, __ATOMIC_RELAXED),
-           __atomic_load_n(&gRootCtl, __ATOMIC_RELAXED), __atomic_load_n(&gEndpointCtl, __ATOMIC_RELAXED), swaps);
+           __atomic_load_n(&gRootCtl, __ATOMIC_RELAXED), __atomic_load_n(&gEndpointCtl, __ATOMIC_RELAXED), swaps,
+           __atomic_load_n(&gRxLoaned, __ATOMIC_RELAXED), __atomic_load_n(&gRxCopied, __ATOMIC_RELAXED),
+           __atomic_load_n(&gRxSyncFailed, __ATOMIC_RELAXED));
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -6666,6 +6707,57 @@ void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
   workSleep(seen, ms, [] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp)); });
 }
 
+// One context invalidation per ordered batch, never one per packet. The
+// same coherent walk, barrier and bounded sync as iova::apply on bring-up.
+bool rxInvalidate()
+{
+  Sm8750AppsSmmuGuard guard(0x57494630u);
+  if (!guard.held || !gSmmuVa || !gIovaPlan.cb) return false;
+  const auto cb = gIovaPlan.cb;
+  if (smmuRead(iova::smrOffset(gIovaPlan.slot)) != (0x80000000u | kStreamEndpoint) ||
+      smmuRead(cb + iova::kCbTtbr0Lo) != uint32_t(gIovaWindow.tablePa) ||
+      smmuRead(cb + iova::kCbTtbr0Hi) != iova::ttbr0Hi(gIovaWindow.tablePa, gIovaPlan.bank) ||
+      (smmuRead(cb + iova::kCbSctlr) & iova::kSctlrRequired) != iova::kSctlrRequired ||
+      (smmuRead(iova::s2crOffset(gIovaPlan.slot)) & 0x300ffu) != gIovaPlan.bank) return false;
+  dsb();
+  wr32(gSmmuVa + cb + iova::kCbTlbiAll, 0xffffffffu);
+  dsb();
+  wr32(gSmmuVa + cb + iova::kCbTlbSync, 0xffffffffu);
+  dsb();
+  const auto deadline = nowMs() + 100;
+  while (smmuRead(cb + iova::kCbTlbStatus) & 1u)
+    if (nowMs() >= deadline) return false;
+  dsb();
+  return true;
+}
+
+// XNU calls the external cluster destructor on the final reference, possibly
+// after a restart, on another CPU. Never touch the ring or MMIO here.
+void rxRelease(caddr_t, u_int, caddr_t arg) { reinterpret_cast<RxPages::Ticket *>(arg)->giveBack(); }
+
+void rxDrain(const sm8750_wifi_net_client &client)
+{
+  if (!gRxPages || !gRxPages->pending) return;
+  gRxPages->drain(rxInvalidate, [&](RxPages::Ticket &t, bool isolated) {
+    if (!isolated) {
+      __atomic_add_fetch(&gRxSyncFailed, 1u, __ATOMIC_RELAXED);
+      return;  // drop and quarantine; no stack access to an unconfirmed mapping
+    }
+    mbuf_t m = nullptr;
+    if (mbuf_attachcluster(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m, (caddr_t)t.frame, rxRelease,
+                           t.length, reinterpret_cast<caddr_t>(&t)) == 0) {
+      mbuf_setlen(m, t.length);
+      mbuf_pkthdr_setlen(m, t.length);
+      __atomic_add_fetch(&gRxLoaned, 1u, __ATOMIC_RELAXED);
+      client.input(client.ctx, t.frame, t.length, t.checksum, m);
+    } else {
+      __atomic_add_fetch(&gRxCopied, 1u, __ATOMIC_RELAXED);
+      client.input(client.ctx, t.frame, t.length, t.checksum, nullptr);
+      t.giveBack();
+    }
+  });
+}
+
 // One turn of level 8 on the ladder's thread.
 void level8Turn(uint64_t now)
 {
@@ -6689,10 +6781,16 @@ void level8Turn(uint64_t now)
         },
         [&](const uint8_t *frame, uint32_t length, uint32_t csumValid) {
           if (!attached || !client.input) return false;
-          client.input(client.ctx, frame, length, csumValid);
+          if (gRxPages && gDp.delivering < RxPages::slots && length >= 14 &&
+              !(frame[12] == 0x88 && frame[13] == 0x8e) &&
+              gRxPages->stage(gHtt, gDp.delivering, frame, length, csumValid)) return true;
+          rxDrain(client);  // preserve delivery order across copy and loan paths
+          __atomic_add_fetch(&gRxCopied, 1u, __ATOMIC_RELAXED);
+          client.input(client.ctx, frame, length, csumValid, nullptr);
           return true;
         },
         [&](bool hadFrames) {
+          if (hadFrames && attached) rxDrain(client);
           if (hadFrames && attached && client.flush) client.flush(client.ctx);
           attached = false;
           client = sm8750_wifi_net_client{};
@@ -8553,7 +8651,14 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
       e.failed = true;
       return kPassUnmap;
     }
+    if (gRxPages) retain();   // pin the built-in service and release callback across all radio passes
     iovaReady = true;
+  } else if (gRxPages && !rxInvalidate()) {
+    stage(-400, "RX page table not confirmed after reset; no DMA started");
+    safeOff(gHw, power, opt);
+    chipPut();
+    e.failed = true;
+    return kPassUnmap;
   }
   levelBegin(4, gArgs.deadlineMs);
   rc = level4(link, power, opt);

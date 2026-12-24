@@ -87,7 +87,7 @@ class Sm8750WifiEthernet : public IOEthernetController {
   unsigned fRxLogged = 0;
   void counters(const char *why);
 
-  static void netInput(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);
+  static void netInput(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid, mbuf_t owned);
   static void netFlush(void *ctx);
   static void netLink(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps);
 
@@ -186,16 +186,19 @@ void Sm8750WifiEthernet::counters(const char *why)
 
 // A received frame, on Sm8750Wifi's thread (serialized by Sm8750Wifi's gNetCallLock): into an mbuf of the family's input
 // queue, flushed at poll end or before an EAPOL handoff by netFlush().
-void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid)
+void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid, mbuf_t owned)
 {
   auto *self = static_cast<Sm8750WifiEthernet *>(ctx);
-  if (!self || !self->fInterface || !frame || length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) return;
-  mbuf_t m = self->allocatePacket(length);
+  if (!self || !self->fInterface || !frame || length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) {
+    if (owned) mbuf_freem(owned);
+    return;
+  }
+  mbuf_t m = owned ? owned : self->allocatePacket(length);
   if (!m) {
     ++self->fRxDrops;
     return;
   }
-  if (mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
+  if (!owned && mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
     self->freePacket(m);
     ++self->fRxDrops;
     return;

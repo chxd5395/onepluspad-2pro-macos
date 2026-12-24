@@ -154,6 +154,7 @@ struct Dp {
   DpTxBuf tx[kDpTxBuffers];
   static_assert(kDpTxBuffers <= UINT16_MAX);
   uint32_t freeTx = 0;             // index of first free TX cookie, kDpTxBuffers ends the list
+  uint32_t delivering = kRxRefillEntries;  // valid only during a single-MSDU REO callback
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false, rxInContinuation = false, rxAmsduActive = false;
   DpMpduMeta rxAmsduMpdu;
@@ -1026,7 +1027,10 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
         dp.rxAmsduMpdu = DpMpduMeta{};
         ++dp.st.rxMulti;
       } else {
+        if (!Awdl && va && first && last && !(get32(va + kRxDescMpduInfo6) & kRxDescMpduAmsduPresent))
+          dp.delivering = cookie;
         const bool delivered = va && en0(va, first, last, true, false, &dp.rxAmsduMpdu, dp.rxAmsduActive);
+        dp.delivering = kRxRefillEntries;
         dp.rxAmsduActive = delivered && !last;
         if (!dp.rxAmsduActive) dp.rxAmsduMpdu = DpMpduMeta{};
       }

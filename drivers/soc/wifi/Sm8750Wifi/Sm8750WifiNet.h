@@ -31,7 +31,7 @@ extern "C" {
  *
  * Received frames: every frame of the associated access point except EAPOL (type 0x888e, which goes to the 802.1X port) is
  * given to `input`, on Sm8750Wifi's own thread, only while the link is up; `flush` submits the queued batch at the end of a
- * poll or before an EAPOL handoff. The frame lives only during `input` (copy it). `csum_valid` carries SM8750_WIFI_CSUM_*
+ * poll or before an EAPOL handoff. A non-null owned mbuf transfers to input. Otherwise copy during input. `csum_valid` carries SM8750_WIFI_CSUM_*
  * bits verified by hardware.
  * Sent frames: sm8750_wifi_net_send / sm8750_wifi_net_send_mbuf copy the frame into Sm8750Wifi's queue and return at once; the
  * queue is drained by Sm8750Wifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
@@ -40,7 +40,7 @@ extern "C" {
  * `link(ctx, SM8750_WIFI_LINK_EAP, mac, 0)` during an enterprise association before authorization (opens en0's TX queue
  * for PF_NDRV EAPOL-EAP frames only, keeping IFF_RUNNING and kIONetworkLinkActive clear), and
  * `link(ctx, SM8750_WIFI_LINK_DOWN, mac, 0)` when the association ends. */
-#define SM8750_WIFI_NET_VERSION 3u
+#define SM8750_WIFI_NET_VERSION 4u
 #define SM8750_WIFI_NET_FRAME_MAX 1600u
 #define SM8750_WIFI_NET_QUEUE_SLOTS 512u
 
@@ -59,10 +59,11 @@ enum {
 #define SM8750_WIFI_CSUM_MASK \
   (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4 | SM8750_WIFI_CSUM_UDP4 | SM8750_WIFI_CSUM_TCP6 | SM8750_WIFI_CSUM_UDP6)
 
+struct __mbuf;
 struct sm8750_wifi_net_client {
   uint32_t version;                                                                      /* SM8750_WIFI_NET_VERSION */
   void *ctx;                                                                             /* given back to callbacks */
-  void (*input)(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);  /* a received frame */
+  void (*input)(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid, struct __mbuf *owned);
   void (*flush)(void *ctx);                                                              /* submit queued input frames */
   void (*link)(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps);            /* SM8750_WIFI_LINK_*, MAC (6 B), rate */
 };
@@ -74,7 +75,6 @@ int sm8750_wifi_net_attach(const struct sm8750_wifi_net_client *client);
 enum sm8750_wifi_queue_action { SM8750_WIFI_TX_RESUME, SM8750_WIFI_TX_DROP_COUNT, SM8750_WIFI_RX_EAP_LISTENER };
 typedef uint32_t (*sm8750_wifi_queue_handler)(void *ctx, enum sm8750_wifi_queue_action action);
 int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client *client, sm8750_wifi_queue_handler handler);
-struct __mbuf;
 /* Copies the mbuf without consuming it. EAGAIN lets IOBasicOutputQueue retain and retry it. */
 int sm8750_wifi_net_send_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry, uint32_t csum_flags);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */

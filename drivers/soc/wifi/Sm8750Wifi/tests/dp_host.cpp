@@ -5,7 +5,7 @@
 // delivered (not done, errors, null data, a bad cookie, a link descriptor), the release rings' buffers given back, a frame
 // sent (every field of its descriptor) and its completion, and the transmit side's limits.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. dp_host.cpp -o /tmp/dp_host && /tmp/dp_host
-#include "WifiDp.h"
+#include "WifiRxLoan.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,36 +19,6 @@ using namespace sm8750wifi;
 static constexpr uint64_t kMsiAddress = 0x120c01000ull;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
-
-// Host-only RX handoff. A shared owner models the final external-cluster
-// callback. Real hardware would need an independently revocable DMA mapping
-// and backing outside the resettable arena before it can satisfy isolate().
-struct RxLoan {
-  uint8_t *spare;
-  uint64_t bus;
-  std::atomic<bool> busy{false};
-  template <class Isolate>
-  std::shared_ptr<const uint8_t> take(HttRx &rx, unsigned id, const uint8_t *frame, uint32_t length, Isolate isolate)
-  {
-    if (id >= kRxRefillEntries - 1 || rx.held[id] || !length) return {};
-    auto *old = rx.refillVa[id];
-    const auto offset = uintptr_t(frame) - uintptr_t(old);
-    if (!old || offset < kRxDescBytes || offset > kRxDescBytes + kRxDescL3PadMask ||
-        length > kRxBufferBytes - offset || busy.exchange(true)) return {};
-    const uint64_t oldBus = rx.refillBus[id];
-    if (!spare || !bus || !isolate(oldBus)) {
-      busy.store(false);
-      return {};
-    }
-    rx.refillVa[id] = spare;
-    rx.refillBus[id] = bus;
-    return {frame, [this, old, oldBus](const uint8_t *) {
-      spare = old;
-      bus = oldBus;
-      busy.store(false);
-    }};
-  }
-};
 
 static void put32(uint8_t *at, uint32_t v)
 {
@@ -278,10 +248,19 @@ int main()
     std::vector<uint8_t> bytes;
   };
   std::vector<Got> got;
-  uint64_t spareBus = 0;
-  auto *spare = arenaAlloc(arena, kRxBufferBytes, &spareBus);
-  CHECK(spare);
-  RxLoan loan{spare, spareBus};
+  auto pool = std::make_unique<RxPages>();
+  std::vector<uint8_t> pages(RxPages::count * RxPages::page);
+  std::vector<uint64_t> l3(RxPages::tables * 512), l2(512);
+  auto pa = [](uint32_t off) { return 0x400000000ull + off; };
+  l2[256] = iova::blockDesc(0x400000000ull);
+  CHECK(!pool->init(l2.data(), l3.data(), 0x1000, pages.data(), kIovaWindowBase, pa));
+  l2[256] = 0;
+  CHECK(!pool->init(l2.data(), l3.data(), 0x1000, pages.data(), kIovaWindowBase, [](unsigned) { return 0; }));
+  CHECK(pool->init(l2.data(), l3.data(), 0x1000, pages.data(), kIovaWindowBase, pa));
+  CHECK(l2[256] == iova::tableDesc(0x1000) && !l3[RxPages::slots]);
+  pool->bind(rx, 6);
+  fillRx(rx, 6, ip, 0);
+  reoEntry(dp, 1, rx.refillBus[6], 6, uint32_t(ip.size()));
   auto *original = rx.refillVa[6];
   const uint64_t originalBus = rx.refillBus[6];
   std::shared_ptr<const uint8_t> held;
@@ -292,26 +271,61 @@ int main()
   CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     CHECK(rx.refillPosted == postedBefore && *refill.head == refillBefore * refill.entryWords);
     if (kind == kDpRxEthernet) {
-      auto isolate = [&](uint64_t addr) { return addr == originalBus; };
-      CHECK(!loan.take(rx, 6, frame, kRxBufferBytes, isolate));
-      CHECK(!loan.take(rx, 6, frame, length, [](uint64_t) { return false; }));
-      CHECK(rx.refillVa[6] == original && rx.refillBus[6] == originalBus);
-      held = loan.take(rx, 6, frame, length, isolate);
-      CHECK(held.get() == frame && rx.refillVa[6] == spare);
-      CHECK(!loan.take(rx, 6, spare + kRxDescBytes, length, isolate));
+      CHECK(dp.delivering == 6);
+      CHECK(!pool->stage(rx, 6, frame, kRxBufferBytes, 0));
+      CHECK(!pool->stage(rx, 6, original, length, 0));
+      CHECK(pool->stage(rx, 6, frame, length, csumValid));
+      CHECK(rx.refillVa[6] != original && rx.refillBus[6] != originalBus);
+      CHECK(!pool->stage(rx, 6, frame, length, 0));
     }
     deliver(kind, frame, length, csumValid);
   }) == 2);
+  CHECK(dp.delivering == kRxRefillEntries);
   const auto *reposted = refill.va + ((refillBefore + 1) % refill.entries) * refill.entryWords * 4;
-  CHECK(dpdetail::addrOf(reposted) == spareBus && spareBus != originalBus);
-  memset(spare, 0, kRxBufferBytes);
+  CHECK(dpdetail::addrOf(reposted) == rx.refillBus[6] && l3[pool->active[6]]);
+  unsigned syncs = 0;
+  pool->drain([&] { ++syncs; return !l3[6]; }, [&](RxPages::Ticket &ticket, bool ok) {
+    CHECK(ok && ticket.frame == original + kRxDescBytes && ticket.length == ip.size());
+    held = {ticket.frame, [&ticket](const uint8_t *) { ticket.giveBack(); }};
+  });
+  CHECK(syncs == 1 && !l3[6]);
+  memset(rx.refillVa[6], 0, kRxBufferBytes);
+  // Radio restarts with the original packet still owned by a clone.
+  auto restarted = std::make_unique<HttRx>();
+  std::vector<uint8_t> ram(2u << 20);
+  Arena tmp;
+  arenaInit(tmp, ram.data(), 0x10000000, uint32_t(ram.size()));
+  CHECK(httPlan(*restarted, tmp, true, pool.get()));
+  for (unsigned i = 0; i < RxPages::slots; ++i) {
+    CHECK(restarted->refillBus[i] != originalBus && l3[pool->active[i]]);
+    CHECK(restarted->refillVa[i] != original);
+  }
   CHECK(held && !memcmp(held.get(), ip.data(), ip.size()));
   auto clone = held;
   held.reset();
-  CHECK(loan.busy.load());
+  CHECK(pool->tickets[0].busy);
+  auto stage = [&](unsigned i) {
+    return pool->stage(*restarted, i, restarted->refillVa[i] + kRxDescBytes, 100, 0);
+  };
+  for (unsigned i = 0; i < kDpRxBudget - 1; ++i) CHECK(stage(i));
+  CHECK(!stage(kDpRxBudget));
   std::thread release([copy = std::move(clone)]() mutable { copy.reset(); });
   release.join();
-  CHECK(!loan.busy.load() && loan.spare == original && loan.bus == originalBus);
+  CHECK(!pool->tickets[0].busy && !l3[6]);
+  CHECK(stage(kDpRxBudget) && l3[6] && pool->active[kDpRxBudget] == 6);
+  CHECK(!original[kRxDescBytes + 12]);
+  unsigned delivered = 0;
+  pool->drain([&] { ++syncs; return true; }, [&](RxPages::Ticket &t, bool ok) {
+    CHECK(ok && !l3[t.id]);
+    ++delivered;
+    t.giveBack();
+  });
+  CHECK(syncs == 2 && delivered == kDpRxBudget);
+  CHECK(stage(100));
+  pool->drain([] { return false; }, [&](RxPages::Ticket &t, bool ok) {
+    CHECK(!ok && !l3[t.id] && t.busy);
+  });
+  CHECK(pool->disabled && !stage(101));
   CHECK(got.size() == 2);
   CHECK(got[0].kind == kDpRxEapol && got[0].length == 99 && got[0].bytes == eapol);
   CHECK(got[1].kind == kDpRxEthernet && got[1].length == ip.size() && got[1].bytes == ip);
