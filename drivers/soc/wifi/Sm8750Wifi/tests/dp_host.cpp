@@ -264,6 +264,7 @@ int main()
   auto *original = rx.refillVa[6];
   const uint64_t originalBus = rx.refillBus[6];
   std::shared_ptr<const uint8_t> held;
+  unsigned syncs = 0;
   const uint32_t postedBefore = rx.refillPosted;
   auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     got.push_back({kind, length, csumValid, std::vector<uint8_t>(frame, frame + length)});
@@ -279,15 +280,17 @@ int main()
       CHECK(!pool->stage(rx, 6, frame, length, 0));
     }
     deliver(kind, frame, length, csumValid);
+  }, [&] {
+    CHECK(rx.refillPosted == postedBefore && rx.returnCount == 2);
+    pool->drain([&] { ++syncs; return !l3[6]; }, [&](RxPages::Ticket &ticket, bool ok) {
+      CHECK(ok && ticket.frame == original + kRxDescBytes && ticket.length == ip.size());
+      held = {ticket.frame, [&ticket](const uint8_t *) { ticket.giveBack(); }};
+    });
+    return !pool->disabled;
   }) == 2);
   CHECK(dp.delivering == kRxRefillEntries);
   const auto *reposted = refill.va + ((refillBefore + 1) % refill.entries) * refill.entryWords * 4;
   CHECK(dpdetail::addrOf(reposted) == rx.refillBus[6] && l3[pool->active[6]]);
-  unsigned syncs = 0;
-  pool->drain([&] { ++syncs; return !l3[6]; }, [&](RxPages::Ticket &ticket, bool ok) {
-    CHECK(ok && ticket.frame == original + kRxDescBytes && ticket.length == ip.size());
-    held = {ticket.frame, [&ticket](const uint8_t *) { ticket.giveBack(); }};
-  });
   CHECK(syncs == 1 && !l3[6]);
   memset(rx.refillVa[6], 0, kRxBufferBytes);
   // Radio restarts with the original packet still owned by a clone.
@@ -390,6 +393,9 @@ int main()
     CHECK(dp.st.rxRecycleFull == full + 1 && rx.returnCount == 1 && rx.held[16] && rx.refillPosted == posted);
     CHECK(!httRefillReturn(rx, 16, rx.refillBus[16]));
     *refill.tail = refill.ours * refill.entryWords;
+    // A failed isolation check cannot publish even with available credit.
+    CHECK(dpPoll(dp, io, deliver, [] { return false; }) == 0);
+    CHECK(rx.refillPosted == posted && rx.held[16]);
     CHECK(dpPoll(dp, io, deliver) == 0 && rx.refillPosted == posted + 1 && !rx.returnCount && !rx.held[16]);
   }
 

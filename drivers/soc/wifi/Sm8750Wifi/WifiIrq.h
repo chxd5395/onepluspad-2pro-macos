@@ -86,7 +86,7 @@ struct MhiWatch {
     if (stable && now < until && interrupts == mhi && wake == generation) return false;
     interrupts = mhi;
     wake = generation;
-    until = now + kSleepMaxMs;
+    until = stable ? now + kSleepMaxMs : 0;
     return true;
   }
 };

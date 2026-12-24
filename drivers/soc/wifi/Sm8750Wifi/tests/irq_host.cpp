@@ -244,7 +244,8 @@ int main()
   CHECK(health.due(kSleepMaxMs + 1, 1, 0, true));  // MHI interrupt
   CHECK(health.due(kSleepMaxMs + 2, 1, 1, true));  // system wake
   CHECK(health.due(kSleepMaxMs + 3, 1, 1, false)); // no IRQ or transitioning
-  CHECK(!health.due(kSleepMaxMs + 4, 1, 1, true));
+  CHECK(health.due(kSleepMaxMs + 4, 1, 1, true));  // first stable turn
+  CHECK(!health.due(kSleepMaxMs + 5, 1, 1, true));
   receiver();
   sleep();
   ladder();

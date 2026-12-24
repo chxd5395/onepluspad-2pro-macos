@@ -965,8 +965,8 @@ inline void dpAwdlRx(Dp &dp, bool on)
 }
 
 namespace dpdetail {
-template <bool Awdl, class Deliver, class DeliverEx>
-inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deliverEx, bool allowNonEth)
+template <bool Awdl, class Deliver, class DeliverEx, class Finish>
+inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deliverEx, bool allowNonEth, Finish finish)
 {
   uint32_t seen = 0;
   if (!dp.programmed) return 0;
@@ -1039,6 +1039,8 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
     }
     if (moved) publishTail(dp, io, r);
   }
+  // Resolve detached pages before the refill head becomes visible to DMA.
+  if (!finish()) return seen;
   // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
   // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's, its
   // manager kDpRbmIdleDescDev0) whose MSDU details carry the receive buffers, or, with buffer type MSDU, one receive buffer
@@ -1361,11 +1363,12 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
 // One turn: the transmit completions, the received MSDUs (each delivered and its buffer posted again), the release rings'
 // buffers posted again, the exception ring passed over. `deliver(kind, frame, length, csumValid)` gets each frame; the frame
 // lives in the receive buffer only until deliver returns. Returns how many entries were seen.
-template <class Deliver>
-inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
+struct DpNoLoans { bool operator()() const { return true; } };
+template <class Deliver, class Finish = DpNoLoans>
+inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Finish finish = {})
 {
   auto none = [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {};
-  return dpdetail::poll<false>(dp, io, deliver, none, false);
+  return dpdetail::poll<false>(dp, io, deliver, none, false, finish);
 }
 
 // The same turn while AWDL receives (dpAwdlRx on): `deliverEx(kind, meta, frame, length)` gets en0's frames with their
@@ -1375,7 +1378,7 @@ template <class DeliverEx>
 inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, DeliverEx deliverEx, bool allowNonEth)
 {
   auto none = [](uint32_t, const uint8_t *, uint32_t, uint32_t) {};
-  return dpdetail::poll<true>(dp, io, none, deliverEx, allowNonEth);
+  return dpdetail::poll<true>(dp, io, none, deliverEx, allowNonEth, DpNoLoans{});
 }
 
 }  // namespace sm8750wifi

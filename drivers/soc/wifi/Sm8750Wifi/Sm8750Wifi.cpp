@@ -1530,6 +1530,7 @@ iova::Plan gIovaPlan;
 
 RxPages *gRxPages;
 IOBufferMemoryDescriptor *gRxMemory;
+bool gRxHalted;   // ladder only, until the next verified radio pass
 uint32_t gRxLoaned, gRxCopied, gRxSyncFailed;
 
 // RX pages and tables remain prepared for the same lifetime as gDmaBuffer.
@@ -6716,7 +6717,11 @@ bool rxInvalidate()
   Sm8750AppsSmmuGuard guard(0x57494630u);
   if (!guard.held || !gSmmuVa || !gIovaPlan.cb) return false;
   const auto cb = gIovaPlan.cb;
-  if (smmuRead(iova::smrOffset(gIovaPlan.slot)) != (0x80000000u | kStreamEndpoint) ||
+  if (smmuRead(iova::cba2rOffset(gIovaPlan.bank)) != 1 ||
+      smmuRead(iova::cbarOffset(gIovaPlan.bank)) != iova::kCbarStage1 ||
+      smmuRead(cb + iova::kCbTcr) != iova::kTcrCoherent ||
+      smmuRead(cb + iova::kCbMair0) != iova::kMair0Coherent ||
+      smmuRead(iova::smrOffset(gIovaPlan.slot)) != (0x80000000u | kStreamEndpoint) ||
       smmuRead(cb + iova::kCbTtbr0Lo) != uint32_t(gIovaWindow.tablePa) ||
       smmuRead(cb + iova::kCbTtbr0Hi) != iova::ttbr0Hi(gIovaWindow.tablePa, gIovaPlan.bank) ||
       (smmuRead(cb + iova::kCbSctlr) & iova::kSctlrRequired) != iova::kSctlrRequired ||
@@ -6742,6 +6747,14 @@ void rxDrain(const sm8750_wifi_net_client &client)
   if (!gRxPages || !gRxPages->pending) return;
   gRxPages->drain(rxInvalidate, [&](RxPages::Ticket &t, bool isolated) {
     if (!isolated) {
+      if (!gRxHalted) {
+        gRxHalted = true;
+        // Stop bus mastering immediately. Do not write ones into PCI status W1C bits.
+        const uint32_t command = cfgRd(kDbiCommand);
+        if (command != ~0u)
+          hwWrite(nullptr, kWinCfg, kDbiCommand, command & 0xffffu & ~kCommandMaster, "RX mapping lost");
+        if (cfgRd(kDbiCommand) & kCommandMaster) chipQuiesce();
+      }
       __atomic_add_fetch(&gRxSyncFailed, 1u, __ATOMIC_RELAXED);
       return;  // drop and quarantine; no stack access to an unconfirmed mapping
     }
@@ -6782,11 +6795,12 @@ void level8Turn(uint64_t now)
           return true;
         },
         [&](const uint8_t *frame, uint32_t length, uint32_t csumValid) {
-          if (!attached || !client.input) return false;
+          if (gRxHalted || !attached || !client.input) return false;
           if (gRxPages && gDp.delivering < RxPages::slots && length >= 14 &&
               !(frame[12] == 0x88 && frame[13] == 0x8e) &&
               gRxPages->stage(gHtt, gDp.delivering, frame, length, csumValid)) return true;
           rxDrain(client);  // preserve delivery order across copy and loan paths
+          if (gRxHalted) return false;
           __atomic_add_fetch(&gRxCopied, 1u, __ATOMIC_RELAXED);
           client.input(client.ctx, frame, length, csumValid, nullptr);
           return true;
@@ -6817,9 +6831,13 @@ void level8Turn(uint64_t now)
     } else {
       dpPoll(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
         level8Deliver(kind, frame, length, csumValid, now, batch);
+      }, [&] {
+        if (attached) rxDrain(client);
+        return !gRxHalted;
       });
     }
   }
+  if (gRxHalted) return;
   level8Follow(now);
   level8Requests(now);
   awdlTurn(gLevel7Owner, now);
@@ -7451,6 +7469,7 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
     countryTurn(owner, now, false);
     liveScanTurn(owner, now, false);   // (between joins: an ask ends at once)
     if (gArgs.level >= 8) level8Turn(now);
+    if (gRxHalted) return "RX mapping lost";
     if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
       gChipDead = true;
       return "the chip died";
@@ -7663,10 +7682,13 @@ int level7(IOService *owner)
   // the night costs a join every 5 minutes and is joined again when it is back)
   static const uint32_t kRejoinBackoffMs[] = {2000, 5000, 10000, 20000, 30000, 60000, 60000, 120000, 300000};
   // (a restart's pass begins after the wake that began it: that wake is not one this pass slept through)
-  // ath12k/pci.c ath12k_pci_start leaves ASPM alone with single MSI
+  // WifiPbl.h msiEnable selects one PCI MSI message (distinct from the
+  // internal CE/DP vector numbers). ath12k_pci_start avoids forcing ASPM
   // (MHI M2). Avoid redundant PCIe transactions without forcing L1/L1SS.
   MhiWatch health;
   auto chipDead = [&](bool stable) {
+    stable = stable && !gCountryServing && gLink.countryState == kCountryIdle &&
+             gBgScan != kBgScanSent && !nameScanActive(gNameScan);
     const auto mhi = __atomic_load_n(&gMsiReceiver.takenMhi, __ATOMIC_ACQUIRE);
     if (!health.due(nowMs(), mhi, __atomic_load_n(&gWakes, __ATOMIC_ACQUIRE),
                     stable && gMsiLine.live() && !gSleepWatch.inARow)) {
@@ -7697,6 +7719,7 @@ int level7(IOService *owner)
          unsigned(gLastNet.channel));
   }
   for (;;) {
+  health.until = 0;  // check the first turn after leaving a station
   // In native mode only a fresh SET20 can start a station attempt.
   gLink.hook = staHook;
   for (;;) {
@@ -7725,6 +7748,7 @@ int level7(IOService *owner)
     linkRun(gLink, now);
     countryTurn(owner, now, false);
     if (gArgs.level >= 8) level8Turn(now);
+    if (gRxHalted) { why = "RX mapping lost"; break; }
     if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, true, false, true);
     liveScanTurn(owner, now, true);
     if (gLink.step == kLinkStopped || chipDead(true)) { why = "the idle firmware stopped"; break; }
@@ -7771,6 +7795,7 @@ int level7(IOService *owner)
   uint32_t userStop = 0;
   bool userStopped = false;
   why = nullptr;
+  health.until = 0;
   while (!staFinished(gSta)) {
     const uint32_t seen = gWork.now();
     const uint64_t mark = turnMark(), now = nowMs();
@@ -7875,6 +7900,7 @@ int level7(IOService *owner)
     if (generation == request.generation && !stopping)
       recordAppleJoin(generation, staAppleAssociateResult(gSta), nowMs());
     if (gArgs.level >= 8) level8Turn(now);
+    if (gRxHalted) { why = "RX mapping lost"; break; }
     // The root-only profile file, read by the kext itself while the join waits (a RAM probe's Data may have no helper): when
     // there is one, it is the profile's source (§13.2); the sysctl is the way in without one.
     if (!gSta.profileSet && gArgs.l7file && gSta.step == kStaProfileWait && now >= nextFileTry && gProfileLock) {
@@ -7916,6 +7942,7 @@ int level7(IOService *owner)
     }
     turnSleep(seen, mark, health.until);
   }
+  if (gRxHalted) break;
   // the next pass may be a rejoin whose own scans need the radio, or the loop's end
   nameScanStop(ECANCELED, "the station's join ended");
   const uint64_t finishedAt = nowMs();
@@ -8049,7 +8076,7 @@ int level7(IOService *owner)
       const uint64_t rem = elapsed < 1500ull ? (1500ull - elapsed) : 0ull;
       awdlCapMs = rem < 400ull ? uint32_t(rem) : 400u;
     }
-    awdlShutdownBounded(owner, awdlCapMs, radioStopRequested ? 200u : kAwdlStepTimeoutMs);
+    if (!gRxHalted) awdlShutdownBounded(owner, awdlCapMs, radioStopRequested ? 200u : kAwdlStepTimeoutMs);
     level8End(owner, nowMs());
   }
   gLink.hook = nullptr;
@@ -8065,7 +8092,7 @@ int level7(IOService *owner)
   for (unsigned i = 0; i < kSsidMax; ++i) gSta.choice.net.ssidRaw[i] = 0;
   for (unsigned i = 0; i < sizeof gSta.choice.net.ssid; ++i) gSta.choice.net.ssid[i] = 0;
   gSta.ssidLength = 0;
-  linkTeardown();
+  if (!gRxHalted) linkTeardown();
   gLinkRunning = false;
   __atomic_store_n(&gRadioUsable, 0u, __ATOMIC_SEQ_CST);
   // A stop that a suspend or a shutdown asked for is the level's normal end, not its failure (boot 10i's "FAILED at stage
@@ -8675,6 +8702,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
     e.failed = true;
     return kPassUnmap;
   }
+  gRxHalted = false;
   levelBegin(4, gArgs.deadlineMs);
   rc = level4(link, power, opt);
   levelEnd();
@@ -8776,7 +8804,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
       chipPut();
     }
   }
-  if (!gChipDead) releaseWake();
+  if (!gChipDead && !gRxHalted) releaseWake();
   return kPassEnd;
 }
 
@@ -8798,6 +8826,9 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
   if (__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) {
     next = kNextSleep;
     why = "a system sleep";
+  } else if (gRxHalted) {
+    next = kNextFailure;
+    why = "the RX DMA mapping was not confirmed";
   } else if (gChipDead) {
     next = kNextFailure;
     why = "the firmware died";
