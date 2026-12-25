@@ -209,7 +209,6 @@ struct MhiRuntimePm {
   bool nocLow = false;
   uint64_t lastActivityMs = 0;
   uint64_t m2SinceMs = 0;
-  uint32_t m2Entries = 0, m2Wakes = 0, wakeTimeouts = 0, nocStepDowns = 0, nocRestores = 0;
 
   void reset(uint64_t nowMs, bool wakeHeld = true)
   {
@@ -238,7 +237,6 @@ struct MhiRuntimePm {
     if (nocLow) {
       setNoc(false);   // restore peak SN4 bandwidth
       nocLow = false;
-      ++nocRestores;
     }
     if (wakeAsserted && state == MhiPmState::M0Active) return true;
     const bool wasM2 = (state == MhiPmState::M2Sleep);
@@ -250,7 +248,6 @@ struct MhiRuntimePm {
       state = MhiPmState::M0Active;
       return true;
     }
-    ++m2Wakes;
     const unsigned maxPolls = (kMhiWakeTimeoutMs * 1000u) / kMhiWakePollUs;
     for (unsigned i = 0; i < maxPolls; ++i) {
       const uint32_t st = io.read(io.ctx, kMhiStatus);
@@ -261,7 +258,6 @@ struct MhiRuntimePm {
       }
       udelay(kMhiWakePollUs);
     }
-    ++wakeTimeouts;
     return false;
   }
 
@@ -274,7 +270,6 @@ struct MhiRuntimePm {
       if (!wakeAsserted) {
         state = MhiPmState::M2Sleep;
         m2SinceMs = nowMs ? nowMs : 1u;
-        ++m2Entries;
       } else {
         mhiDevWake(io, reglen, false);
         mhiDevWake(io, reglen, true);
@@ -301,7 +296,6 @@ struct MhiRuntimePm {
     } else if (state == MhiPmState::M2Sleep && !nocLow && m2SinceMs && nowMs >= m2SinceMs + kNocIdleMs) {
       setNoc(true);    // step SN4 down to minimum keep-alive vote
       nocLow = true;
-      ++nocStepDowns;
     }
   }
 };

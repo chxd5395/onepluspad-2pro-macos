@@ -209,7 +209,6 @@ void testMhiRuntimePm()
   assert(pm.state == MhiPmState::M2Sleep && !pm.wakeAsserted);
   assert(((hw.mhiCtrl >> kMhiStateShift) & 0xffu) == kStateM2);
   assert(hw.wakeWrites == wakesBeforeM1);
-  assert(pm.m2Entries == 1u);
   assert(pm.nextDeadlineMs() == 1120 + kNocIdleMs);
 
   // Before 500 ms sustained M2: SN4 stays high.
@@ -218,14 +217,14 @@ void testMhiRuntimePm()
 
   // At >= 500 ms sustained M2: SN4 steps down to low keep-alive vote.
   pm.maybeIdle(io, hw.reglen, 1620, true, setNoc);
-  assert(pm.nocLow && nocIsLow && pm.nocStepDowns == 1u && pm.nextDeadlineMs() == 0u);
+  assert(pm.nocLow && nocIsLow && pm.nextDeadlineMs() == 0u);
 
   // Host needs BAR0/CE/DP access -> ensureAwake restores SN4 first, asserts wake=1, polls until M0.
   hw.pollsUntilM0 = 4;
   assert(pm.ensureAwake(io, hw.reglen, 2000, setNoc, udelay));
-  assert(!pm.nocLow && !nocIsLow && pm.nocRestores == 1u);
+  assert(!pm.nocLow && !nocIsLow);
   assert(pm.state == MhiPmState::M0Active && pm.wakeAsserted && hw.wakeDb == 1u);
-  assert(pm.m2Wakes == 1u && pm.wakeTimeouts == 0u && sleptUs == 3u * kMhiWakePollUs);
+  assert(sleptUs == 3u * kMhiWakePollUs);
   assert(pm.nextDeadlineMs() == 2000 + kMhiIdleMs);
 
   // M1 while wake is held (e.g., busy race) -> answers M2 then toggles wake 0->1 to bring chip back to M0.
@@ -240,7 +239,7 @@ void testMhiRuntimePm()
   assert(pm.state == MhiPmState::M2Sleep);
   hw.stayDead = true;
   assert(!pm.ensureAwake(io, hw.reglen, 2300, setNoc, udelay));
-  assert(pm.wakeTimeouts == 1u && pm.state == MhiPmState::M2Sleep);
+  assert(pm.state == MhiPmState::M2Sleep);
 }
 
 void testIdlePolicies()
