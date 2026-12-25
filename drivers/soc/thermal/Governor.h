@@ -466,6 +466,25 @@ class Tracker {
     return 0u;
   }
 
+  // True when every core in `coreMask` is actively running with live wall util >= thresholdPermille.
+  // Used to avoid bouncing normal thread groups onto a saturated 2-core Prime cluster.
+  bool domainAllCoresBusy(uint64_t coreMask, uint64_t now, unsigned thresholdPermille = 800) const
+  {
+    if (!coreMask) return false;
+    for (uint64_t m = coreMask; m; m &= m - 1) {
+      const unsigned cpu = unsigned(__builtin_ctzll(m));
+      if (cpu >= kCores) return false;
+      const uint64_t slot = __atomic_load_n(&cores[cpu].slot, __ATOMIC_RELAXED);
+      if (!(slot >> 11 & 1)) return false;
+      const uint64_t wStamp = base + (slot >> 12);
+      const uint32_t wUtil0 = uint32_t(slot & 2047);
+      const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
+      const uint32_t wall = grow(wUtil0, kSlotOne, wf);
+      if (wall * 1000u < thresholdPermille * kSlotOne) return false;
+    }
+    return true;
+  }
+
   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),
   // incorporating the Perf-only interactive burst floor while staying strictly subordinate to thermalCapKhz.
   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,

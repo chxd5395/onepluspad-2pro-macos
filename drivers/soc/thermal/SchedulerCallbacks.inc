@@ -127,12 +127,13 @@ void evaluateThreadGroup(const struct perfcontrol_thread_data *thread, uint32_t 
     const bool perfAtHighOpp = perfKhz >= governor::kPerfHighOppKhz;
     const bool perfBusy = perfKhz >= governor::kPerfSpillBusyKhz;
     const bool inputActive = tracker.inputBoostFloorKhz(0, timestamp) != 0;
+    const bool primeSaturated = tracker.domainAllCoresBusy(schedState.domainMask[1], timestamp);
     const bool allowBgUtilP = __atomic_load_n(&allClusters, __ATOMIC_RELAXED) != 0;
     const auto policy = currentPrimePolicy();
     const auto rec = clusterPolicy.evaluate(
         thread->thread_group_data, toPerfClass(thread->perfctl_class), fiSlot,
         ticksToUs(latencyTicks), perfBusy, allowBgUtilP, ticksToMs(timestamp), policy,
-        wallSlot, perfAtHighOpp, inputActive);
+        wallSlot, perfAtHighOpp, inputActive, primeSaturated);
     applyTgRecommendation(thread->thread_group_data, rec);
 }
 void tgInit(thread_group_data_t tg) {

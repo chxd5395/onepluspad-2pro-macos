@@ -605,6 +605,7 @@ void testThreadGroupDynamicPlacement()
     appLoad.util = governor::kUtilOne;
     appLoad.fiUtil = governor::kUtilOne;
     appLoad.fiEst = governor::kUtilOne;
+    clockNow += 40000;  // let 32 ms post-demotion cooldown expire before re-promoting
     for (unsigned i = 0; i < 3; ++i) {
         clockNow += 10000;
         appLoad.stamp = clockNow;

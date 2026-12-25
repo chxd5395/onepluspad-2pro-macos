@@ -544,8 +544,16 @@ void testDualClusterDvfsAndPrimePeakGate()
     governor::ThreadLoad launch{tb + 50000ULL * kUs, governor::kUtilOne * 92 / 100, governor::kUtilOne * 60 / 100, 0, 0};
     tr.contextSwitch(7, tb + 50000ULL * kUs, nullptr, &launch, kPrimeOpps[10], kPrimeOpps[15], true, 0, true, true);
     CHECK(tr.liveKhz(7, tb + 52000ULL * kUs, kPrimeOpps[10], kPrimeOpps[15], 1) == kPrimeOpps[15]);
+    // Prime saturation check: core 7 alone is busy while core 6 is idle -> not saturated;
+    // once both Prime cores (6 and 7) are running heavy -> saturated.
+    const uint64_t primeMask = (1ULL << 6) | (1ULL << 7);
+    tr.contextSwitch(6, tb + 51000ULL * kUs, nullptr, nullptr, kPrimeOpps[10], kPrimeOpps[15]);
+    CHECK(!tr.domainAllCoresBusy(primeMask, tb + 52000ULL * kUs));
+    governor::ThreadLoad busy6{tb + 52000ULL * kUs, governor::kUtilOne * 90 / 100, governor::kUtilOne * 90 / 100, 0, 0};
+    tr.contextSwitch(6, tb + 52000ULL * kUs, nullptr, &busy6, kPrimeOpps[10], kPrimeOpps[15]);
+    CHECK(tr.domainAllCoresBusy(primeMask, tb + 52500ULL * kUs));
     tr.contextSwitch(7, tb + 53000ULL * kUs, &launch, nullptr, kPrimeOpps[15], kPrimeOpps[15]);
-    CHECK(tr.cores[7].fastPeak == 0u);
+    CHECK(tr.cores[7].fastPeak == 0u && !tr.domainAllCoresBusy(primeMask, tb + 53000ULL * kUs));
 }
 
 void testClusterPolicyStateMachine()
@@ -634,19 +642,58 @@ void testClusterPolicyStateMachine()
     CHECK(pol.evaluate(&coldWord, PerfClass::Ui, 50, 0, false, false, 3330, PrimePolicy::Normal) ==
           Recommendation::E);
 
-    // Wall-clock saturation at >= 1.997 GHz Perf breaks the fiUtil shelf, while low-OPP Perf never falsely promotes.
-    uint64_t shelfWord = 0;
+    // Net-benefit wall-clock bypass:
+    // - Non-interactive load at 1.997 GHz (perfAtHighOpp=true, perfClusterBusy=false) stays on Perf
+    //   (Perf can ramp to 3.53 GHz without paying cross-cluster L2/CPC cost).
+    // - Once Perf is near saturation (perfClusterBusy=true), wall=900 promotes after 16 ms.
+    // - During active user input, foreground UI/UserInitiated bursts bypass at 1.997 GHz (8 ms).
+    uint64_t shelfWord = 0, inputWord = 0;
     CHECK(pol.onInit(&shelfWord, 62, kTgFlagApplication, sizeof(shelfWord), 4000, PrimePolicy::Normal, false) ==
           Recommendation::E);
-    // Low OPP (perfAtHighOpp = false): wall = 900 with low fi = 200 must NOT promote.
     for (uint64_t t = 4010; t <= 4060; t += 10)
         CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 200, 0, false, false, t, PrimePolicy::Normal,
-                           900, false, false) == Recommendation::None);
-    // High OPP (perfAtHighOpp = true): wall = 900 with fi = 450 promotes after 16 ms!
-    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 450, 0, false, false, 4070, PrimePolicy::Normal,
+                           900, true, false) == Recommendation::None);
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 450, 0, true, false, 4070, PrimePolicy::Normal,
                        900, true, false) == Recommendation::None);
-    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 450, 0, false, false, 4078, PrimePolicy::Normal,
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 450, 0, true, false, 4078, PrimePolicy::Normal,
                        900, true, false) == Recommendation::P);
+
+    CHECK(pol.onInit(&inputWord, 65, kTgFlagUiApp, sizeof(inputWord), 4100, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    CHECK(pol.evaluate(&inputWord, PerfClass::UserInitiated, 400, 0, false, false, 4109, PrimePolicy::Normal,
+                       800, true, true) == Recommendation::P);
+
+    // Post-demotion 32 ms cooldown prevents E <-> P ping-pong for normal groups,
+    // while Critical/Realtime latency emergencies can still override cooldown immediately.
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 100, 0, false, false, 4140, PrimePolicy::Normal) ==
+          Recommendation::E);  // demoted -> enters 32 ms cooldown
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4155, PrimePolicy::Normal) ==
+          Recommendation::None);  // 15 ms < 32 ms cooldown -> suppressed
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4165, PrimePolicy::Normal) ==
+          Recommendation::None);  // 25 ms < 32 ms cooldown -> still suppressed
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4175, PrimePolicy::Normal) ==
+          Recommendation::None);  // 35 ms -> cooldown expired, dwell starts (10 ms < 16 ms)
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4185, PrimePolicy::Normal) ==
+          Recommendation::P);     // sustained past cooldown -> promotes cleanly
+
+    // Prime saturation admission control: when both Prime cores are saturated, normal groups stay on
+    // Perf's warm 12 MB L2 (recording primeSaturatedSkips), while Critical/Realtime still preempt Prime.
+    uint64_t normSat = 0, critSat = 0;
+    CHECK(pol.onInit(&normSat, 66, kTgFlagApplication, sizeof(normSat), 4500, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    CHECK(pol.onInit(&critSat, 67, kTgFlagCritical, sizeof(critSat), 4500, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    const uint64_t skipsBefore = pol.primeSaturatedSkips;
+    for (uint64_t t = 4510; t <= 4540; t += 10)
+        CHECK(pol.evaluate(&normSat, PerfClass::NonUi, 950, 3500, true, false, t, PrimePolicy::Normal,
+                           950, true, false, true) == Recommendation::None);
+    CHECK(pol.primeSaturatedSkips > skipsBefore);
+    // Once a Prime core frees up (primeSaturated = false), normal group promotes cleanly.
+    CHECK(pol.evaluate(&normSat, PerfClass::NonUi, 950, 3500, true, false, 4550, PrimePolicy::Normal,
+                       950, true, false, false) == Recommendation::P);
+    // Critical compositor still preempts Prime even when Prime is saturated.
+    CHECK(pol.evaluate(&critSat, PerfClass::Ui, 600, 1800, true, false, 4555, PrimePolicy::Normal,
+                       600, true, false, true) == Recommendation::P);
 
     // Realtime audio/stylus thread stays on E when uncontended, promotes immediately on >= 1.5 ms stall.
     uint64_t rtWord = 0;
@@ -656,7 +703,7 @@ void testClusterPolicyStateMachine()
     CHECK(pol.evaluate(&rtWord, PerfClass::Realtime, 200, 1600, false, false, 5015, PrimePolicy::Normal) ==
           Recommendation::P);
 
-    // Multi-core saturation spillover: Perf busy + >= 3 ms wait promotes immediately.
+    // Multi-core saturation spillover: Perf busy + >= 3 ms wait promotes immediately when Prime has room.
     uint64_t compileWord = 0;
     CHECK(pol.onInit(&compileWord, 64, 0, sizeof(compileWord), 6000, PrimePolicy::Normal, false) ==
           Recommendation::E);

@@ -88,9 +88,14 @@ constexpr const char *primePolicyName(PrimePolicy policy)
 //   [1:0]    2 bits: rec        (0=Smp/unset, 1=E, 2=P)
 namespace detail {
 
-constexpr uint64_t kMsMask    = (uint64_t(1) << 36) - 1u;
-constexpr uint32_t kUtilMax   = 1023u;
-constexpr uint32_t kHoldMax   = 255u;
+constexpr uint64_t kMsMask        = (uint64_t(1) << 36) - 1u;
+constexpr uint32_t kUtilMax       = 1023u;
+constexpr uint32_t kHoldMax       = 255u;
+// When rec == E, bit 7 of holdMs encodes post-demotion cooldown (lower 7 bits = remaining ms)
+// to prevent E <-> P ping-pong, 12 MB L2 cache thrashing, and rebalance IPI storms.
+constexpr uint32_t kHoldCooldownBit = 0x80u;
+constexpr uint32_t kHoldValueMask   = 0x7fu;
+constexpr uint32_t kDemoteCooldownMs = 32u;
 
 constexpr uint8_t kClsPinnedE     = 1u << 0;  // pinned to Perf cluster (BG/VM/IO/CLPC/Cellular/Efficient/BestEffort)
 constexpr uint8_t kClsCritical    = 1u << 1;  // THREAD_GROUP_FLAGS_CRITICAL (WindowServer/compositor)
@@ -250,12 +255,14 @@ class ClusterPolicy {
   uint64_t upMigrations = 0;
   uint64_t downMigrations = 0;
   uint64_t launchBoosts = 0;
+  uint64_t primeSaturatedSkips = 0;
 
   void reset()
   {
     __atomic_store_n(&upMigrations, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&downMigrations, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&launchBoosts, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&primeSaturatedSkips, 0ULL, __ATOMIC_RELAXED);
   }
 
   // Returns true when `tgData` belongs to a group that should bypass the 32 ms Prime peak gate
@@ -373,7 +380,8 @@ class ClusterPolicy {
   Recommendation evaluate(void *tgData, PerfClass perfClass, uint32_t threadFiSlot,
                           uint64_t schedLatencyUs, bool perfClusterBusy, bool allowBgUtilP,
                           uint64_t nowMs, PrimePolicy policy, uint32_t threadWallSlot = 0,
-                          bool perfAtHighOpp = false, bool inputActive = false)
+                          bool perfAtHighOpp = false, bool inputActive = false,
+                          bool primeSaturated = false)
   {
     if (!tgData || perfClass == PerfClass::Idle) return Recommendation::None;
     const bool isLowQos = (perfClass == PerfClass::Background || perfClass == PerfClass::Utility);
@@ -393,14 +401,16 @@ class ClusterPolicy {
       const uint64_t storeMs = dtMs ? (nowMs & detail::kMsMask) : prevMs;
       const uint32_t decayed = detail::decayUtil16ms(detail::unpackUtil(cur), dtMs);
 
-      // Combine frequency-invariant utilisation with wall-clock saturation once Perf is at >= 1.997 GHz
-      // (or during an active user gesture for foreground work) so the Perf input-boost shelf never
-      // stalls up-migration while Perf is still ramping toward 3.53 GHz.
+      // Net-benefit wall-clock bypass:
+      // - Non-interactive tasks only bypass fiUtil once Perf is near full speed (>= 2.75 GHz),
+      //   so work Perf handles comfortably at 2.0-2.4 GHz never pays cross-cluster L2/CPC cost.
+      // - During active user input, foreground UI/UserInitiated bursts may bypass at >= 1.997 GHz.
       uint32_t effectiveSlot = threadFiSlot;
-      if (perfAtHighOpp && !isLowQos) {
+      if (!isLowQos) {
         const bool wallBurst =
-            threadWallSlot >= detail::kWallBypassBusySlot ||
-            (inputActive && (detail::isInteractiveClass(perfClass) || (cls & detail::kClsUiApp)) &&
+            (perfClusterBusy && threadWallSlot >= detail::kWallBypassBusySlot) ||
+            (inputActive && perfAtHighOpp &&
+             (detail::isInteractiveClass(perfClass) || (cls & detail::kClsUiApp)) &&
              threadWallSlot >= detail::kWallBypassInputSlot);
         if (wallBurst && threadWallSlot > effectiveSlot) effectiveSlot = threadWallSlot;
       }
@@ -459,15 +469,50 @@ class ClusterPolicy {
 
       uint8_t nextRec = rec ? rec : detail::kRecE;
       Recommendation change = Recommendation::None;
+      bool skippedSaturated = false;
 
       if (th.forceDemote) {
-        nextHold = 0u;
         if (nextRec == detail::kRecP) {
           nextRec = detail::kRecE;
+          nextHold = detail::kHoldCooldownBit | detail::kDemoteCooldownMs;
           change = Recommendation::E;
+        } else if (nextHold & detail::kHoldCooldownBit) {
+          const uint32_t rem = nextHold & detail::kHoldValueMask;
+          nextHold = dtMs >= rem ? 0u : (detail::kHoldCooldownBit | (rem - dtMs));
+        } else {
+          nextHold = 0u;
         }
       } else if (nextRec == detail::kRecE) {
+        const bool preemptsPrime =
+            (cls & (detail::kClsCritical | detail::kClsGame)) != 0 || perfClass == PerfClass::Realtime;
+        const bool latencyEmergency =
+            ((cls & detail::kClsCritical) != 0 || perfClass == PerfClass::Realtime) && th.urgentPromote;
+
+        // Tick down post-demotion cooldown; normal groups wait out the 32 ms cooldown to prevent
+        // E <-> P ping-pong, while Critical/Realtime latency emergencies may still override it.
+        bool coolingDown = false;
+        if (nextHold & detail::kHoldCooldownBit) {
+          const uint32_t rem = nextHold & detail::kHoldValueMask;
+          if (dtMs >= rem) {
+            nextHold = 0u;
+          } else {
+            nextHold = detail::kHoldCooldownBit | (rem - dtMs);
+            coolingDown = true;
+          }
+        }
+
         if (isLowQos && !allowBgUtilP) {
+          if (!coolingDown) nextHold = 0u;
+        } else if (coolingDown) {
+          if (latencyEmergency) {
+            nextRec = detail::kRecP;
+            nextHold = 0u;
+            change = Recommendation::P;
+          }
+        } else if (primeSaturated && !preemptsPrime) {
+          // Both Prime cores are already saturated: keep normal groups on Perf's warm 12 MB L2
+          // instead of paying rebalance IPI + cache miss cost only to spill back to Perf.
+          if (th.urgentPromote || nextUtil >= th.upUtil) skippedSaturated = true;
           nextHold = 0u;
         } else if (th.urgentPromote) {
           nextRec = detail::kRecP;
@@ -477,7 +522,7 @@ class ClusterPolicy {
           if (dtMs > detail::kMaxUpStepMs) {
             nextHold = 1u;
           } else {
-            nextHold = nextHold + dtMs > detail::kHoldMax ? detail::kHoldMax : nextHold + dtMs;
+            nextHold = nextHold + dtMs > detail::kHoldValueMask ? detail::kHoldValueMask : nextHold + dtMs;
           }
           if (nextHold >= th.upHoldMs) {
             nextRec = detail::kRecP;
@@ -489,11 +534,11 @@ class ClusterPolicy {
         }
       } else if (nextRec == detail::kRecP) {
         if (nextUtil < th.downUtil) {
-          const uint32_t step = dtMs > detail::kHoldMax ? detail::kHoldMax : dtMs;
-          nextHold = nextHold + step > detail::kHoldMax ? detail::kHoldMax : nextHold + step;
+          const uint32_t step = dtMs > detail::kHoldValueMask ? detail::kHoldValueMask : dtMs;
+          nextHold = nextHold + step > detail::kHoldValueMask ? detail::kHoldValueMask : nextHold + step;
           if (nextHold >= th.downHoldMs) {
             nextRec = detail::kRecE;
-            nextHold = 0u;
+            nextHold = detail::kHoldCooldownBit | detail::kDemoteCooldownMs;
             change = Recommendation::E;
           }
         } else {
@@ -505,6 +550,7 @@ class ClusterPolicy {
       if (__atomic_compare_exchange_n(slot, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         if (change == Recommendation::P) __atomic_fetch_add(&upMigrations, 1ULL, __ATOMIC_RELAXED);
         else if (change == Recommendation::E) __atomic_fetch_add(&downMigrations, 1ULL, __ATOMIC_RELAXED);
+        else if (skippedSaturated) __atomic_fetch_add(&primeSaturatedSkips, 1ULL, __ATOMIC_RELAXED);
         return change;
       }
     }
