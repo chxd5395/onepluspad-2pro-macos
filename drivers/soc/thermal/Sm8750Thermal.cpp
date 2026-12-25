@@ -25,6 +25,7 @@
 #include "PmicAdc.h"
 #include "ErhaiThermalConnectors.h"   // generated from board.toml [thermal] (board-header.py)
 #include "Governor.h"
+#include "ClusterPolicy.h"
 #include "ThermalEnvelope.h"
 using namespace sm8750thermal;
 
@@ -47,7 +48,10 @@ constexpr bool shouldPollXo(uint64_t tickNum) { return (tickNum % kXoPollTicks) 
 constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) == 0; }
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
-int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
+int cpuMode = 2, fixed0 = 0, fixed1 = 0,
+    cap0 = int(governor::kClusterConfig[0].defaultCapKhz),
+    cap1 = int(governor::kClusterConfig[1].defaultCapKhz),
+    allClusters = 0;
 bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
@@ -192,6 +196,9 @@ class Sm8750Thermal : public IOService {
     char fastSwitchReason[128]{};
     int appliedClassPolicy = -1;
     void applyClassPolicy();
+    void updatePrimePolicy(unsigned thermalStage, unsigned primeCoolingState);
+    uint8_t lastThermalStage = 0;
+    uint32_t lastPrimeCooling = 0;
     envelope::Zones zones{};
     int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
     envelope::GpuVote gpuVote{};
@@ -380,6 +387,19 @@ void Sm8750Thermal::applyClassPolicy() {
     setProperty("all-clusters", value != 0);
 }
 
+void Sm8750Thermal::updatePrimePolicy(unsigned thermalStage, unsigned primeCoolingState) {
+    __atomic_store_n(&lastThermalStage, uint8_t(thermalStage), __ATOMIC_RELAXED);
+    __atomic_store_n(&lastPrimeCooling, uint32_t(primeCoolingState), __ATOMIC_RELAXED);
+    const auto policy = cluster::primePolicyFor(
+        __atomic_load_n(&lowPower, __ATOMIC_RELAXED), thermalStage, primeCoolingState);
+    __atomic_store_n(&schedState.primePolicy, static_cast<uint8_t>(policy), __ATOMIC_RELEASE);
+    setProperty("cpu-prime-policy", cluster::primePolicyName(policy));
+    setProperty("cpu-tg-up-migrations", __atomic_load_n(&clusterPolicy.upMigrations, __ATOMIC_RELAXED), 64);
+    setProperty("cpu-tg-down-migrations", __atomic_load_n(&clusterPolicy.downMigrations, __ATOMIC_RELAXED), 64);
+    setProperty("cpu-tg-launch-boosts", __atomic_load_n(&clusterPolicy.launchBoosts, __ATOMIC_RELAXED), 64);
+    setProperty("cpu-tg-prime-skips", __atomic_load_n(&clusterPolicy.primeSaturatedSkips, __ATOMIC_RELAXED), 64);
+}
+
 void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC) {
     const int32_t stateVal = static_cast<int32_t>(stage);
     const uint32_t warnLevel = envelope::iopmThermalWarningLevel(stage);
@@ -426,7 +446,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     const int rawMode = __atomic_load_n(&cpuMode, __ATOMIC_RELAXED);
     const int effectiveMode = (rawMode == 2 && !fastSwitchReady) ? 0 : rawMode;
     const unsigned cap = governor::effectiveCapKhz(__atomic_load_n(d ? &cap1 : &cap0, __ATOMIC_RELAXED),
-                                                   __atomic_load_n(&lowPower, __ATOMIC_RELAXED));
+                                                   __atomic_load_n(&lowPower, __ATOMIC_RELAXED), d);
     const unsigned fixed = __atomic_load_n(d ? &fixed1 : &fixed0, __ATOMIC_RELAXED);
 
     unsigned ceiling = dom.count - 1;
@@ -578,6 +598,8 @@ void Sm8750Thermal::poll() {
         }
     }
     if (critical) {
+        updatePrimePolicy(unsigned(envelope::Stage::Critical),
+                          domains[1].count ? domains[1].count - 1 : 0u);
         const uint64_t critNow = mach_absolute_time();
         uint32_t speedPct = 100u;
         for (unsigned d = 0; d < 2; ++d) {
@@ -639,6 +661,7 @@ void Sm8750Thermal::poll() {
     if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
     const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
     setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
+    updatePrimePolicy(unsigned(zones.stage()), zones.cdev[envelope::kCpu1].state);
     publishThermalPressure(zones.stage(), speedPct, peakCpu);
     if (doLog)
         IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
@@ -708,8 +731,13 @@ bool Sm8750Thermal::prepareHardware() {
         zones.setMaxState(d, domains[d].count - 1);
         const uint32_t initKhz = saved[d] >= 0 ? domains[d].levels[saved[d]].khz : schedState.maxKhz[d];
         setFrequency(d, initKhz);
+        const uint32_t initCap = governor::effectiveCapKhz(
+            __atomic_load_n(d ? &cap1 : &cap0, __ATOMIC_RELAXED),
+            __atomic_load_n(&lowPower, __ATOMIC_RELAXED), d);
+        const uint32_t initMaxLevel =
+            initCap ? uint32_t(scmi::fastestAtMost(domains[d], initCap)) : uint32_t(domains[d].count - 1);
         __atomic_store_n(&schedState.sched[d].nextLevel, saved[d] >= 0 ? uint32_t(saved[d]) : 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(domains[d].count - 1), __ATOMIC_RELEASE);
+        __atomic_store_n(&schedState.sched[d].maxLevel, initMaxLevel, __ATOMIC_RELEASE);
         const uint32_t rlUs = governor::rateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
         nanoseconds_to_absolutetime(uint64_t(rlUs) * 1000ULL, &schedState.sched[d].rateLimitAbs);
         char name[48];
@@ -729,10 +757,20 @@ bool Sm8750Thermal::prepareHardware() {
             }
         }
         tracker = {};  // Packed per-core stamps are relative to this registration.
-        nanoseconds_to_absolutetime(32 * NSEC_PER_MSEC, &tracker.halfLife);   // PELT's half-life
+        clusterPolicy.reset();
+        __atomic_store_n(&schedState.clusterSummaryWord, 0ULL, __ATOMIC_RELEASE);
+        nanoseconds_to_absolutetime(uint64_t(governor::kPeltHalfLifeMs) * NSEC_PER_MSEC, &tracker.halfLife);
+        nanoseconds_to_absolutetime(uint64_t(governor::kClusterConfig[0].peakHoldMs) * NSEC_PER_MSEC,
+                                    &tracker.perfPeakHoldAbs);
+        nanoseconds_to_absolutetime(uint64_t(governor::kClusterConfig[1].peakHoldMs) * NSEC_PER_MSEC,
+                                    &tracker.primePeakHoldAbs);
+        nanoseconds_to_absolutetime(uint64_t(governor::kBgInheritMs) * NSEC_PER_MSEC, &tracker.bgInheritAbs);
+        nanoseconds_to_absolutetime(NSEC_PER_MSEC, &schedState.ticksPerMs);
         tracker.base = mach_absolute_time();
         nanoseconds_to_absolutetime(uint64_t(governor::kInputBoostDurationMs) * NSEC_PER_MSEC,
                                     &schedState.inputBoostDurationAbs);
+        const auto initPolicy = cluster::primePolicyFor(__atomic_load_n(&lowPower, __ATOMIC_RELAXED), 0u, 0u);
+        __atomic_store_n(&schedState.primePolicy, static_cast<uint8_t>(initPolicy), __ATOMIC_RELEASE);
     }
     return true;
 }
@@ -757,10 +795,16 @@ IOReturn Sm8750Thermal::callPlatformFunction(const OSSymbol *functionName, bool 
     if (mode > 2) return kIOReturnBadArgument;
     const bool on = mode == 1;
     if (__atomic_exchange_n(&lowPower, on, __ATOMIC_RELAXED) != on) {
-        if (on) IOLog("Sm8750Thermal: Low Power Mode on: CPU ceiling %u kHz, or cap*_khz if lower\n", governor::kLowPowerCapKhz);
+        if (on) IOLog("Sm8750Thermal: Low Power Mode on: CPU ceilings %u / %u kHz, or cap*_khz if lower\n",
+                      governor::kLowPowerCapPerfKhz, governor::kLowPowerCapPrimeKhz);
         else IOLog("Sm8750Thermal: Low Power Mode off: CPU ceiling cap*_khz\n");
     }
+    const auto policy = cluster::primePolicyFor(
+        on, __atomic_load_n(&lastThermalStage, __ATOMIC_RELAXED),
+        __atomic_load_n(&lastPrimeCooling, __ATOMIC_RELAXED));
+    __atomic_store_n(&schedState.primePolicy, static_cast<uint8_t>(policy), __ATOMIC_RELEASE);
     setProperty("low-power-mode", on);
+    setProperty("cpu-prime-policy", cluster::primePolicyName(policy));
     return kIOReturnSuccess;
 }
 

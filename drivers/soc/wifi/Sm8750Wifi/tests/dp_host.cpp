@@ -5,11 +5,14 @@
 // delivered (not done, errors, null data, a bad cookie, a link descriptor), the release rings' buffers given back, a frame
 // sent (every field of its descriptor) and its completion, and the transmit side's limits.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. dp_host.cpp -o /tmp/dp_host && /tmp/dp_host
-#include "WifiDp.h"
+#include "WifiRxLoan.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <thread>
+#include <atomic>
 #include <vector>
 
 using namespace sm8750wifi;
@@ -245,14 +248,89 @@ int main()
     std::vector<uint8_t> bytes;
   };
   std::vector<Got> got;
+  auto pool = std::make_unique<RxPages>();
+  std::vector<uint8_t> pages(RxPages::count * RxPages::page);
+  std::vector<uint64_t> l3(RxPages::tables * 512), l2(512);
+  auto pa = [](uint32_t off) { return 0x400000000ull + off; };
+  l2[256] = iova::blockDesc(0x400000000ull);
+  CHECK(!pool->init(l2.data(), l3.data(), 0x1000, pages.data(), kIovaWindowBase, pa));
+  l2[256] = 0;
+  CHECK(!pool->init(l2.data(), l3.data(), 0x1000, pages.data(), kIovaWindowBase, [](unsigned) { return 0; }));
+  CHECK(pool->init(l2.data(), l3.data(), 0x1000, pages.data(), kIovaWindowBase, pa));
+  CHECK(l2[256] == iova::tableDesc(0x1000) && !l3[RxPages::slots]);
+  pool->bind(rx, 6);
+  fillRx(rx, 6, ip, 0);
+  reoEntry(dp, 1, rx.refillBus[6], 6, uint32_t(ip.size()));
+  auto *original = rx.refillVa[6];
+  const uint64_t originalBus = rx.refillBus[6];
+  std::shared_ptr<const uint8_t> held;
+  unsigned syncs = 0;
   const uint32_t postedBefore = rx.refillPosted;
   auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     got.push_back({kind, length, csumValid, std::vector<uint8_t>(frame, frame + length)});
   };
   CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     CHECK(rx.refillPosted == postedBefore && *refill.head == refillBefore * refill.entryWords);
+    if (kind == kDpRxEthernet) {
+      CHECK(dp.delivering == 6);
+      CHECK(!pool->stage(rx, 6, frame, kRxBufferBytes, 0));
+      CHECK(!pool->stage(rx, 6, original, length, 0));
+      CHECK(pool->stage(rx, 6, frame, length, csumValid));
+      CHECK(rx.refillVa[6] != original && rx.refillBus[6] != originalBus);
+      CHECK(!pool->stage(rx, 6, frame, length, 0));
+    }
     deliver(kind, frame, length, csumValid);
+  }, [&] {
+    CHECK(rx.refillPosted == postedBefore && rx.returnCount == 2);
+    pool->drain([&] { ++syncs; return !l3[6]; }, [&](RxPages::Ticket &ticket, bool ok) {
+      CHECK(ok && ticket.frame == original + kRxDescBytes && ticket.length == ip.size());
+      held = {ticket.frame, [&ticket](const uint8_t *) { ticket.giveBack(); }};
+    });
+    return !pool->disabled;
   }) == 2);
+  CHECK(dp.delivering == kRxRefillEntries);
+  const auto *reposted = refill.va + ((refillBefore + 1) % refill.entries) * refill.entryWords * 4;
+  CHECK(dpdetail::addrOf(reposted) == rx.refillBus[6] && l3[pool->active[6]]);
+  CHECK(syncs == 1 && !l3[6]);
+  memset(rx.refillVa[6], 0, kRxBufferBytes);
+  // Radio restarts with the original packet still owned by a clone.
+  auto restarted = std::make_unique<HttRx>();
+  std::vector<uint8_t> ram(2u << 20);
+  Arena tmp;
+  arenaInit(tmp, ram.data(), 0x10000000, uint32_t(ram.size()));
+  CHECK(httPlan(*restarted, tmp, true, pool.get()));
+  for (unsigned i = 0; i < RxPages::slots; ++i) {
+    CHECK(restarted->refillBus[i] != originalBus && l3[pool->active[i]]);
+    CHECK(restarted->refillVa[i] != original);
+  }
+  CHECK(held && !memcmp(held.get(), ip.data(), ip.size()));
+  auto clone = held;
+  held.reset();
+  CHECK(pool->tickets[0].busy);
+  auto stage = [&](unsigned i) {
+    return pool->stage(*restarted, i, restarted->refillVa[i] + kRxDescBytes, 100, 0);
+  };
+  // Simulate outstanding loans from earlier batches.
+  for (unsigned i = kDpRxBudget; i < RxPages::loans; ++i) pool->tickets[i].busy = 1;
+  for (unsigned i = 0; i < kDpRxBudget - 1; ++i) CHECK(stage(i));
+  CHECK(!stage(kDpRxBudget));
+  std::thread release([copy = std::move(clone)]() mutable { copy.reset(); });
+  release.join();
+  CHECK(!pool->tickets[0].busy && !l3[6]);
+  CHECK(stage(kDpRxBudget) && l3[6] && pool->active[kDpRxBudget] == 6);
+  CHECK(!original[kRxDescBytes + 12]);
+  unsigned delivered = 0;
+  pool->drain([&] { ++syncs; return true; }, [&](RxPages::Ticket &t, bool ok) {
+    CHECK(ok && !l3[t.id]);
+    ++delivered;
+    t.giveBack();
+  });
+  CHECK(syncs == 2 && delivered == kDpRxBudget);
+  CHECK(stage(100));
+  pool->drain([] { return false; }, [&](RxPages::Ticket &t, bool ok) {
+    CHECK(!ok && !l3[t.id] && t.busy);
+  });
+  CHECK(pool->disabled && !stage(101));
   CHECK(got.size() == 2);
   CHECK(got[0].kind == kDpRxEapol && got[0].length == 99 && got[0].bytes == eapol);
   CHECK(got[1].kind == kDpRxEthernet && got[1].length == ip.size() && got[1].bytes == ip);
@@ -317,6 +395,9 @@ int main()
     CHECK(dp.st.rxRecycleFull == full + 1 && rx.returnCount == 1 && rx.held[16] && rx.refillPosted == posted);
     CHECK(!httRefillReturn(rx, 16, rx.refillBus[16]));
     *refill.tail = refill.ours * refill.entryWords;
+    // A failed isolation check cannot publish even with available credit.
+    CHECK(dpPoll(dp, io, deliver, [] { return false; }) == 0);
+    CHECK(rx.refillPosted == posted && rx.held[16]);
     CHECK(dpPoll(dp, io, deliver) == 0 && rx.refillPosted == posted + 1 && !rx.returnCount && !rx.held[16]);
   }
 
@@ -651,7 +732,8 @@ int main()
     reoEntry(dp, slot, rx.refillBus[72], 72, uint32_t(sub0.size()), kDpMsduFirst | kDpMsduContinuation);
     slot = (slot + 1) % dp.reo.entries;
     *dp.reo.theirs = slot * dp.reo.words;
-    CHECK(dpPoll(dp, io, deliver) == 1 && got.empty() && dp.rxInContinuation && dp.st.rxMulti == multiCont + 1);
+    CHECK(dpPoll(dp, io, deliver) == 1 && got.empty() && dp.rxInContinuation && dp.reoReasmCount == 1u &&
+          dp.st.rxMulti == multiCont);
     reoEntry(dp, slot, rx.refillBus[73], 73, uint32_t(sub1.size()), kDpMsduFirst);  // trailing buffer of sub0
     slot = (slot + 1) % dp.reo.entries;
     reoEntry(dp, slot, rx.refillBus[74], 74, uint32_t(sub2.size()), kDpMsduLast);   // tainted sub1 of same A-MSDU
@@ -738,7 +820,21 @@ int main()
     const uint32_t c0 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4;
     const uint32_t c1 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_UDP4;
     const uint32_t c2 = SM8750_WIFI_CSUM_TCP6;
-    CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c0));
+    uint64_t bus = 0;
+    uint8_t *va = arenaAlloc(arena, kDpTxBufferBytes, &bus);
+    CHECK(va && bus);
+    memcpy(va, ip.data(), ip.size());
+    const uint32_t id = dp.freeTx;
+    const auto old = dp.tx[id];
+    const auto *payload = va;
+    const uint64_t originalBus = bus;
+    CHECK(!dpStageTx(dp, va, 1, c0, &va, &bus));
+    CHECK(va == payload && bus == originalBus && dp.freeTx == id);
+    CHECK(dpStageTx(dp, va, uint32_t(ip.size()), c0, &va, &bus));
+    CHECK(dp.tx[id].va == payload && dp.tx[id].bus == originalBus && dp.tx[id].busy);
+    CHECK(va == old.va && bus == old.bus && va != payload);
+    memset(va, 0, ip.size());
+    CHECK(memcmp(dp.tx[id].va, ip.data(), ip.size()) == 0);
     CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c1));
     CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c2));
     CHECK(chip.writes.size() == writesBefore);  // strictly zero MMIO while staging
@@ -789,10 +885,11 @@ int main()
     CHECK(!dp.tx[cookie].busy);
   }
   // the limits: too short, too long, every buffer in flight
-  CHECK(!sendOne(out.data(), 10) && dp.st.txTooLong == 1);
+  const auto rejected = dp.st.txTooLong;
+  CHECK(!sendOne(out.data(), 10) && dp.st.txTooLong == rejected + 1);
   {
     std::vector<uint8_t> big(kDpTxBufferBytes + 1, 0);
-    CHECK(!sendOne(big.data(), uint32_t(big.size())) && dp.st.txTooLong == 2);
+    CHECK(!sendOne(big.data(), uint32_t(big.size())) && dp.st.txTooLong == rejected + 2);
   }
   uint32_t sent = 0;
   while (true) {
@@ -939,6 +1036,125 @@ int main()
     CHECK(httRefillReturn(rx, 0, rx.refillBus[0]) && !dpTrafficPending(dp) && dpWaitsForRoom(dp));
     *burstRefill.tail = burstRefill.ours * burstRefill.entryWords;
     CHECK(dpTrafficPending(dp) && dpPoll(dp, io, deliver) == 0 && !dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+  }
+
+  // A synchronous flush at an EAPOL boundary can stop DMA mid-poll.
+  const unsigned head = dp.reo.ours;
+  for (unsigned i = 0; i < 3; ++i) {
+    const auto &bytes = i == 1 ? eapol : ip;
+    fillRx(rx, i, bytes, 0);
+    reoEntry(dp, (head + i) % dp.reo.entries, rx.refillBus[i], i, uint32_t(bytes.size()));
+  }
+  *dp.reo.theirs = ((head + 3) % dp.reo.entries) * dp.reo.words;
+  const auto writes = chip.writes.size();
+  const auto posted = rx.refillPosted;
+  unsigned callbacks = 0;
+  CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *, uint32_t, uint32_t) {
+    ++callbacks;
+    if (kind == kDpRxEapol) dp.rxHalted = true;
+  }) == 2);
+  CHECK(callbacks == 2 && dp.rxHalted && dpPoll(dp, io, deliver) == 0);
+  CHECK(chip.writes.size() == writes && rx.refillPosted == posted);
+  dp.rxHalted = false;
+  // ---- Stage 3.1: Direct-DMA single-copy TX staging, batched completion reap, and stall/resume hysteresis
+  {
+    arena.used = 0;
+    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx));
+    httFill(rx);
+    dpProgram(dp, io, kMsiAddress);
+    dpTxSetup(dp, io, 0, 0, 0, 0);
+    dp.directTx = true;
+    uint32_t c0 = kDpTxBuffers, c1 = kDpTxBuffers;
+    CHECK(dpClaimTxCookie(dp, c0) && dpClaimTxCookie(dp, c1) && c0 != c1);
+    CHECK(dp.tx[c0].busy && dp.tx[c1].busy);
+    memcpy(dp.tx[c0].va, ip.data(), ip.size());
+    memcpy(dp.tx[c1].va, eapol.data(), eapol.size());
+    CHECK(dpStagedEnqueue(dp, uint16_t(c0), uint16_t(ip.size()), SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4, 0));
+    CHECK(!dpStagedEnqueue(dp, uint16_t(c1), uint16_t(eapol.size()), 0, 1));
+    CHECK(dp.stagedCount == 2u && dp.stagedHighWater == 2u);
+    DpStagedTx s0, s1;
+    CHECK(dpStagedPop(dp, s0) && dpStagedPop(dp, s1) && dp.stagedCount == 0u);
+    CHECK(dpStageTxCookie(dp, s0.cookie, s0.length, s0.csumFlags));
+    CHECK(dpStageTxCookie(dp, s1.cookie, s1.length, s1.csumFlags));
+    dpFlushTx(dp, io);
+    CHECK(dp.st.txDirectFrames == 2u && dp.st.txFrames == 2u && dp.st.txEapol == 1u);
+    // Simulate hardware completions on WBM2SW0: directTx mode collects into dp.reaped[] without mutating freeTx.
+    const uint32_t freeBeforeReap = dp.freeTx;
+    for (uint32_t i = 0; i < 2; ++i) {
+      const uint32_t ck = i == 0 ? c0 : c1;
+      uint8_t *ce = dp.txComp.va + i * dp.txComp.words * 4;
+      put32(ce + 0, uint32_t(dp.tx[ck].bus));
+      put32(ce + 4, (uint32_t(dp.tx[ck].bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | ck << 12);
+      put32(ce + 8, kDpRelSrcTqm);
+    }
+    *dp.txComp.theirs = 2 * dp.txComp.words;
+    CHECK(dpReapTx(dp, io) == 2u && dp.reapedCount == 2u && dp.freeTx == freeBeforeReap);
+    CHECK(dpRecycleReapedTx(dp) == 2u && dp.reapedCount == 0u && !dp.tx[c0].busy && !dp.tx[c1].busy);
+    // Stall/resume hysteresis at kDpTclEntries / 4.
+    dp.stagedStalled = true;
+    CHECK(dpStagedResume(dp) && !dp.stagedStalled);
+  }
+
+  // ---- Stage 3.3: REO2SW1 multi-buffer Ethernet MSDU coalescing (split across 2 dpPoll turns) + owned link desc return
+  {
+    arena.used = 0;
+    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx));
+    httFill(rx);
+    dpProgram(dp, io, kMsiAddress);
+    rx.ring[kHttRefill].announced = true;
+    *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+
+    const uint32_t firstCap = kRxBufferBytes - kRxDescBytes;
+    const uint32_t bigLen = firstCap + 240u;  // 1896 bytes > single-buffer capacity
+    std::vector<uint8_t> big(bigLen);
+    for (uint32_t i = 0; i < bigLen; ++i) big[i] = uint8_t((i * 13u + 7u) & 0xffu);
+    big[0] = 0x00;  // unicast DA
+    big[12] = 0x08; big[13] = 0x00;  // IPv4
+
+    // Populate buffer 30 (firstCap bytes) and buffer 31 (remaining 240 bytes + msdu_done + checksum).
+    uint8_t *va0 = rx.refillVa[30], *va1 = rx.refillVa[31];
+    memset(va0, 0, kRxBufferBytes);
+    memset(va1, 0, kRxBufferBytes);
+    memcpy(va0 + kRxDescBytes, big.data(), firstCap);
+    memcpy(va1 + kRxDescBytes, big.data() + firstCap, bigLen - firstCap);
+    put32(va1 + kRxDescInfo14, kRxDescMsduDone);
+    put32(va1 + kRxDescInfo10, bigLen);
+    put32(va1 + kRxDescInfo11,
+          (kRxDecapEthernet << kRxDescDecapShift) | kRxDescIpv4 | kRxDescTcp | kRxDescIpFixedHdrValid | kRxDescTcpUdpHdrValid);
+
+    got.clear();
+    // Turn 1: continuation buffer 30 only.
+    reoEntry(dp, 0, rx.refillBus[30], 30, bigLen, kDpMsduFirst | kDpMsduContinuation);
+    *dp.reo.theirs = 1 * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 1u && got.empty() && dp.rxInContinuation && dp.reoReasmCount == 1u);
+    // Turn 2: final buffer 31 completes the 2-buffer MSDU.
+    reoEntry(dp, 1, rx.refillBus[31], 31, bigLen, kDpMsduLast);
+    *dp.reo.theirs = 2 * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 1u && !dp.rxInContinuation && dp.reoReasmCount == 0u);
+    CHECK(dp.st.rxCoalesced == 1u && got.size() == 1u && got[0].bytes == big);
+    CHECK(got[0].csumValid == (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4));
+
+    // Owned link descriptor on REO2SW1 recycles its RX buffers and returns the link descriptor via SW2WBM0.
+    const uint32_t linkIdx = 5;
+    uint8_t *link = dp.linkVa + uint64_t(linkIdx) * kDpLinkDescBytes;
+    memset(link, 0, kDpLinkDescBytes);
+    for (uint32_t m = 0; m < 2; ++m) {
+      const uint32_t ck = 40u + m;
+      uint8_t *det = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+      put32(det + 0, uint32_t(rx.refillBus[ck]));
+      put32(det + 4, (uint32_t(rx.refillBus[ck] >> 32) & 0xffu) | kDpRbmSw1 << 8 | ck << 12);
+    }
+    uint8_t *le = dp.reo.va + 2 * dp.reo.words * 4;
+    const uint64_t linkBus = dp.linkBus + uint64_t(linkIdx) * kDpLinkDescBytes;
+    memset(le, 0, dp.reo.words * 4);
+    put32(le + 0, uint32_t(linkBus));
+    put32(le + 4, (uint32_t(linkBus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | linkIdx << 12);
+    put32(le + 28, kDpReoBufTypeLinkDesc);
+    *dp.reo.theirs = 3 * dp.reo.words;
+    const uint32_t recBefore = dp.st.rxRecycled, swBefore = dp.linkReturn.ours;
+    CHECK(dpPoll(dp, io, deliver) == 1u);
+    CHECK(dp.st.rxLinkDesc == 1u && dp.st.rxLinkDescReturned == 1u && dp.st.rxRecycled == recBefore + 2u);
+    CHECK(dp.linkReturn.ours == (swBefore + 1u) % dp.linkReturn.entries);
   }
 
   std::free(window);

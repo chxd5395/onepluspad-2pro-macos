@@ -853,7 +853,8 @@ static void testUnicastNoAckRetryAndAmsduRx()
   const uint32_t d1 = bridge->mgmtSlots[dSlot].descId;
   feedCompl(d1, 3u);  // NO_ACK #1
   assert(bridge->mgmtSlots[dSlot].busy && bridge->mgmtSlots[dSlot].retryWait);
-  assert(bridge->dataWmiInFlight == 0u && bridge->stats.tx_data_tqm_err == 0u && bridge->needsFastWake());
+  assert(bridge->dataWmiInFlight == 0u && bridge->stats.tx_data_tqm_err == 0u);
+  assert(!bridge->needsFastWake() && bridge->radioBusy() && bridge->nextWakeMs() == t + kAwdlDataRetryDelayMs);
   tick(20);  // Before 35 ms backoff -> still waiting
   assert(bridge->mgmtSlots[dSlot].retryWait && bridge->txDataRetries == 0u);
   tick(20);  // At +40 ms >= 35 ms -> resubmitted with Retry bit set and fresh descId
@@ -887,6 +888,17 @@ static void testUnicastNoAckRetryAndAmsduRx()
   feedCompl(bridge->mgmtSlots[dSlot].descId, 3u);
   assert(!bridge->mgmtSlots[dSlot].busy && !bridge->mgmtSlots[dSlot].retryWait);
   assert(bridge->txDataRetries == retriesBefore && bridge->stats.tx_data_tqm_err == 2u);
+
+  // 3b. Idle Running standby (no peer heard, rxFilterMask == 0, queues empty) sleeps without 2 ms polling;
+  //     when sync is also disabled, radioBusy() clears so en0 STA power save stays active.
+  assert(!bridge->needsFastWake() && bridge->radioBusy() && bridge->nextWakeMs() == 0u);
+  cfg.sync_enabled = 0;
+  bridge->setDesiredConfig(cfg);
+  tick(1);
+  assert(!bridge->needsFastWake() && !bridge->radioBusy() && bridge->nextWakeMs() == 0u);
+  cfg.sync_enabled = 1;
+  bridge->setDesiredConfig(cfg);
+  tick(1);
 
   // 3b. Transient MCC DISCARD (status=1) retries with current event nowMs (not stale lastStepMs),
   //     and succeeds on retry #1.
@@ -1045,6 +1057,28 @@ static void testQueuedFramesWithoutAVdev()
 
 int main()
 {
+  static WifiAwdlBridge idle;
+  idle.state = AwdlState::Running;
+  idle.desiredEnabled = true;
+  assert(!idle.needsFastWake() && idle.nextWakeMs() == 0u);
+  idle.desiredSyncEnabled = true;
+  idle.mifTemplateLen = idle.syncTemplateLen = 40;
+  idle.nextSyncTxMs = 250;
+  idle.nextMifTxMs = 140;
+  assert(idle.nextWakeMs() == 140u);
+  idle.nextMifTxMs = 400;
+  assert(idle.nextWakeMs() == 250u);
+  idle.dataCount = 1;
+  assert(idle.needsFastWake());
+  idle.dataCount = 0;
+  idle.peerHeard = true;
+  assert(idle.needsFastWake());
+  idle.peerHeard = false;
+  idle.rxFilterMask = kAwdlRxFilterAllRadios;
+  assert(idle.needsFastWake());
+  idle.rxFilterMask = 0;
+  idle.desiredEnabled = false;
+  assert(idle.needsFastWake());
   testFullLifecycleAndData();
   testRxFilterRetryAndTeardownTimeouts();
   testTwoCreditHtcBudget();

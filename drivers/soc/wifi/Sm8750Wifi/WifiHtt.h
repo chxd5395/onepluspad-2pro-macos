@@ -137,7 +137,8 @@ inline uint32_t slotOf(const HttRing &r, uint32_t words) { return r.entryWords ?
 }  // namespace httdetail
 
 // The rings and their buffers out of the window. False when it has no room (nothing the chip knows of has been changed then).
-inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
+template<class Pool = decltype(nullptr)>
+inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1, Pool pool = nullptr)
 {
   using namespace httdetail;
   renew(rx);
@@ -163,8 +164,16 @@ inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
                   kHttSwToHw, radio + 1, pointers, pointersBus, index))
       return false;
   // The buffers: 2 KiB each, from the window (at least 128-byte aligned: the arena aligns them to their own size).
-  for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i)
+  for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i) {
+    if constexpr (!__is_same(Pool, decltype(nullptr))) {
+      if (pool) {
+        pool->bind(rx, i);
+        __builtin_memset(rx.refillVa[i], 0, kRxBufferBytes);  // stale descriptor after reset
+        continue;
+      }
+    }
     if (!(rx.refillVa[i] = arenaAlloc(arena, kRxBufferBytes, &rx.refillBus[i]))) return false;
+  }
   for (uint32_t radio = 0; radio < kRxRadios; ++radio)
     for (uint32_t i = 0; i + 1 < kRxMonStatusEntries; ++i)
       if (!arenaAlloc(arena, kRxBufferBytes, &rx.statusBus[radio][i])) return false;

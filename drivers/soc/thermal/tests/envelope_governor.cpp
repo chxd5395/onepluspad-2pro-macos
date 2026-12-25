@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Governor.h"
+#include "ClusterPolicy.h"
 #include "ThermalEnvelope.h"
 #include "Sm8750Bandwidth.h"
 
@@ -442,18 +443,24 @@ void testMultiThreadContinuityAndSubordinateInteractiveFloor()
 void testLowPowerCap()
 {
     using governor::effectiveCapKhz;
-    using governor::kLowPowerCapKhz;
-    CHECK(effectiveCapKhz(0, true) == kLowPowerCapKhz);
-    CHECK(effectiveCapKhz(3072000, true) == kLowPowerCapKhz);
-    CHECK(effectiveCapKhz(1785600, true) == 1785600u);
-    CHECK(effectiveCapKhz(0, false) == 0u);
-    CHECK(effectiveCapKhz(3072000, false) == 3072000u);
+    using governor::kLowPowerCapPerfKhz;
+    using governor::kLowPowerCapPrimeKhz;
+    using governor::kPrimeDefaultCapKhz;
+    CHECK(effectiveCapKhz(0, true, 0) == kLowPowerCapPerfKhz);
+    CHECK(effectiveCapKhz(3072000, true, 0) == kLowPowerCapPerfKhz);
+    CHECK(effectiveCapKhz(1785600, true, 0) == 1785600u);
+    CHECK(effectiveCapKhz(kPrimeDefaultCapKhz, true, 1) == kLowPowerCapPrimeKhz);
+    CHECK(effectiveCapKhz(kPrimeDefaultCapKhz, false, 1) == kPrimeDefaultCapKhz);
+    CHECK(effectiveCapKhz(0, false, 0) == 0u);
+    CHECK(effectiveCapKhz(3072000, false, 0) == 3072000u);
 
     const scmi::Domain perf = makeDomain(kPerfOpps), prime = makeDomain(kPrimeOpps);
-    const unsigned perfCap = scmi::fastestAtMost(perf, effectiveCapKhz(0, true));
-    const unsigned primeCap = scmi::fastestAtMost(prime, effectiveCapKhz(0, true));
-    CHECK(perf.levels[perfCap].khz == 2400000u && prime.levels[primeCap].khz == 2246400u);
-    CHECK(scmi::fastestAtMost(prime, effectiveCapKhz(1785600, true)) == 3u);
+    const unsigned perfCap = scmi::fastestAtMost(perf, effectiveCapKhz(0, true, 0));
+    const unsigned primeCap = scmi::fastestAtMost(prime, effectiveCapKhz(kPrimeDefaultCapKhz, true, 1));
+    const unsigned primeDefault = scmi::fastestAtMost(prime, effectiveCapKhz(kPrimeDefaultCapKhz, false, 1));
+    CHECK(perf.levels[perfCap].khz == 1996800u && prime.levels[primeCap].khz == 2246400u);
+    CHECK(prime.levels[primeDefault].khz == 3801600u);  // OPP 13, nearest hardware OPP to 3.7 GHz
+    CHECK(scmi::fastestAtMost(prime, effectiveCapKhz(1785600, true, 1)) == 3u);
 
     constexpr uint64_t kUs = 192ULL;
     governor::Tracker tr;
@@ -464,14 +471,454 @@ void testLowPowerCap()
     now += 200000ULL * kUs;
     CHECK(tr.liveKhz(6, now, kPrimeOpps[0], kPrimeOpps[15]) == kPrimeOpps[15]);
     CHECK(tr.domainDemandKhz(1ULL << 6, now, kPrimeOpps[0], kPrimeOpps[15], prime.levels[primeCap].khz, 1) == 2246400u);
+    CHECK(tr.domainDemandKhz(1ULL << 6, now, kPrimeOpps[0], kPrimeOpps[15], prime.levels[primeDefault].khz, 1) ==
+          3801600u);
 
-    tr.boostInput(now, 200000ULL * kUs);
-    CHECK(tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], perf.levels[perfCap].khz, 0) == 2400000u);
+    tr.boostInput(now, 120000ULL * kUs);
+    // Input boost applies to Perf only (1.9968 GHz == Perf LPM cap, center of 1.9-2.1 GHz sweet spot).
+    CHECK(tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], perf.levels[perfCap].khz, 0) ==
+          governor::kInputBoostFloorPerfKhz);
+    CHECK(governor::boostTargetKhz(1) == 0u);
+    CHECK(tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], 1785600u, 0) == 1785600u);
     governor::SchedutilDomain ds;
-    ds.maxLevel = primeCap;
-    CHECK(ds.clampLevel(scmi::slowestAtLeast(prime, governor::boostTargetKhz(1))) == primeCap);
-    ds.maxLevel = 15;
-    CHECK(prime.levels[ds.clampLevel(scmi::slowestAtLeast(prime, governor::boostTargetKhz(1)))].khz == 2438400u);
+    ds.maxLevel = perfCap;
+    CHECK(perf.levels[ds.clampLevel(scmi::slowestAtLeast(perf, governor::boostTargetKhz(0)))].khz ==
+          governor::kInputBoostFloorPerfKhz);
+    ds.maxLevel = 5;
+    CHECK(perf.levels[ds.clampLevel(scmi::slowestAtLeast(perf, governor::boostTargetKhz(0)))].khz ==
+          perf.levels[5].khz);
+}
+
+void testDualClusterDvfsAndPrimePeakGate()
+{
+    const scmi::Domain perf = makeDomain(kPerfOpps), prime = makeDomain(kPrimeOpps);
+    constexpr uint64_t kUs = 192ULL;
+
+    governor::Tracker tr;
+    tr.halfLife = uint64_t(governor::kPeltHalfLifeMs) * 1000ULL * kUs;
+    tr.perfPeakHoldAbs = uint64_t(governor::kPerfPeakHoldMs) * 1000ULL * kUs;
+    tr.primePeakHoldAbs = uint64_t(governor::kPrimePeakHoldMs) * 1000ULL * kUs;
+    tr.base = 0;
+
+    // 1. Newly seen thread starts at 25% util for NONUI/background, 50% for interactive/UI/launch bursts.
+    governor::ThreadLoad freshBg{}, freshUi{};
+    uint64_t now = 10000ULL * kUs;
+    tr.contextSwitch(0, now, nullptr, &freshBg, kPerfOpps[0], kPerfOpps[15], true, 0, false, governor::kFastPeakNone);
+    CHECK(freshBg.util == governor::kInitUtil && freshBg.fiUtil == governor::kInitUtil);
+    const uint32_t freshReq = tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], 0, 0);
+    CHECK(perf.levels[scmi::slowestAtLeast(perf, freshReq)].khz <= 1363200u);
+
+    tr.contextSwitch(1, now, nullptr, &freshUi, kPerfOpps[8], kPerfOpps[15], true, 0, true, governor::kFastPeakPerf);
+    CHECK(freshUi.util == governor::kInitUtilInteractive && freshUi.fiUtil == governor::kInitUtilInteractive);
+    const uint32_t uiReq = tr.domainDemandKhz(1ULL << 1, now, kPerfOpps[8], kPerfOpps[15], 0, 0);
+    CHECK(perf.levels[scmi::slowestAtLeast(perf, uiReq)].khz >= 2227200u);
+
+    // 1b. Two-stage Perf sweet-spot gate: short non-interactive burst (< 16 ms) stays in 1.9-2.1 GHz sweet spot
+    //     (1.9968 GHz, OPP 8), while sustained heavy load (>= 16 ms) unlocks 3.5328 GHz.
+    uint64_t tPerf = 120000ULL * kUs;
+    governor::ThreadLoad perfBurst{tPerf, governor::kUtilOne * 92 / 100, governor::kUtilOne * 55 / 100, 0, 0};
+    tr.contextSwitch(2, tPerf, nullptr, &perfBurst, kPerfOpps[8], kPerfOpps[15], true, 0, false,
+                     governor::kFastPeakNone);
+    CHECK(tr.liveKhz(2, tPerf + 10000ULL * kUs, kPerfOpps[8], kPerfOpps[15], 0) == governor::kPerfHispeedKhz);
+    CHECK(tr.liveKhz(2, tPerf + 16000ULL * kUs, kPerfOpps[8], kPerfOpps[15], 0) == kPerfOpps[15]);
+    CHECK(perf.levels[scmi::slowestAtLeast(perf, governor::kPerfHispeedKhz)].khz == 1996800u);
+
+    // 1c. Sustained BACKGROUND/UTILITY load stays in Perf's 1.9968 GHz sweet spot even after 200 ms,
+    //     while a foreground thread on another Perf core still scales Perf freely to 3.5328 GHz uncapped.
+    governor::ThreadLoad bgHeavy{tPerf, governor::kUtilOne * 95 / 100, governor::kUtilOne * 55 / 100, 0, 0};
+    tr.contextSwitch(3, tPerf, nullptr, &bgHeavy, kPerfOpps[8], kPerfOpps[15], false, 0, false,
+                     governor::kFastPeakNone, true);
+    CHECK(tr.liveKhz(3, tPerf + 200000ULL * kUs, kPerfOpps[8], kPerfOpps[15], 0) == governor::kPerfHispeedKhz);
+    CHECK(tr.domainDemandKhz((1ULL << 2) | (1ULL << 3), tPerf + 200000ULL * kUs, kPerfOpps[8], kPerfOpps[15], 0, 0) ==
+          kPerfOpps[15]);
+
+    // 1d. Unified dual-cluster DVFS table (kClusterConfig) matches measured SM8750 OPPs & ceilings.
+    CHECK(governor::kClusterConfig[0].hispeedKhz == 1996800u &&
+          governor::kClusterConfig[0].peakHoldMs == 16u &&
+          governor::kClusterConfig[0].defaultCapKhz == 0u &&
+          governor::kClusterConfig[0].lowPowerCapKhz == 1996800u &&
+          governor::kClusterConfig[0].targetPermille == 800u);
+    CHECK(governor::kClusterConfig[1].hispeedKhz == 2649600u &&
+          governor::kClusterConfig[1].peakHoldMs == 32u &&
+          governor::kClusterConfig[1].defaultCapKhz == 3801600u &&
+          governor::kClusterConfig[1].lowPowerCapKhz == 2246400u &&
+          governor::kClusterConfig[1].targetPermille == 850u);
+
+    // 1e. 12 ms background high-frequency inheritance cap:
+    //     - High-load FG -> BG inherits 3.5328 GHz for < 12 ms, then clamps strictly to 1.9968 GHz at >= 12 ms.
+    //     - BG -> BG does NOT renew the 12 ms window.
+    //     - Idle -> BG clamps immediately to 1.9968 GHz even with fi == 100%.
+    //     - Sibling FG core on Perf clears/bypasses BG cap and still scales Perf to 3.5328 GHz.
+    tr.bgInheritAbs = uint64_t(governor::kBgInheritMs) * 1000ULL * kUs;
+    uint64_t tBg = 260000ULL * kUs;
+    governor::ThreadLoad fgHot{tBg, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, 0};
+    governor::ThreadLoad bg1{tBg, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, 0};
+    governor::ThreadLoad bg2{tBg, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, 0};
+    governor::ThreadLoad bgIdle{tBg, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, 0};
+    tr.contextSwitch(4, tBg, nullptr, &fgHot, kPerfOpps[15], kPerfOpps[15], true, 0, false,
+                     governor::kFastPeakPerf, false);
+    tBg += 1000ULL * kUs;
+    tr.contextSwitch(4, tBg, &fgHot, &bg1, kPerfOpps[15], kPerfOpps[15], false, 0, false,
+                     governor::kFastPeakNone, true);
+    CHECK(tr.liveKhz(4, tBg + 5000ULL * kUs, kPerfOpps[15], kPerfOpps[15], 0) == kPerfOpps[15]);
+    // BG -> BG at +8 ms must NOT renew the 12 ms deadline (still expires at tBg + 12 ms).
+    tr.contextSwitch(4, tBg + 8000ULL * kUs, &bg1, &bg2, kPerfOpps[15], kPerfOpps[15], false, 0, false,
+                     governor::kFastPeakNone, true);
+    CHECK(tr.liveKhz(4, tBg + 11000ULL * kUs, kPerfOpps[15], kPerfOpps[15], 0) == kPerfOpps[15]);
+    CHECK(tr.liveKhz(4, tBg + 12000ULL * kUs, kPerfOpps[15], kPerfOpps[15], 0) == governor::kPerfHispeedKhz);
+    CHECK(tr.domainDemandKhz(1ULL << 4, tBg + 12000ULL * kUs, kPerfOpps[15], kPerfOpps[15], 0, 0) ==
+          governor::kPerfHispeedKhz);
+    // Idle -> BG clamps immediately on core 5 even with fi == 100%.
+    tr.contextSwitch(5, tBg, nullptr, &bgIdle, kPerfOpps[15], kPerfOpps[15], false, 0, false,
+                     governor::kFastPeakNone, true);
+    CHECK(tr.liveKhz(5, tBg + 100ULL * kUs, kPerfOpps[15], kPerfOpps[15], 0) == governor::kPerfHispeedKhz);
+    // Foreground core 2 still lifts the Perf domain to 3.5328 GHz alongside capped BG cores 4 & 5.
+    CHECK(tr.domainDemandKhz((1ULL << 2) | (1ULL << 4) | (1ULL << 5), tBg + 12000ULL * kUs,
+                             kPerfOpps[15], kPerfOpps[15], 0, 0) == kPerfOpps[15]);
+    // Switching core 4 back to foreground clears lowQosCap / bgInheritUntil immediately.
+    tr.contextSwitch(4, tBg + 13000ULL * kUs, &bg2, &fgHot, kPerfOpps[8], kPerfOpps[15], true, 0, false,
+                     governor::kFastPeakPerf, false);
+    CHECK(tr.cores[4].lowQosCap == 0 && tr.cores[4].bgInheritUntil == 0ULL);
+    CHECK(tr.liveKhz(4, tBg + 13000ULL * kUs, kPerfOpps[8], kPerfOpps[15], 0) == kPerfOpps[15]);
+
+    // 1f. Core-load-based Perf cluster busy detection (avg >= 75% AND >= 4 cores >= 80%, idle = 0).
+    governor::Tracker trSum;
+    trSum.halfLife = uint64_t(governor::kPeltHalfLifeMs) * 1000ULL * kUs;
+    trSum.base = 0;
+    const uint64_t perfMask6 = 0x3fULL;
+    uint64_t tSum = 50000ULL * kUs;
+    governor::ThreadLoad loaders[6]{};
+    for (unsigned i = 0; i < 6; ++i) loaders[i] = {tSum, governor::kUtilOne * 92 / 100, governor::kUtilOne * 92 / 100, 0, 0};
+    // 1 busy core, 5 idle -> avg ~153‰, busyCores = 1 -> NOT busy.
+    trSum.contextSwitch(0, tSum, nullptr, &loaders[0], kPerfOpps[15], kPerfOpps[15]);
+    auto s1 = trSum.domainLoadSummary(perfMask6, tSum);
+    CHECK(s1.totalCores == 6 && s1.busyCores == 1 && s1.avgPermille < governor::kPerfClusterBusyAvgPermille);
+    // 4 busy cores (92%), 2 idle -> busyCores = 4 but avg ~613‰ < 750‰ -> NOT busy.
+    for (unsigned i = 1; i < 4; ++i) trSum.contextSwitch(i, tSum, nullptr, &loaders[i], kPerfOpps[15], kPerfOpps[15]);
+    auto s4Idle = trSum.domainLoadSummary(perfMask6, tSum);
+    CHECK(s4Idle.busyCores == 4 && s4Idle.avgPermille < governor::kPerfClusterBusyAvgPermille);
+    // Add 2 cores at 50% -> 4*920 + 2*500 = 4680 / 6 = 780‰ >= 750‰ AND busyCores = 4 >= 4 -> BUSY!
+    for (unsigned i = 4; i < 6; ++i) {
+        loaders[i] = {tSum, governor::kUtilOne / 2, governor::kUtilOne / 2, 0, 0};
+        trSum.contextSwitch(i, tSum, nullptr, &loaders[i], kPerfOpps[15], kPerfOpps[15]);
+    }
+    auto sBusy = trSum.domainLoadSummary(perfMask6, tSum);
+    CHECK(sBusy.busyCores == 4 && sBusy.avgPermille >= governor::kPerfClusterBusyAvgPermille);
+
+    // 2. Interactive burst floor applies to Perf (domain 0) ONLY, never to Prime (domain 1).
+    governor::ThreadLoad a{100ULL * kUs, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    governor::ThreadLoad b{100ULL * kUs, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    uint64_t tp = 500000ULL * kUs;
+    tr.contextSwitch(6, tp, nullptr, &a, kPrimeOpps[0], kPrimeOpps[15]);
+    tp += 200ULL * kUs;
+    tr.contextSwitch(6, tp, &a, &b, kPrimeOpps[0], kPrimeOpps[15]);
+    tp += 200ULL * kUs;
+    tr.contextSwitch(6, tp, &b, &a, kPrimeOpps[0], kPrimeOpps[15]);
+    CHECK(tr.domainDemandKhz(1ULL << 6, tp, kPrimeOpps[0], kPrimeOpps[15], 0, 1) < governor::kInteractiveFloorKhz);
+
+    // 3. Prime uses tighter 85% targetPermille than Perf's 80% targetPermille.
+    const uint64_t tMid = tp + 1000ULL * kUs;
+    governor::ThreadLoad mid{tMid, governor::kUtilOne / 2, governor::kUtilOne / 2, 0, 0};
+    tr.contextSwitch(6, tMid, nullptr, &mid, kPrimeOpps[6], kPrimeOpps[15], true, 0, false,
+                     governor::kFastPeakPerf | governor::kFastPeakPrime);
+    const uint32_t primeMid = tr.liveKhz(6, tMid, kPrimeOpps[6], kPrimeOpps[15], 1);
+    const uint32_t perfEquiv = tr.liveKhz(6, tMid, kPrimeOpps[6], kPrimeOpps[15], 0);
+    CHECK(primeMid < perfEquiv);
+
+    // 4. Two-stage Prime sweet-spot gate: short heavy burst (< 32 ms) caps in the 2.5-2.7 GHz sweet spot
+    //    (2.6496 GHz, OPP 7); sustained heavy load (>= 32 ms) unlocks up to ceiling (default 3.8016 GHz).
+    uint64_t tb = 900000ULL * kUs;
+    governor::ThreadLoad burst{tb, governor::kUtilOne * 95 / 100, governor::kUtilOne * 60 / 100, 0, 0};
+    tr.contextSwitch(7, tb, nullptr, &burst, kPrimeOpps[7], kPrimeOpps[15]);
+    CHECK(tr.liveKhz(7, tb + 10000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
+    CHECK(tr.liveKhz(7, tb + 31000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
+    CHECK(tr.liveKhz(7, tb + 32000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15], 1) == kPrimeOpps[15]);
+    CHECK(tr.domainDemandKhz(1ULL << 7, tb + 32000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15],
+                             governor::kPrimeDefaultCapKhz, 1) == 3801600u);
+    // Entering idle resets the gate immediately so the next short burst starts in the 2.65 GHz sweet spot again.
+    tr.contextSwitch(7, tb + 33000ULL * kUs, &burst, nullptr, kPrimeOpps[13], kPrimeOpps[15]);
+    CHECK(tr.cores[7].highLoadSince == 0ULL);
+    governor::ThreadLoad short2{tb + 40000ULL * kUs, governor::kUtilOne * 95 / 100, governor::kUtilOne * 60 / 100, 0, 0};
+    tr.contextSwitch(7, tb + 40000ULL * kUs, nullptr, &short2, kPrimeOpps[7], kPrimeOpps[15]);
+    CHECK(tr.liveKhz(7, tb + 45000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
+    CHECK(prime.levels[scmi::slowestAtLeast(prime, governor::kPrimeHispeedKhz)].khz == 2649600u);
+
+    // 5. Fast-peak track (UI_APP cold launch, Critical compositor, Game Mode, Realtime) unlocks ceiling
+    //    immediately without waiting 32 ms, while releasing idle clears fastPeak cleanly.
+    governor::ThreadLoad launch{tb + 50000ULL * kUs, governor::kUtilOne * 92 / 100, governor::kUtilOne * 60 / 100, 0, 0};
+    tr.contextSwitch(7, tb + 50000ULL * kUs, nullptr, &launch, kPrimeOpps[7], kPrimeOpps[15], true, 0, true,
+                     governor::kFastPeakPerf | governor::kFastPeakPrime);
+    CHECK(tr.liveKhz(7, tb + 52000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15], 1) == kPrimeOpps[15]);
+    // Prime saturation check: core 7 alone is busy while core 6 is idle -> not saturated;
+    // once both Prime cores (6 and 7) are running heavy -> saturated.
+    const uint64_t primeMask = (1ULL << 6) | (1ULL << 7);
+    tr.contextSwitch(6, tb + 51000ULL * kUs, nullptr, nullptr, kPrimeOpps[7], kPrimeOpps[15]);
+    CHECK(!tr.domainAllCoresBusy(primeMask, tb + 52000ULL * kUs));
+    governor::ThreadLoad busy6{tb + 52000ULL * kUs, governor::kUtilOne * 90 / 100, governor::kUtilOne * 90 / 100, 0, 0};
+    tr.contextSwitch(6, tb + 52000ULL * kUs, nullptr, &busy6, kPrimeOpps[7], kPrimeOpps[15]);
+    CHECK(tr.domainAllCoresBusy(primeMask, tb + 52500ULL * kUs));
+    tr.contextSwitch(7, tb + 53000ULL * kUs, &launch, nullptr, kPrimeOpps[13], kPrimeOpps[15]);
+    CHECK(tr.cores[7].fastPeak == governor::kFastPeakNone && !tr.domainAllCoresBusy(primeMask, tb + 53000ULL * kUs));
+}
+
+void testClusterPolicyStateMachine()
+{
+    using namespace cluster;
+    CHECK(primePolicyFor(false, 0, 0) == PrimePolicy::Normal);
+    CHECK(primePolicyFor(false, 1, 0) == PrimePolicy::ThermalTrim);
+    CHECK(primePolicyFor(false, 0, 2) == PrimePolicy::ThermalTrim);
+    CHECK(primePolicyFor(false, 2, 0) == PrimePolicy::LowPower);
+    CHECK(primePolicyFor(true, 0, 0) == PrimePolicy::LowPower);
+
+    ClusterPolicy pol;
+    uint64_t appWord = 0, vmWord = 0, critWord = 0;
+    CHECK(pol.onInit(&appWord, 50, kTgFlagUiApp, sizeof(appWord), 1000) == Recommendation::E);
+    CHECK(pol.onInit(&vmWord, kTgIdVm, 0, sizeof(vmWord), 1000) == Recommendation::E);
+    CHECK(pol.onInit(&critWord, 51, kTgFlagCritical, sizeof(critWord), 1000) == Recommendation::E);
+    // Rejects undersized machine_data buffer cleanly.
+    CHECK(pol.onInit(&appWord, 52, 0, 4, 1000) == Recommendation::None);
+
+    // Static kernel VM group stays pinned to E when allowBgUtilP is false.
+    for (uint64_t t = 1010; t <= 1100; t += 10)
+        CHECK(pol.evaluate(&vmWord, PerfClass::Kernel, 1000, 0, true, false, t, PrimePolicy::Normal) ==
+              Recommendation::None);
+
+    // Short 10 ms spike on App group does not promote (needs 16 ms continuous dwell).
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 900, 0, false, false, 1010, PrimePolicy::Normal) ==
+          Recommendation::None);
+    // Long idle gap (500 ms) resets up-migration dwell so a single wake spike never falsely promotes.
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 900, 0, false, false, 1510, PrimePolicy::Normal) ==
+          Recommendation::None);
+    // Continuous heavy load promotes after 16 ms.
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 900, 0, false, false, 1520, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 900, 0, false, false, 1526, PrimePolicy::Normal) ==
+          Recommendation::P);
+
+    // ThermalTrim sheds medium load (500 < 650) back to E after 20 ms, while Critical keeps Normal thresholds.
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 500, 0, false, false, 1536, PrimePolicy::ThermalTrim) ==
+          Recommendation::None);  // dwell 10 ms < 20 ms
+    CHECK(pol.evaluate(&appWord, PerfClass::NonUi, 500, 0, false, false, 1546, PrimePolicy::ThermalTrim) ==
+          Recommendation::E);     // dwell 20 ms -> demoted to Perf
+    CHECK(pol.evaluate(&critWord, PerfClass::Ui, 600, 2500, false, false, 1570, PrimePolicy::ThermalTrim) ==
+          Recommendation::P);
+
+    // Background thread inside an App group cannot promote the App group.
+    uint64_t appWord2 = 0;
+    CHECK(pol.onInit(&appWord2, 53, kTgFlagApplication, sizeof(appWord2), 2000) == Recommendation::E);
+    for (uint64_t t = 2010; t <= 2060; t += 10)
+        CHECK(pol.evaluate(&appWord2, PerfClass::Background, 1000, 0, true, false, t, PrimePolicy::Normal) ==
+              Recommendation::None);
+
+    // Perf-busy spillover promotes medium-heavy App (600 >= 550) in 6 ms when waiting >= 1.5 ms,
+    // and immediately when saturated Perf is queuing >= 3 ms (make -j8).
+    CHECK(pol.evaluate(&appWord2, PerfClass::UserInitiated, 600, 1600, true, false, 2066, PrimePolicy::Normal) ==
+          Recommendation::P);
+
+    // LowPower immediately demotes non-critical P-group.
+    CHECK(pol.evaluate(&appWord2, PerfClass::UserInitiated, 1000, 0, true, false, 2070, PrimePolicy::LowPower) ==
+          Recommendation::E);
+    CHECK(pol.onDeinit(&appWord2, sizeof(appWord2)) == Recommendation::Smp && appWord2 == 0ULL);
+    // Uninitialized word is safely ignored.
+    CHECK(pol.evaluate(&appWord2, PerfClass::Ui, 1000, 5000, true, false, 2080, PrimePolicy::Normal) ==
+          Recommendation::None);
+
+    // On-demand staged cold launch (32 -> 64 -> 150 -> 250 ms) + Prime headroom admission:
+    // - New UI_APP under Normal with Prime headroom starts on Prime; under LowPower or primeSaturated stays on E.
+    uint64_t coldWord = 0, lpmWord = 0, satWord = 0;
+    CHECK(pol.onInit(&coldWord, 60, kTgFlagUiApp, sizeof(coldWord), 3000, PrimePolicy::Normal, true, false) ==
+          Recommendation::P);
+    CHECK(ClusterPolicy::launchActive(&coldWord) && ClusterPolicy::fastPeakEligible(&coldWord));
+    CHECK(pol.onInit(&lpmWord, 61, kTgFlagUiApp, sizeof(lpmWord), 3000, PrimePolicy::LowPower, true, false) ==
+          Recommendation::E);
+    CHECK(!ClusterPolicy::launchActive(&lpmWord));
+    CHECK(pol.onInit(&satWord, 68, kTgFlagUiApp, sizeof(satWord), 3000, PrimePolicy::Normal, true, true) ==
+          Recommendation::E);
+    CHECK(!ClusterPolicy::launchActive(&satWord));
+
+    // Repeated foreground flags_update must NOT reset launch start time; heavy demand extends
+    // across 32 -> 64 -> 150 ms checkpoints and stops unconditionally at the 250 ms hard cap.
+    CHECK(pol.evaluate(&coldWord, PerfClass::Ui, 700, 0, false, false, 3032, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(ClusterPolicy::launchActive(&coldWord));  // extended at 32 ms (>= 60%)
+    CHECK(pol.onFlagsUpdate(&coldWord, kTgFlagUiApp | kTgFlagGameMode, sizeof(coldWord), 3050,
+                            PrimePolicy::Normal, false) == Recommendation::None);
+    CHECK(ClusterPolicy::launchActive(&coldWord));
+    // Latency >= 1.5 ms also extends at the 64 ms checkpoint even if util dipped.
+    CHECK(pol.evaluate(&coldWord, PerfClass::Ui, 350, 1600, false, false, 3064, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(ClusterPolicy::launchActive(&coldWord));  // extended at 64 ms (latency >= 1.5 ms)
+    CHECK(pol.evaluate(&coldWord, PerfClass::Ui, 700, 0, false, false, 3150, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(ClusterPolicy::launchActive(&coldWord));  // extended at 150 ms (>= 60%)
+    CHECK(pol.evaluate(&coldWord, PerfClass::Ui, 700, 0, false, false, 3240, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(ClusterPolicy::launchActive(&coldWord));
+    CHECK(pol.evaluate(&coldWord, PerfClass::Ui, 50, 0, false, false, 3250, PrimePolicy::Normal) ==
+          Recommendation::None);  // hard cap 250 ms reached -> launch cleared, hands off to normal hysteresis
+    CHECK(!ClusterPolicy::launchActive(&coldWord));
+    CHECK(pol.evaluate(&coldWord, PerfClass::Ui, 50, 0, false, false, 3330, PrimePolicy::Normal) ==
+          Recommendation::E);
+
+    // Light cold launch exits early on 2 consecutive valid samples < 25%, or at 32 ms when < 60%.
+    uint64_t lightLaunch = 0, bgLaunch = 0;
+    CHECK(pol.onInit(&lightLaunch, 69, kTgFlagUiApp, sizeof(lightLaunch), 3400, PrimePolicy::Normal, true, false) ==
+          Recommendation::P);
+    CHECK(pol.evaluate(&lightLaunch, PerfClass::Ui, 100, 0, false, false, 3406, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(ClusterPolicy::launchActive(&lightLaunch));  // 1st low sample (< 25%)
+    CHECK(pol.evaluate(&lightLaunch, PerfClass::Ui, 100, 0, false, false, 3412, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(!ClusterPolicy::launchActive(&lightLaunch));  // 2nd consecutive low sample clears launch early
+
+    // Backgrounding (flags_update dropping UI_APP/GAME_MODE) clears launch immediately; re-entering
+    // foreground while Prime has headroom starts launch, while primeSaturated rejects it and a
+    // repeated foreground update does not spuriously start launch.
+    CHECK(pol.onInit(&bgLaunch, 70, kTgFlagApplication, sizeof(bgLaunch), 3500, PrimePolicy::Normal, true, false) ==
+          Recommendation::E);
+    CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication | kTgFlagUiApp, sizeof(bgLaunch), 3510,
+                            PrimePolicy::Normal, true) == Recommendation::None);  // rejected: Prime saturated
+    CHECK(!ClusterPolicy::launchActive(&bgLaunch));
+    CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication | kTgFlagUiApp, sizeof(bgLaunch), 3512,
+                            PrimePolicy::Normal, false) == Recommendation::None);  // repeated fg update: no spurious launch
+    CHECK(!ClusterPolicy::launchActive(&bgLaunch));
+    CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication, sizeof(bgLaunch), 3515,
+                            PrimePolicy::Normal, false) == Recommendation::None);  // backgrounded
+    CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication | kTgFlagUiApp, sizeof(bgLaunch), 3520,
+                            PrimePolicy::Normal, false) == Recommendation::P);  // re-entered fg with Prime headroom
+    CHECK(ClusterPolicy::launchActive(&bgLaunch));
+    CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication, sizeof(bgLaunch), 3530,
+                            PrimePolicy::Normal, false) == Recommendation::None);  // backgrounded -> launch cleared
+    CHECK(!ClusterPolicy::launchActive(&bgLaunch));
+
+    // Independent single-thread foreground heavy path + Perf-busy spillover + input boost:
+    // - Medium foreground load (fi=750, wall=800 < 85%) stays on Perf even at high Perf OPP.
+    // - Single-thread foreground heavy load (wall=900 >= 85%) promotes independently in 16 ms even when Perf cluster isn't busy.
+    // - During active user input, foreground UI/UserInitiated bursts bypass at >= 750 in 8 ms.
+    uint64_t shelfWord = 0, singleHeavy = 0, inputWord = 0;
+    CHECK(pol.onInit(&shelfWord, 62, kTgFlagApplication, sizeof(shelfWord), 4000, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    for (uint64_t t = 4010; t <= 4060; t += 10)
+        CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 750, 0, false, false, t, PrimePolicy::Normal,
+                           800, true, false) == Recommendation::None);
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 450, 0, true, false, 4070, PrimePolicy::Normal,
+                       900, true, false) == Recommendation::None);
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 450, 0, true, false, 4078, PrimePolicy::Normal,
+                       900, true, false) == Recommendation::P);
+
+    CHECK(pol.onInit(&singleHeavy, 71, kTgFlagApplication, sizeof(singleHeavy), 4000, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    CHECK(pol.evaluate(&singleHeavy, PerfClass::NonUi, 500, 0, false, false, 4010, PrimePolicy::Normal,
+                       900, true, false) == Recommendation::None);  // 10 ms < 16 ms
+    CHECK(pol.evaluate(&singleHeavy, PerfClass::NonUi, 500, 0, false, false, 4016, PrimePolicy::Normal,
+                       900, true, false) == Recommendation::P);     // 16 ms independent single-thread promotion
+
+    CHECK(pol.onInit(&inputWord, 65, kTgFlagUiApp, sizeof(inputWord), 4100, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    CHECK(pol.evaluate(&inputWord, PerfClass::UserInitiated, 400, 0, false, false, 4109, PrimePolicy::Normal,
+                       800, true, true) == Recommendation::P);
+
+    // Per-class post-demotion cooldowns:
+    // - Normal foreground (NonUi/Application): 32 ms
+    // - Interactive/UI/touch (UI_APP / Ui / inputActive): 16 ms
+    // - Background/System/Kernel: 120 ms (<= 127 ms 7-bit cap)
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 100, 0, false, false, 4140, PrimePolicy::Normal) ==
+          Recommendation::E);  // demoted -> enters 32 ms foreground cooldown
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4155, PrimePolicy::Normal) ==
+          Recommendation::None);  // 15 ms < 32 ms cooldown -> suppressed
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4165, PrimePolicy::Normal) ==
+          Recommendation::None);  // 25 ms < 32 ms cooldown -> still suppressed
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4175, PrimePolicy::Normal) ==
+          Recommendation::None);  // 35 ms -> cooldown expired, dwell starts (10 ms < 16 ms)
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4185, PrimePolicy::Normal) ==
+          Recommendation::P);     // sustained past cooldown -> promotes cleanly
+
+    // Interactive UI cooldown is 16 ms (re-promotes after 16 ms cooldown + 10 ms UI dwell).
+    CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 50, 0, false, false, 4200, PrimePolicy::Normal) ==
+          Recommendation::E);  // demoted -> enters 16 ms interactive cooldown
+    CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 950, 0, false, false, 4210, PrimePolicy::Normal) ==
+          Recommendation::None);  // 10 ms < 16 ms cooldown -> suppressed
+    CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 950, 0, false, false, 4218, PrimePolicy::Normal) ==
+          Recommendation::None);  // 18 ms -> cooldown cleared (rem 6 <= dt 8)
+    CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 950, 0, false, false, 4228, PrimePolicy::Normal) ==
+          Recommendation::P);     // 10 ms dwell -> re-promotes
+
+    // System/Kernel cooldown is 120 ms (clamped <= 127 ms).
+    uint64_t sysWord = 0;
+    CHECK(pol.onInit(&sysWord, kTgIdSystem, 0, sizeof(sysWord), 4300, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    CHECK(pol.evaluate(&sysWord, PerfClass::Kernel, 950, 3500, true, false, 4310, PrimePolicy::Normal) ==
+          Recommendation::P);
+    CHECK(pol.evaluate(&sysWord, PerfClass::Kernel, 100, 0, false, false, 4360, PrimePolicy::Normal) ==
+          Recommendation::E);  // demoted -> 120 ms cooldown
+    CHECK((detail::unpackHold(sysWord) & detail::kHoldCooldownBit) != 0 &&
+          (detail::unpackHold(sysWord) & detail::kHoldValueMask) == detail::kCooldownBackgroundMs);
+    CHECK(pol.evaluate(&sysWord, PerfClass::Kernel, 950, 3500, true, false, 4460, PrimePolicy::Normal) ==
+          Recommendation::None);  // 100 ms < 120 ms -> still cooling down
+    CHECK(pol.evaluate(&sysWord, PerfClass::Kernel, 950, 3500, true, false, 4475, PrimePolicy::Normal) ==
+          Recommendation::None);  // 115 ms < 120 ms -> still cooling down
+    CHECK(pol.evaluate(&sysWord, PerfClass::Kernel, 950, 3500, true, false, 4485, PrimePolicy::Normal) ==
+          Recommendation::P);     // 125 ms >= 120 ms -> cooldown expired, kernel spill re-promotes
+
+    // Evaluation throttling: steady-state non-urgent callbacks within 4 ms (FG) / 16 ms (BG) perform
+    // zero atomic RMW (tg_machine_data word untouched), while urgent latency/input bypasses immediately.
+    uint64_t thFg = 0, thBg = 0;
+    CHECK(pol.onInit(&thFg, 72, kTgFlagApplication, sizeof(thFg), 7000, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    CHECK(pol.onInit(&thBg, kTgIdBackground, 0, sizeof(thBg), 7000, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    const uint64_t fgBefore = thFg, bgBefore = thBg;
+    CHECK(pol.evaluate(&thFg, PerfClass::NonUi, 200, 0, false, false, 7002, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(thFg == fgBefore);  // 2 ms < 4 ms -> zero CAS
+    CHECK(pol.evaluate(&thFg, PerfClass::NonUi, 200, 0, false, false, 7004, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(thFg != fgBefore);  // 4 ms -> evaluated
+    CHECK(pol.evaluate(&thBg, PerfClass::Background, 100, 0, false, false, 7010, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(thBg == bgBefore);  // 10 ms < 16 ms -> zero CAS
+    CHECK(pol.evaluate(&thBg, PerfClass::Background, 100, 0, false, false, 7016, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(thBg != bgBefore);  // 16 ms -> evaluated
+    // Urgent latency >= 1.5 ms bypasses 4 ms FG throttle immediately.
+    const uint64_t fgBeforeUrg = thFg;
+    CHECK(pol.evaluate(&thFg, PerfClass::NonUi, 600, 3200, true, false, 7005, PrimePolicy::Normal) ==
+          Recommendation::P);
+    CHECK(thFg != fgBeforeUrg);
+
+    // Prime saturation admission control: when both Prime cores are saturated, normal groups stay on
+    // Perf's warm 12 MB L2 (recording primeSaturatedSkips), while Critical/Realtime still preempt Prime.
+    uint64_t normSat = 0, critSat = 0;
+    CHECK(pol.onInit(&normSat, 66, kTgFlagApplication, sizeof(normSat), 4500, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    CHECK(pol.onInit(&critSat, 67, kTgFlagCritical, sizeof(critSat), 4500, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    const uint64_t skipsBefore = pol.primeSaturatedSkips;
+    for (uint64_t t = 4510; t <= 4540; t += 10)
+        CHECK(pol.evaluate(&normSat, PerfClass::NonUi, 950, 3500, true, false, t, PrimePolicy::Normal,
+                           950, true, false, true) == Recommendation::None);
+    CHECK(pol.primeSaturatedSkips > skipsBefore);
+    // Once a Prime core frees up (primeSaturated = false), normal group promotes cleanly.
+    CHECK(pol.evaluate(&normSat, PerfClass::NonUi, 950, 3500, true, false, 4550, PrimePolicy::Normal,
+                       950, true, false, false) == Recommendation::P);
+    // Critical compositor still preempts Prime even when Prime is saturated.
+    CHECK(pol.evaluate(&critSat, PerfClass::Ui, 600, 1800, true, false, 4555, PrimePolicy::Normal,
+                       600, true, false, true) == Recommendation::P);
+
+    // Realtime audio/stylus thread stays on E when uncontended, promotes immediately on >= 1.5 ms stall.
+    uint64_t rtWord = 0;
+    CHECK(pol.onInit(&rtWord, 63, 0, sizeof(rtWord), 5000, PrimePolicy::Normal, false) == Recommendation::E);
+    CHECK(pol.evaluate(&rtWord, PerfClass::Realtime, 200, 200, false, false, 5010, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(pol.evaluate(&rtWord, PerfClass::Realtime, 200, 1600, false, false, 5015, PrimePolicy::Normal) ==
+          Recommendation::P);
+
+    // Multi-core saturation spillover: Perf busy + >= 3 ms wait promotes immediately when Prime has room.
+    uint64_t compileWord = 0;
+    CHECK(pol.onInit(&compileWord, 64, 0, sizeof(compileWord), 6000, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    CHECK(pol.evaluate(&compileWord, PerfClass::NonUi, 600, 3200, true, false, 6002, PrimePolicy::Normal) ==
+          Recommendation::P);
 }
 
 void testUninterruptedQuantumRise()
@@ -658,6 +1105,8 @@ int main()
     testMultiThreadContinuityAndSubordinateInteractiveFloor();
     testUninterruptedQuantumRise();
     testLowPowerCap();
+    testDualClusterDvfsAndPrimePeakGate();
+    testClusterPolicyStateMachine();
     testMemorySteps();
     registered_callbacks::testRegisteredQuantum();
     registered_callbacks::testUnregister(false);
@@ -671,5 +1120,6 @@ int main()
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
     registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
+    registered_callbacks::testThreadGroupDynamicPlacement();
     return 0;
 }
