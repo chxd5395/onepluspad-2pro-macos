@@ -146,8 +146,9 @@ bool bootArgument(void *, const char *name, uint32_t *value)
     *value = 0;
     return true;
   }
-  if (!strcmp(name, "sm8750-gpu-speedbin") || !strcmp(name, "sm8750-gpu-acd") || !strcmp(name, "sm8750-gpu-irq")) {
-    *value = 1;   // Fuse-selected OPPs, AOSS/GMU ACD handshake, interrupt-driven fences.
+  if (!strcmp(name, "sm8750-gpu-speedbin") || !strcmp(name, "sm8750-gpu-acd") || !strcmp(name, "sm8750-gpu-irq") ||
+      !strcmp(name, "sm8750-gpu-ifpc")) {
+    *value = 1;   // Fuse-selected OPPs, AOSS/GMU ACD handshake, interrupt-driven fences, inter-frame GX collapse.
     return true;
   }
   if (runLevel >= 2 && !strcmp(name, "sm8750-gpu-status")) {

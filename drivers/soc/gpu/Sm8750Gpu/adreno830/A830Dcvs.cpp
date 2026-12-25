@@ -53,8 +53,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     governor_=A830Governor{};
     levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
-    submits_=seenSubmits_=inputEvents_=inputSeen_=0;
-    lastSubmitNs_=touchUntil_=0;
+    submits_=seenSubmits_=inputEvents_=inputSeen_=keyEvents_=keySeen_=0;
+    lastSubmitNs_=touchUntil_=keyUntil_=lastPeriodNs_=0;
     boostKhz_=boostCapKhz_=0;boostUntilNs_=boostCapUntilNs_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
@@ -137,6 +137,49 @@ uint8_t A830Dcvs::busOf(uint8_t level) const
     return table_.levels[level-1].bus;
 }
 
+uint8_t A830Dcvs::busMinOf(uint8_t level) const
+{
+    if(level<1 || level>table_.count)return 0;
+    const Adreno830Level &l=table_.levels[level-1];
+    return l.bus_min && l.bus_min<=l.bus?l.bus_min:l.bus;
+}
+
+uint8_t A830Dcvs::busMaxOf(uint8_t level) const
+{
+    if(level<1 || level>table_.count)return 0;
+    const Adreno830Level &l=table_.levels[level-1];
+    return l.bus_max>=l.bus && l.bus_max<table_.ddrLevels?l.bus_max:l.bus;
+}
+
+uint8_t A830Dcvs::busFor(uint8_t level,uint32_t busyPermille,bool idle,bool boostOnly) const
+{
+    if(level<1 || level>table_.count)return 0;
+    const uint8_t nom=busOf(level);
+    if(!config_.governor)return nom;
+    const uint8_t lo=busMinOf(level),hi=busMaxOf(level);
+    if(lo==hi)return nom;
+    if(idle)return lo;
+    if(boostOnly && busyPermille<450u)return lo;
+    if(busyPermille>=850u)return hi;
+    if(busyPermille<300u)return lo;
+    if(level==level_) {
+        if(bus_>=hi && busyPermille>=700u)return hi;
+        if(bus_<=lo && busyPermille<450u)return lo;
+    }
+    return nom;
+}
+
+uint32_t A830Dcvs::touchBoostTargetKhz() const
+{
+    const uint32_t base=config_.touchBoostKhz;
+    const uint64_t p=governor_.periodNs();
+    if(!p)return base;
+    if(p<=7500000ull)return base>A830Governor::Resume144Khz?base:uint32_t(A830Governor::Resume144Khz);
+    if(p<=9500000ull)return base;
+    if(p<=12500000ull)return base<A830Governor::Resume90Khz?base:uint32_t(A830Governor::Resume90Khz);
+    return base<A830Governor::Resume60Khz?base:uint32_t(A830Governor::Resume60Khz);
+}
+
 uint8_t A830Dcvs::ceiling() const
 {
     uint8_t ceiling=knobCeiling_;
@@ -169,8 +212,8 @@ void A830Dcvs::updateWakeTargets()
 {
     const uint8_t top=ceiling();
     const uint8_t submit=min8(max8(levelAtLeast(governor_.khz()),floor_),top);
-    const uint8_t touch=min8(max8(levelAtLeast(config_.touchBoostKhz),floor_),top);
-    power_->setWakeTargets(submit,busOf(submit),touch,busOf(touch));
+    const uint8_t touch=min8(max8(levelAtLeast(touchBoostTargetKhz()),floor_),top);
+    power_->setWakeTargets(submit,busOf(submit),touch,busMinOf(touch));
 }
 
 /* ---- hooks -------------------------------------------------------------------------------------------------------- */
@@ -190,6 +233,12 @@ void A830Dcvs::noteSubmit()
 void A830Dcvs::noteInput()
 {
     __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
+    env_.wake(env_.context);
+}
+
+void A830Dcvs::noteKeyInput()
+{
+    __atomic_fetch_add(&keyEvents_,1u,__ATOMIC_RELEASE);
     env_.wake(env_.context);
 }
 
@@ -215,7 +264,7 @@ uint32_t A830Dcvs::boostCap(uint64_t now) const
 
 void A830Dcvs::requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz)
 {
-    if(!khz)khz=config_.touchBoostKhz;
+    if(!khz)khz=touchBoostTargetKhz();
     if(!holdMs)holdMs=config_.touchHoldMs;
     if(holdMs>5000)holdMs=5000;
     const uint64_t now=env_.nowNs(env_.context),until=now+ms(holdMs);
@@ -268,7 +317,12 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     {
         const uint32_t khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
         const uint8_t want=khz?levelAtMost(khz):0;
-        if(want!=externalCeiling_) {externalCeiling_=want;updateWakeTargets();}
+        const uint64_t period=governor_.periodNs();
+        if(want!=externalCeiling_ || period!=lastPeriodNs_) {
+            externalCeiling_=want;
+            lastPeriodNs_=period;
+            updateWakeTargets();
+        }
     }
     /* 2. The display's power (the screen rule, pagani-screenoff bit 1), then touches: boost, and the slumber pre-wake. */
     if(power_->config().screenSlumber!=A830SlumberOff) {
@@ -297,12 +351,15 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         }
         const auto period=[&] {return ms(idle_ && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs);};
         if(!haveSample_ || now-lastSample_>=period())window(now);
+        const uint8_t govLevel=idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);
         const uint8_t level=wanted(now);
-        vote(now,level,busOf(level),lastBusyPermille_);
+        const bool boostOnly=config_.governor && level>min8(govLevel,ceiling());
+        vote(now,level,busFor(level,lastBusyPermille_,idle_ && !boostOnly,boostOnly),lastBusyPermille_);
         seenSubmits_=submits;
         const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
         lookAt(lastSample_+period());
         lookAt(touchUntil_);
+        lookAt(keyUntil_);
         lookAt(__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE));
         /* A submission that still saw the GPU busy woke nobody. */
         if(idle_ && __atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits)next=now;
@@ -315,7 +372,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         governor_.pause();
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
         const uint8_t level=wanted(now);
-        power_->setTarget(level,busOf(level));
+        const bool boostOnly=config_.governor && level>min8(floor_,ceiling());
+        power_->setTarget(level,busFor(level,0u,!boostOnly,boostOnly));
     }
     /* 5. Hang watchdog every 500 ms while work is in flight. */
     if(recovery_) {
@@ -332,12 +390,21 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
 void A830Dcvs::sampleInput(uint64_t now)
 {
     const uint32_t inputs=__atomic_load_n(&inputEvents_,__ATOMIC_ACQUIRE);
-    if(inputs==inputSeen_)return;
+    const uint32_t keys=__atomic_load_n(&keyEvents_,__ATOMIC_ACQUIRE);
+    const bool gotTouch=inputs!=inputSeen_;
+    const bool gotKey=keys!=keySeen_;
+    if(!gotTouch && !gotKey)return;
     inputSeen_=inputs;
-    /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
+    keySeen_=keys;
+    /* The screen rule: inputs on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
     if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
-    touchUntil_=now+ms(config_.touchHoldMs);
-    power_->noteTouch();
+    if(gotTouch) {
+        touchUntil_=now+ms(config_.touchHoldMs);
+        power_->noteTouch();
+    }
+    if(gotKey && config_.keyBoostKhz && config_.keyHoldMs) {
+        keyUntil_=now+ms(config_.keyHoldMs);
+    }
 }
 
 uint64_t A830Dcvs::readBusy()
@@ -406,7 +473,8 @@ uint8_t A830Dcvs::wanted(uint64_t now) const
 {
     if(!config_.governor)return fixedLevel();
     uint8_t level=idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);
-    if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
+    if(now<touchUntil_)level=max8(level,levelAtLeast(touchBoostTargetKhz()));
+    if(now<keyUntil_)level=max8(level,levelAtLeast(config_.keyBoostKhz));
     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
     return min8(level,ceiling());
 }
@@ -578,6 +646,11 @@ extern "C" void adreno830_dcvs_submit(void)
 extern "C" void sm8750_gpu_input_boost(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteInput();
+}
+
+extern "C" void sm8750_gpu_key_boost(void)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteKeyInput();
 }
 
 extern "C" void adreno830_dcvs_park(void)

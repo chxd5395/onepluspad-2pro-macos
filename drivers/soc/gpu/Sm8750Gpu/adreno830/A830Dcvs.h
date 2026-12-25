@@ -42,7 +42,8 @@ struct A830DcvsConfig {
     uint32_t idleWindowMs=0;            /* the window while idle, a submission wakes the thread anyway (0: windowMs) */
     /* A submission this long after the previous one begins a burst (machdep.sm8750_gpu_busy; Android's 80 ms KGSL idle timer). */
     uint32_t burstGapMs=80;
-    uint32_t touchBoostKhz=734000,touchHoldMs=300;
+    uint32_t touchBoostKhz=660000,touchHoldMs=160;   /* L8 (SVS_L0) default for 120 Hz; adapts to 60/90/144 Hz */
+    uint32_t keyBoostKhz=443000,keyHoldMs=100;       /* L5 (LOW_SVS_L1) lightweight floor for keyboard typing */
     uint32_t statusMs=1000;             /* status rows, fault poll, memory row */
     uint32_t residencyMs=10000;         /* residency window of the DCVS row */
 };
@@ -84,7 +85,8 @@ public:
 
     /* Hooks (lock-free, interrupt-safe). */
     void noteSubmit();                  /* the GPU got jobs, from a submission or from what let earlier ones go */
-    void noteInput();                   /* touch, pen, key, trackpad: the boost and the slumber pre-wake */
+    void noteInput();                   /* touch, pen, trackpad: the boost and the slumber pre-wake */
+    void noteKeyInput();                /* keyboard keystroke: lightweight LOW_SVS floor without heavy pre-wake */
     /* A frame the display wanted by due, or else a refresh period later; since and done as in GpuRun. From the display's thread. */
     void noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
@@ -105,6 +107,10 @@ public:
     uint8_t levelAtMost(uint32_t khz) const;    /* highest level <= khz, 1 when none */
     uint32_t khz(uint8_t level) const {return level>=1 && level<=table_.count?table_.levels[level-1].khz:0;}
     uint8_t busOf(uint8_t level) const;
+    uint8_t busMinOf(uint8_t level) const;
+    uint8_t busMaxOf(uint8_t level) const;
+    uint8_t busFor(uint8_t level,uint32_t busyPermille,bool idle,bool boostOnly) const;
+    uint32_t touchBoostTargetKhz() const;
     static uint32_t abQuantize(uint32_t abKbps,uint32_t topKbps);   /* KGSL adreno_gmu_bus_ab_quantize, 4 channels */
 
     uint8_t level() const {return level_;}
@@ -160,9 +166,10 @@ private:
     /* boosts */
     uint32_t boostKhz_=0;uint64_t boostUntilNs_=0;   /* requestBoost: the floor and its end */
     uint32_t boostCapKhz_=0;uint64_t boostCapUntilNs_=0;   /* a boost's cap and its end */
-    uint64_t touchUntil_=0;
+    uint64_t touchUntil_=0,keyUntil_=0;
+    uint64_t lastPeriodNs_=0;
     /* hooks */
-    uint32_t submits_=0,seenSubmits_=0,inputEvents_=0,inputSeen_=0,parked_=0;
+    uint32_t submits_=0,seenSubmits_=0,inputEvents_=0,inputSeen_=0,keyEvents_=0,keySeen_=0,parked_=0;
     uint64_t lastSubmitNs_=0;
     uint64_t frameDone_=0;              /* noteFrame's */
     /* periodic */
@@ -191,6 +198,7 @@ struct A830DcvsBusy {
 bool adreno830_dcvs_busy(struct A830DcvsBusy *out);
 /* Input kexts (ErhaiTouch/ErhaiKeyboard): event-driven boost and slumber pre-wake, lock-free. */
 void sm8750_gpu_input_boost(void);
+void sm8750_gpu_key_boost(void);
 /* BootProgress RamoopsLog, some seconds before a timed reset (pagani-reset-after): the GPU drops to its lowest level and bus
  * so the SoC and the DRAM stacked on it cool down before the reset (a hot DRAM loses more of the log across it). Interrupt
  * safe; BootProgress carries a weak empty default. */
