@@ -80,12 +80,16 @@ bool interactiveInitEligible(const struct perfcontrol_thread_data *thread) {
            __atomic_load_n(&schedState.tgDataReady, __ATOMIC_ACQUIRE) &&
            cluster::ClusterPolicy::launchActive(thread->thread_group_data);
 }
-bool fastPeakEligible(const struct perfcontrol_thread_data *thread) {
-    if (!thread || currentPrimePolicy() != cluster::PrimePolicy::Normal) return false;
-    if (thread->perfctl_class == PERFCONTROL_CLASS_REALTIME) return true;
-    return thread->thread_group_data &&
-           __atomic_load_n(&schedState.tgDataReady, __ATOMIC_ACQUIRE) &&
-           cluster::ClusterPolicy::fastPeakEligible(thread->thread_group_data);
+uint8_t fastPeakFlags(const struct perfcontrol_thread_data *thread) {
+    if (!thread || currentPrimePolicy() != cluster::PrimePolicy::Normal) return governor::kFastPeakNone;
+    uint8_t flags = interactiveInitEligible(thread) ? governor::kFastPeakPerf : governor::kFastPeakNone;
+    if (thread->perfctl_class == PERFCONTROL_CLASS_REALTIME ||
+        (thread->thread_group_data &&
+         __atomic_load_n(&schedState.tgDataReady, __ATOMIC_ACQUIRE) &&
+         cluster::ClusterPolicy::fastPeakEligible(thread->thread_group_data))) {
+        flags |= governor::kFastPeakPerf | governor::kFastPeakPrime;
+    }
+    return flags;
 }
 cluster::PerfClass toPerfClass(int cls) {
     switch (cls) {
@@ -166,7 +170,7 @@ void tgDeinit(thread_group_data_t tg) {
 }
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                      governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait,
-                     bool interactiveInit = false, bool fastPeak = false) {
+                     bool interactiveInit = false, uint8_t fastPeak = governor::kFastPeakNone) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
@@ -221,7 +225,7 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
     auto *on = threadLoad(oncore);
     const uint64_t onWait = oncore ? oncore->scheduling_latency_at_same_basepri : 0;
     updateFrequency(event, cpu, timestamp, off, on, interactiveFloorEligible(oncore), onWait,
-                    interactiveInitEligible(oncore), fastPeakEligible(oncore));
+                    interactiveInitEligible(oncore), fastPeakFlags(oncore));
     if (off && offcore->thread_group_data &&
         (!on || !oncore->thread_group_data ||
          offcore->thread_group_data != oncore->thread_group_data)) {

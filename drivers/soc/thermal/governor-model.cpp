@@ -92,6 +92,7 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
   uint32_t level[2] = {policy == Policy::max ? 15u : 0u, policy == Policy::max ? 15u : 0u};
   governor::Tracker tracker;
   tracker.halfLife = uint64_t(governor::kPeltHalfLifeMs) * 1000 * kTicksPerUs;
+  tracker.perfPeakHoldAbs = uint64_t(governor::kPerfPeakHoldMs) * 1000 * kTicksPerUs;
   tracker.primePeakHoldAbs = uint64_t(governor::kPrimePeakHoldMs) * 1000 * kTicksPerUs;
   tracker.base = 0;
   int running[kCores];

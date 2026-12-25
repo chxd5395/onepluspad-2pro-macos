@@ -50,14 +50,25 @@ constexpr uint32_t inputBoostTargetKhz(unsigned domain)
   return domain ? kInputBoostFloorPrimeKhz : kInputBoostFloorPerfKhz;
 }
 
-// macOS Low Power Mode's ceiling on both clusters, rounded down to each domain's SCMI levels (Perf 2.4, Prime 2.2464 GHz):
-// the efficiency knee of the firmware's energy model, the same one the input boost floor above stops at.
+// macOS Low Power Mode ceilings, aligned to each cluster's measured sweet spot:
+// Perf 1.9968 GHz (OPP 8, center of 1.9-2.1 GHz sweet spot) and Prime 2.2464 GHz (OPP 5, below 2.5-2.7 GHz sweet spot).
 constexpr uint32_t kLowPowerCapKhz = 2400000;
+constexpr uint32_t kLowPowerCapPerfKhz = 1996800;
+constexpr uint32_t kLowPowerCapPrimeKhz = 2246400;
+// Default Prime ceiling: 3.8016 GHz (OPP 13, nearest SM8750 OPP to the ~3.7 GHz thermal/power sweet ceiling),
+// cutting off the 4.09/4.32 GHz extreme voltage wall while remaining overridable via kern.erhai_cpu.cap1_khz.
+constexpr uint32_t kPrimeDefaultCapKhz = 3801600;
 
-// The ceiling in force: the user's cap*_khz (0 none) and Low Power Mode's, whichever is lower.
-constexpr uint32_t effectiveCapKhz(uint32_t userCapKhz, bool lowPower)
+constexpr uint32_t lowPowerCapKhz(unsigned domain)
 {
-  return lowPower && (!userCapKhz || userCapKhz > kLowPowerCapKhz) ? kLowPowerCapKhz : userCapKhz;
+  return domain ? kLowPowerCapPrimeKhz : kLowPowerCapPerfKhz;
+}
+
+// The ceiling in force: the user's cap*_khz (0 none) and Low Power Mode's per-domain ceiling, whichever is lower.
+constexpr uint32_t effectiveCapKhz(uint32_t userCapKhz, bool lowPower, unsigned domain = 0)
+{
+  const uint32_t lpCap = lowPowerCapKhz(domain);
+  return lowPower && (!userCapKhz || userCapKhz > lpCap) ? lpCap : userCapKhz;
 }
 
 constexpr uint32_t effectiveTargetKhz(uint32_t thermalCapKhz, uint32_t utilFreqKhz, uint32_t interactiveFloorKhz)
@@ -150,26 +161,36 @@ struct CoreLoad {
   uint32_t rqFiUtil;       // single-writer (core csw): decaying per-CPU busy freq-invariant util (kUtilOne)
   uint32_t peak;           // kSlotOne units
   bool rqRunning;          // single-writer (core csw): whether a non-idle thread was running
-  uint8_t fastPeak;        // atomic: active thread bypasses the 32 ms Prime 3.072 GHz peak gate
+  uint8_t fastPeak;        // atomic bitmask: bit 0 bypasses Perf hispeed gate, bit 1 bypasses Prime hispeed gate
 };
+
+constexpr uint8_t kFastPeakNone  = 0u;
+constexpr uint8_t kFastPeakPerf  = 1u << 0;  // UI / UserInitiated / Realtime / Critical / Game / Launch on Perf
+constexpr uint8_t kFastPeakPrime = 1u << 1;  // Launch / Critical / Game / Realtime on Prime
 
 constexpr unsigned kTargetPermille = 800;       // Perf cluster: 25% headroom
 constexpr unsigned kPrimeTargetPermille = 850;  // Prime cluster: ~17.6% headroom for tighter efficiency
 constexpr unsigned kBoostPermille = 900;        // saturation jump threshold
-// Two-stage Prime peak gate: short bursts cap at 3.072 GHz (OPP 10, below the >3 GHz voltage wall)
-// until sustained heavy load persists for kPrimePeakHoldMs (32 ms), then unlock 3.32-4.32 GHz.
+// Two-stage sweet-spot peak gates aligned to measured SM8750 OPPs:
+// - Perf (domain 0): hold short non-interactive bursts in the 1.9-2.1 GHz sweet spot (1.9968 GHz, OPP 8) for 16 ms.
+// - Prime (domain 1): hold short bursts in the 2.5-2.7 GHz sweet spot (2.6496 GHz, OPP 7) for 32 ms before
+//   unlocking toward the default 3.8016 GHz ceiling (OPP 13).
 constexpr unsigned kPrimeHighWallPermille = 850;
 constexpr unsigned kPrimeClearWallPermille = 700;
+constexpr unsigned kPerfPeakHoldMs = 16;
 constexpr unsigned kPrimePeakHoldMs = 32;
-constexpr uint32_t kPrimeHispeedKhz = 3072000;
-// Perf frequency thresholds for wall-clock saturation bypass and multi-core spillover to Prime.
+constexpr uint32_t kPerfHispeedKhz = 1996800;   // Perf OPP 8 (2.00 GHz, center of 1.9-2.1 GHz sweet spot)
+constexpr uint32_t kPrimeHispeedKhz = 2649600;  // Prime OPP 7 (2.65 GHz, center of 2.5-2.7 GHz sweet spot)
+// Perf frequency thresholds for wall-clock saturation bypass and spillover onto Prime's 2.65 GHz sweet spot:
+// once Perf exceeds its 1.9-2.1 GHz sweet spot (>= 2.2272 GHz, OPP 9), sustained heavy work migrates to Prime.
 constexpr uint32_t kPerfHighOppKhz = 1996800;
-constexpr uint32_t kPerfSpillBusyKhz = 2745600;
+constexpr uint32_t kPerfSpillBusyKhz = 2227200;
 
 class Tracker {
  public:
   static constexpr unsigned kCores = 64;
   uint64_t halfLife = 0;          // timestamp units
+  uint64_t perfPeakHoldAbs = 0;   // timestamp units (0 defaults to halfLife)
   uint64_t primePeakHoldAbs = 0;  // timestamp units (0 defaults to 2 * halfLife)
   uint64_t base = 0;              // a timestamp before the first switch
   uint64_t inputBoostUntilAbs = 0;
@@ -194,7 +215,7 @@ class Tracker {
   // A switch on core `cpu` at `now`; nullptr for the idle thread. `on` had been runnable for `onWait`.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
                      uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true, uint64_t onWait = 0,
-                     bool interactiveInit = false, bool fastPeak = false)
+                     bool interactiveInit = false, uint8_t fastPeakFlags = kFastPeakNone)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
@@ -309,12 +330,12 @@ class Tracker {
       if (core.rqHighSince && (!highSince || core.rqHighSince < highSince)) highSince = core.rqHighSince;
       if (!highSince && effWall * 1000u >= kPrimeHighWallPermille * kSlotOne) highSince = now;
       __atomic_store_n(&core.highLoadSince, highSince, __ATOMIC_RELAXED);
-      __atomic_store_n(&core.fastPeak, fastPeak ? uint8_t(1) : uint8_t(0), __ATOMIC_RELAXED);
+      __atomic_store_n(&core.fastPeak, fastPeakFlags, __ATOMIC_RELAXED);
     } else {
       core.lastIdleStamp = now;
       core.rqHighSince = 0;
       __atomic_store_n(&core.highLoadSince, 0ULL, __ATOMIC_RELAXED);
-      __atomic_store_n(&core.fastPeak, uint8_t(0), __ATOMIC_RELAXED);
+      __atomic_store_n(&core.fastPeak, kFastPeakNone, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&core.slot, slot, __ATOMIC_RELAXED);
     __atomic_store_n(&core.fiSlot, fiSlot, __ATOMIC_RELAXED);
@@ -424,19 +445,23 @@ class Tracker {
       if (req > maxKhz) req = maxKhz;
     }
 
-    // Two-stage Prime peak gate: hold short bursts below the >3 GHz voltage wall (3.072 GHz, OPP 10)
-    // until heavy load sustains for primePeakHoldAbs (32 ms), an established 4.32 GHz thread resumes,
-    // or a fast-peak workload (UI_APP cold launch, Critical compositor, Game Mode, Realtime) runs.
-    if (domain != 0 && req > kPrimeHispeedKhz && maxKhz > kPrimeHispeedKhz) {
-      const uint64_t holdAbs = primePeakHoldAbs ? primePeakHoldAbs : (halfLife * 2);
+    // Two-stage sweet-spot peak gate on both clusters:
+    // - Perf (domain 0): hold short non-interactive bursts at 1.9968 GHz (OPP 8) until 16 ms sustained load.
+    // - Prime (domain 1): hold short bursts at 2.6496 GHz (OPP 7) until 32 ms sustained load.
+    // Established peak threads (fi >= 90%) and cluster-appropriate fast-peak workloads bypass the gate.
+    const uint32_t hispeedKhz = domain ? kPrimeHispeedKhz : kPerfHispeedKhz;
+    if (req > hispeedKhz && maxKhz > hispeedKhz) {
+      const uint64_t holdAbs = domain ? (primePeakHoldAbs ? primePeakHoldAbs : (halfLife * 2))
+                                      : (perfPeakHoldAbs ? perfPeakHoldAbs : halfLife);
       const uint64_t sinceHigh = __atomic_load_n(&core.highLoadSince, __ATOMIC_RELAXED);
       const bool sustainedCsw = running && sinceHigh && now >= sinceHigh && (now - sinceHigh) >= holdAbs;
       const bool sustainedRun =
           running && wall * 1000u >= kPrimeHighWallPermille * kSlotOne &&
           now >= wStamp && (now - wStamp) >= (holdAbs + halfLife);
       const bool establishedPeak = running && fi * 1000u >= kBoostPermille * kSlotOne;
-      const bool fastTrack = running && __atomic_load_n(&core.fastPeak, __ATOMIC_RELAXED) != 0;
-      if (!sustainedCsw && !sustainedRun && !establishedPeak && !fastTrack) req = kPrimeHispeedKhz;
+      const uint8_t fastMask = domain ? kFastPeakPrime : kFastPeakPerf;
+      const bool fastTrack = running && (__atomic_load_n(&core.fastPeak, __ATOMIC_RELAXED) & fastMask) != 0;
+      if (!sustainedCsw && !sustainedRun && !establishedPeak && !fastTrack) req = hispeedKhz;
     }
     return req;
   }

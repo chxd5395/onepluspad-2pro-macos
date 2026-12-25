@@ -48,7 +48,7 @@ constexpr bool shouldPollXo(uint64_t tickNum) { return (tickNum % kXoPollTicks) 
 constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) == 0; }
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
-int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
+int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = int(governor::kPrimeDefaultCapKhz), allClusters = 0;
 bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
@@ -442,7 +442,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     const int rawMode = __atomic_load_n(&cpuMode, __ATOMIC_RELAXED);
     const int effectiveMode = (rawMode == 2 && !fastSwitchReady) ? 0 : rawMode;
     const unsigned cap = governor::effectiveCapKhz(__atomic_load_n(d ? &cap1 : &cap0, __ATOMIC_RELAXED),
-                                                   __atomic_load_n(&lowPower, __ATOMIC_RELAXED));
+                                                   __atomic_load_n(&lowPower, __ATOMIC_RELAXED), d);
     const unsigned fixed = __atomic_load_n(d ? &fixed1 : &fixed0, __ATOMIC_RELAXED);
 
     unsigned ceiling = dom.count - 1;
@@ -727,8 +727,13 @@ bool Sm8750Thermal::prepareHardware() {
         zones.setMaxState(d, domains[d].count - 1);
         const uint32_t initKhz = saved[d] >= 0 ? domains[d].levels[saved[d]].khz : schedState.maxKhz[d];
         setFrequency(d, initKhz);
+        const uint32_t initCap = governor::effectiveCapKhz(
+            __atomic_load_n(d ? &cap1 : &cap0, __ATOMIC_RELAXED),
+            __atomic_load_n(&lowPower, __ATOMIC_RELAXED), d);
+        const uint32_t initMaxLevel =
+            initCap ? uint32_t(scmi::fastestAtMost(domains[d], initCap)) : uint32_t(domains[d].count - 1);
         __atomic_store_n(&schedState.sched[d].nextLevel, saved[d] >= 0 ? uint32_t(saved[d]) : 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(domains[d].count - 1), __ATOMIC_RELEASE);
+        __atomic_store_n(&schedState.sched[d].maxLevel, initMaxLevel, __ATOMIC_RELEASE);
         const uint32_t rlUs = governor::rateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
         nanoseconds_to_absolutetime(uint64_t(rlUs) * 1000ULL, &schedState.sched[d].rateLimitAbs);
         char name[48];
@@ -750,6 +755,7 @@ bool Sm8750Thermal::prepareHardware() {
         tracker = {};  // Packed per-core stamps are relative to this registration.
         clusterPolicy.reset();
         nanoseconds_to_absolutetime(uint64_t(governor::kPeltHalfLifeMs) * NSEC_PER_MSEC, &tracker.halfLife);
+        nanoseconds_to_absolutetime(uint64_t(governor::kPerfPeakHoldMs) * NSEC_PER_MSEC, &tracker.perfPeakHoldAbs);
         nanoseconds_to_absolutetime(uint64_t(governor::kPrimePeakHoldMs) * NSEC_PER_MSEC, &tracker.primePeakHoldAbs);
         nanoseconds_to_absolutetime(NSEC_PER_MSEC, &schedState.ticksPerMs);
         tracker.base = mach_absolute_time();
@@ -781,7 +787,8 @@ IOReturn Sm8750Thermal::callPlatformFunction(const OSSymbol *functionName, bool 
     if (mode > 2) return kIOReturnBadArgument;
     const bool on = mode == 1;
     if (__atomic_exchange_n(&lowPower, on, __ATOMIC_RELAXED) != on) {
-        if (on) IOLog("Sm8750Thermal: Low Power Mode on: CPU ceiling %u kHz, or cap*_khz if lower\n", governor::kLowPowerCapKhz);
+        if (on) IOLog("Sm8750Thermal: Low Power Mode on: CPU ceilings %u / %u kHz, or cap*_khz if lower\n",
+                      governor::kLowPowerCapPerfKhz, governor::kLowPowerCapPrimeKhz);
         else IOLog("Sm8750Thermal: Low Power Mode off: CPU ceiling cap*_khz\n");
     }
     const auto policy = cluster::primePolicyFor(

@@ -443,18 +443,24 @@ void testMultiThreadContinuityAndSubordinateInteractiveFloor()
 void testLowPowerCap()
 {
     using governor::effectiveCapKhz;
-    using governor::kLowPowerCapKhz;
-    CHECK(effectiveCapKhz(0, true) == kLowPowerCapKhz);
-    CHECK(effectiveCapKhz(3072000, true) == kLowPowerCapKhz);
-    CHECK(effectiveCapKhz(1785600, true) == 1785600u);
-    CHECK(effectiveCapKhz(0, false) == 0u);
-    CHECK(effectiveCapKhz(3072000, false) == 3072000u);
+    using governor::kLowPowerCapPerfKhz;
+    using governor::kLowPowerCapPrimeKhz;
+    using governor::kPrimeDefaultCapKhz;
+    CHECK(effectiveCapKhz(0, true, 0) == kLowPowerCapPerfKhz);
+    CHECK(effectiveCapKhz(3072000, true, 0) == kLowPowerCapPerfKhz);
+    CHECK(effectiveCapKhz(1785600, true, 0) == 1785600u);
+    CHECK(effectiveCapKhz(kPrimeDefaultCapKhz, true, 1) == kLowPowerCapPrimeKhz);
+    CHECK(effectiveCapKhz(kPrimeDefaultCapKhz, false, 1) == kPrimeDefaultCapKhz);
+    CHECK(effectiveCapKhz(0, false, 0) == 0u);
+    CHECK(effectiveCapKhz(3072000, false, 0) == 3072000u);
 
     const scmi::Domain perf = makeDomain(kPerfOpps), prime = makeDomain(kPrimeOpps);
-    const unsigned perfCap = scmi::fastestAtMost(perf, effectiveCapKhz(0, true));
-    const unsigned primeCap = scmi::fastestAtMost(prime, effectiveCapKhz(0, true));
-    CHECK(perf.levels[perfCap].khz == 2400000u && prime.levels[primeCap].khz == 2246400u);
-    CHECK(scmi::fastestAtMost(prime, effectiveCapKhz(1785600, true)) == 3u);
+    const unsigned perfCap = scmi::fastestAtMost(perf, effectiveCapKhz(0, true, 0));
+    const unsigned primeCap = scmi::fastestAtMost(prime, effectiveCapKhz(kPrimeDefaultCapKhz, true, 1));
+    const unsigned primeDefault = scmi::fastestAtMost(prime, effectiveCapKhz(kPrimeDefaultCapKhz, false, 1));
+    CHECK(perf.levels[perfCap].khz == 1996800u && prime.levels[primeCap].khz == 2246400u);
+    CHECK(prime.levels[primeDefault].khz == 3801600u);  // OPP 13, nearest hardware OPP to 3.7 GHz
+    CHECK(scmi::fastestAtMost(prime, effectiveCapKhz(1785600, true, 1)) == 3u);
 
     constexpr uint64_t kUs = 192ULL;
     governor::Tracker tr;
@@ -465,9 +471,11 @@ void testLowPowerCap()
     now += 200000ULL * kUs;
     CHECK(tr.liveKhz(6, now, kPrimeOpps[0], kPrimeOpps[15]) == kPrimeOpps[15]);
     CHECK(tr.domainDemandKhz(1ULL << 6, now, kPrimeOpps[0], kPrimeOpps[15], prime.levels[primeCap].khz, 1) == 2246400u);
+    CHECK(tr.domainDemandKhz(1ULL << 6, now, kPrimeOpps[0], kPrimeOpps[15], prime.levels[primeDefault].khz, 1) ==
+          3801600u);
 
     tr.boostInput(now, 120000ULL * kUs);
-    // Input boost applies to Perf only (1.9968 GHz <= 2.4 GHz LPM cap); Prime input boost is 0.
+    // Input boost applies to Perf only (1.9968 GHz == Perf LPM cap, center of 1.9-2.1 GHz sweet spot).
     CHECK(tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], perf.levels[perfCap].khz, 0) ==
           governor::kInputBoostFloorPerfKhz);
     CHECK(governor::inputBoostTargetKhz(1) == 0u);
@@ -488,21 +496,32 @@ void testDualClusterDvfsAndPrimePeakGate()
 
     governor::Tracker tr;
     tr.halfLife = uint64_t(governor::kPeltHalfLifeMs) * 1000ULL * kUs;
+    tr.perfPeakHoldAbs = uint64_t(governor::kPerfPeakHoldMs) * 1000ULL * kUs;
     tr.primePeakHoldAbs = uint64_t(governor::kPrimePeakHoldMs) * 1000ULL * kUs;
     tr.base = 0;
 
     // 1. Newly seen thread starts at 25% util for NONUI/background, 50% for interactive/UI/launch bursts.
     governor::ThreadLoad freshBg{}, freshUi{};
     uint64_t now = 10000ULL * kUs;
-    tr.contextSwitch(0, now, nullptr, &freshBg, kPerfOpps[0], kPerfOpps[15], true, 0, false, false);
+    tr.contextSwitch(0, now, nullptr, &freshBg, kPerfOpps[0], kPerfOpps[15], true, 0, false, governor::kFastPeakNone);
     CHECK(freshBg.util == governor::kInitUtil && freshBg.fiUtil == governor::kInitUtil);
     const uint32_t freshReq = tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], 0, 0);
     CHECK(perf.levels[scmi::slowestAtLeast(perf, freshReq)].khz <= 1363200u);
 
-    tr.contextSwitch(1, now, nullptr, &freshUi, kPerfOpps[8], kPerfOpps[15], true, 0, true, false);
+    tr.contextSwitch(1, now, nullptr, &freshUi, kPerfOpps[8], kPerfOpps[15], true, 0, true, governor::kFastPeakPerf);
     CHECK(freshUi.util == governor::kInitUtilInteractive && freshUi.fiUtil == governor::kInitUtilInteractive);
     const uint32_t uiReq = tr.domainDemandKhz(1ULL << 1, now, kPerfOpps[8], kPerfOpps[15], 0, 0);
     CHECK(perf.levels[scmi::slowestAtLeast(perf, uiReq)].khz >= 2227200u);
+
+    // 1b. Two-stage Perf sweet-spot gate: short non-interactive burst (< 16 ms) stays in 1.9-2.1 GHz sweet spot
+    //     (1.9968 GHz, OPP 8), while sustained heavy load (>= 16 ms) unlocks 3.5328 GHz.
+    uint64_t tPerf = 120000ULL * kUs;
+    governor::ThreadLoad perfBurst{tPerf, governor::kUtilOne * 92 / 100, governor::kUtilOne * 55 / 100, 0, 0};
+    tr.contextSwitch(2, tPerf, nullptr, &perfBurst, kPerfOpps[8], kPerfOpps[15], true, 0, false,
+                     governor::kFastPeakNone);
+    CHECK(tr.liveKhz(2, tPerf + 10000ULL * kUs, kPerfOpps[8], kPerfOpps[15], 0) == governor::kPerfHispeedKhz);
+    CHECK(tr.liveKhz(2, tPerf + 16000ULL * kUs, kPerfOpps[8], kPerfOpps[15], 0) == kPerfOpps[15]);
+    CHECK(perf.levels[scmi::slowestAtLeast(perf, governor::kPerfHispeedKhz)].khz == 1996800u);
 
     // 2. Interactive burst floor applies to Perf (domain 0) ONLY, never to Prime (domain 1).
     governor::ThreadLoad a{100ULL * kUs, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
@@ -518,42 +537,46 @@ void testDualClusterDvfsAndPrimePeakGate()
     // 3. Prime uses tighter 85% targetPermille than Perf's 80% targetPermille.
     const uint64_t tMid = tp + 1000ULL * kUs;
     governor::ThreadLoad mid{tMid, governor::kUtilOne / 2, governor::kUtilOne / 2, 0, 0};
-    tr.contextSwitch(6, tMid, nullptr, &mid, kPrimeOpps[6], kPrimeOpps[15]);
+    tr.contextSwitch(6, tMid, nullptr, &mid, kPrimeOpps[6], kPrimeOpps[15], true, 0, false,
+                     governor::kFastPeakPerf | governor::kFastPeakPrime);
     const uint32_t primeMid = tr.liveKhz(6, tMid, kPrimeOpps[6], kPrimeOpps[15], 1);
     const uint32_t perfEquiv = tr.liveKhz(6, tMid, kPrimeOpps[6], kPrimeOpps[15], 0);
     CHECK(primeMid < perfEquiv);
 
-    // 4. Two-stage Prime peak gate: short heavy burst (< 32 ms) caps at 3.072 GHz (OPP 10);
-    //    sustained heavy load (>= 32 ms) unlocks 4.32 GHz (OPP 15).
+    // 4. Two-stage Prime sweet-spot gate: short heavy burst (< 32 ms) caps in the 2.5-2.7 GHz sweet spot
+    //    (2.6496 GHz, OPP 7); sustained heavy load (>= 32 ms) unlocks up to ceiling (default 3.8016 GHz).
     uint64_t tb = 900000ULL * kUs;
-    governor::ThreadLoad burst{tb, governor::kUtilOne * 95 / 100, governor::kUtilOne * 70 / 100, 0, 0};
-    tr.contextSwitch(7, tb, nullptr, &burst, kPrimeOpps[10], kPrimeOpps[15]);
-    CHECK(tr.liveKhz(7, tb + 10000ULL * kUs, kPrimeOpps[10], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
-    CHECK(tr.liveKhz(7, tb + 31000ULL * kUs, kPrimeOpps[10], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
-    CHECK(tr.liveKhz(7, tb + 32000ULL * kUs, kPrimeOpps[10], kPrimeOpps[15], 1) == kPrimeOpps[15]);
-    // Entering idle resets the gate immediately so the next short burst starts below 3.072 GHz again.
-    tr.contextSwitch(7, tb + 33000ULL * kUs, &burst, nullptr, kPrimeOpps[15], kPrimeOpps[15]);
+    governor::ThreadLoad burst{tb, governor::kUtilOne * 95 / 100, governor::kUtilOne * 60 / 100, 0, 0};
+    tr.contextSwitch(7, tb, nullptr, &burst, kPrimeOpps[7], kPrimeOpps[15]);
+    CHECK(tr.liveKhz(7, tb + 10000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
+    CHECK(tr.liveKhz(7, tb + 31000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
+    CHECK(tr.liveKhz(7, tb + 32000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15], 1) == kPrimeOpps[15]);
+    CHECK(tr.domainDemandKhz(1ULL << 7, tb + 32000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15],
+                             governor::kPrimeDefaultCapKhz, 1) == 3801600u);
+    // Entering idle resets the gate immediately so the next short burst starts in the 2.65 GHz sweet spot again.
+    tr.contextSwitch(7, tb + 33000ULL * kUs, &burst, nullptr, kPrimeOpps[13], kPrimeOpps[15]);
     CHECK(tr.cores[7].highLoadSince == 0ULL);
     governor::ThreadLoad short2{tb + 40000ULL * kUs, governor::kUtilOne * 95 / 100, governor::kUtilOne * 60 / 100, 0, 0};
-    tr.contextSwitch(7, tb + 40000ULL * kUs, nullptr, &short2, kPrimeOpps[10], kPrimeOpps[15]);
-    CHECK(tr.liveKhz(7, tb + 45000ULL * kUs, kPrimeOpps[10], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
-    CHECK(prime.levels[scmi::slowestAtLeast(prime, governor::kPrimeHispeedKhz)].khz == 3072000u);
+    tr.contextSwitch(7, tb + 40000ULL * kUs, nullptr, &short2, kPrimeOpps[7], kPrimeOpps[15]);
+    CHECK(tr.liveKhz(7, tb + 45000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
+    CHECK(prime.levels[scmi::slowestAtLeast(prime, governor::kPrimeHispeedKhz)].khz == 2649600u);
 
-    // 5. Fast-peak track (UI_APP cold launch, Critical compositor, Game Mode, Realtime) unlocks 4.32 GHz
+    // 5. Fast-peak track (UI_APP cold launch, Critical compositor, Game Mode, Realtime) unlocks ceiling
     //    immediately without waiting 32 ms, while releasing idle clears fastPeak cleanly.
     governor::ThreadLoad launch{tb + 50000ULL * kUs, governor::kUtilOne * 92 / 100, governor::kUtilOne * 60 / 100, 0, 0};
-    tr.contextSwitch(7, tb + 50000ULL * kUs, nullptr, &launch, kPrimeOpps[10], kPrimeOpps[15], true, 0, true, true);
-    CHECK(tr.liveKhz(7, tb + 52000ULL * kUs, kPrimeOpps[10], kPrimeOpps[15], 1) == kPrimeOpps[15]);
+    tr.contextSwitch(7, tb + 50000ULL * kUs, nullptr, &launch, kPrimeOpps[7], kPrimeOpps[15], true, 0, true,
+                     governor::kFastPeakPerf | governor::kFastPeakPrime);
+    CHECK(tr.liveKhz(7, tb + 52000ULL * kUs, kPrimeOpps[7], kPrimeOpps[15], 1) == kPrimeOpps[15]);
     // Prime saturation check: core 7 alone is busy while core 6 is idle -> not saturated;
     // once both Prime cores (6 and 7) are running heavy -> saturated.
     const uint64_t primeMask = (1ULL << 6) | (1ULL << 7);
-    tr.contextSwitch(6, tb + 51000ULL * kUs, nullptr, nullptr, kPrimeOpps[10], kPrimeOpps[15]);
+    tr.contextSwitch(6, tb + 51000ULL * kUs, nullptr, nullptr, kPrimeOpps[7], kPrimeOpps[15]);
     CHECK(!tr.domainAllCoresBusy(primeMask, tb + 52000ULL * kUs));
     governor::ThreadLoad busy6{tb + 52000ULL * kUs, governor::kUtilOne * 90 / 100, governor::kUtilOne * 90 / 100, 0, 0};
-    tr.contextSwitch(6, tb + 52000ULL * kUs, nullptr, &busy6, kPrimeOpps[10], kPrimeOpps[15]);
+    tr.contextSwitch(6, tb + 52000ULL * kUs, nullptr, &busy6, kPrimeOpps[7], kPrimeOpps[15]);
     CHECK(tr.domainAllCoresBusy(primeMask, tb + 52500ULL * kUs));
-    tr.contextSwitch(7, tb + 53000ULL * kUs, &launch, nullptr, kPrimeOpps[15], kPrimeOpps[15]);
-    CHECK(tr.cores[7].fastPeak == 0u && !tr.domainAllCoresBusy(primeMask, tb + 53000ULL * kUs));
+    tr.contextSwitch(7, tb + 53000ULL * kUs, &launch, nullptr, kPrimeOpps[13], kPrimeOpps[15]);
+    CHECK(tr.cores[7].fastPeak == governor::kFastPeakNone && !tr.domainAllCoresBusy(primeMask, tb + 53000ULL * kUs));
 }
 
 void testClusterPolicyStateMachine()

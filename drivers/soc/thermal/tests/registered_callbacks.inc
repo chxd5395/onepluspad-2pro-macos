@@ -211,6 +211,7 @@ struct Sm8750Thermal : IOService {
         schedState.ticksPerMs = 1000ULL;
         clusterPolicy.reset();
         tracker.halfLife = uint64_t(governor::kPeltHalfLifeMs) * 1000ULL;
+        tracker.perfPeakHoldAbs = uint64_t(governor::kPerfPeakHoldMs) * 1000ULL;
         tracker.primePeakHoldAbs = uint64_t(governor::kPrimePeakHoldMs) * 1000ULL;
         tracker.base = mach_absolute_time();
         return true;
@@ -632,7 +633,8 @@ void testThreadGroupDynamicPlacement()
     perfcontrol_thread_data coldT{PERFCONTROL_CLASS_UI, &coldMain, 0, &tgCold.machineData};
     schedState.coreDomain[6] = 1;
     installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &idleT, &coldT, nullptr, nullptr);
-    CHECK(coldMain.util == governor::kInitUtilInteractive && tracker.cores[6].fastPeak == 1u);
+    CHECK(coldMain.util == governor::kInitUtilInteractive &&
+          tracker.cores[6].fastPeak == (governor::kFastPeakPerf | governor::kFastPeakPrime));
     // After 250 ms launch window with idle load, cold-launched app clears launch flag and returns to Perf.
     coldMain.util = governor::kUtilOne / 16;
     coldMain.fiUtil = governor::kUtilOne / 16;
