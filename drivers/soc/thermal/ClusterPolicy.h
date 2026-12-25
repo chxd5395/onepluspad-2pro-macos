@@ -99,6 +99,7 @@ constexpr uint8_t kClsUiApp       = 1u << 3;  // THREAD_GROUP_FLAGS_UI_APP / APP
 constexpr uint8_t kClsSystem      = 1u << 4;  // THREAD_GROUP_SYSTEM
 constexpr uint8_t kClsStaticPin   = 1u << 5;  // pinned by static tgId (preserved across flags_update)
 constexpr uint8_t kClsInitialized = 1u << 6;  // initialized by onInit
+constexpr uint8_t kClsLaunch      = 1u << 7;  // short UI_APP / GAME_MODE cold-launch burst window (250 ms)
 
 constexpr uint8_t kRecSmp = 0u;
 constexpr uint8_t kRecE   = 1u;
@@ -107,6 +108,11 @@ constexpr uint8_t kRecP   = 2u;
 // Maximum single-step accumulation for up-migration hysteresis so waking from a long sleep
 // starts a fresh promotion dwell instead of counting sleep time as continuous busy time.
 constexpr uint32_t kMaxUpStepMs = 32u;
+// Cold-launch burst window for newly created / foreground-promoted UI_APP or GAME_MODE groups.
+constexpr uint32_t kLaunchWindowMs = 250u;
+// Wall-clock saturation bypass thresholds when Perf is already at >= input-boost OPP (1.997 GHz).
+constexpr uint32_t kWallBypassBusySlot = 850u;
+constexpr uint32_t kWallBypassInputSlot = 750u;
 
 // Thresholds in kSlotOne (0..1024) units and dwell times in ms.
 struct Thresholds {
@@ -176,41 +182,65 @@ constexpr uint32_t decayUtil16ms(uint32_t util, uint32_t dtMs)
   return base - ((base * rem) >> 5);
 }
 
+constexpr bool isInteractiveClass(PerfClass perfClass)
+{
+  return perfClass == PerfClass::Realtime || perfClass == PerfClass::AboveUi ||
+         perfClass == PerfClass::Ui || perfClass == PerfClass::UserInitiated;
+}
+
 constexpr Thresholds thresholdsFor(uint8_t cls, PerfClass perfClass, uint32_t nextUtil,
-                                   uint64_t schedLatencyUs, bool perfClusterBusy, PrimePolicy policy)
+                                   uint64_t schedLatencyUs, bool perfAtHighOpp, bool perfClusterBusy,
+                                   bool inputActive, PrimePolicy policy)
 {
   const bool isCritical = (cls & kClsCritical) != 0;
+  const bool isRealtime = perfClass == PerfClass::Realtime;
   if (policy == PrimePolicy::LowPower) {
-    if (isCritical) {
-      // Under Low Power Mode / Serious thermal, only a severely stalled compositor may touch Prime
-      // (still bounded by the Low Power / thermal frequency cap).
-      return {750u, 16u, 500u, 20u, (nextUtil >= 750u && schedLatencyUs >= 4000u), false};
+    if (isCritical || isRealtime) {
+      // Under Low Power Mode / Serious thermal, only a severely stalled compositor or realtime
+      // audio/render thread may touch Prime (still bounded by the Low Power / thermal cap).
+      return {750u, 16u, 500u, 20u, (schedLatencyUs >= 4000u && (isRealtime || nextUtil >= 750u)), false};
     }
     return {1025u, 255u, 1025u, 0u, false, true};
   }
 
-  if (policy == PrimePolicy::ThermalTrim && !isCritical) {
+  if (policy == PrimePolicy::ThermalTrim && !isCritical && !isRealtime) {
     return {900u, 40u, 650u, 20u, false, false};
   }
 
   if (cls & kClsGame) {
-    return {450u, 8u, 250u, 64u, false, false};
+    return {450u, 8u, 250u, 64u, schedLatencyUs >= 1500u && nextUtil >= 300u, false};
   }
 
-  if (isCritical || perfClass == PerfClass::Realtime || perfClass == PerfClass::AboveUi ||
-      perfClass == PerfClass::Ui) {
-    const bool urgent = isCritical && schedLatencyUs >= 2000u && nextUtil >= 250u;
-    return {550u, 10u, 300u, 48u, urgent, false};
+  // Realtime (CoreAudio, stylus/video deadlines) and Critical (WindowServer 120/144 Hz compositor):
+  // protect against >= 1.5 ms scheduling stalls immediately without pinning idle work on Prime.
+  if (isRealtime) {
+    return {550u, 8u, 300u, 48u, schedLatencyUs >= 1500u, false};
+  }
+
+  if (isCritical || perfClass == PerfClass::AboveUi || perfClass == PerfClass::Ui) {
+    const bool urgent = isCritical && schedLatencyUs >= 1500u && nextUtil >= 250u;
+    const uint32_t hold = isCritical ? 8u : (inputActive ? 8u : 10u);
+    return {550u, hold, 300u, 48u, urgent, false};
   }
 
   if ((cls & kClsSystem) || perfClass == PerfClass::Kernel) {
-    return {820u, 24u, 500u, 40u, false, false};
+    const bool kernelSpill = perfClusterBusy && schedLatencyUs >= 3000u && nextUtil >= 700u;
+    return {820u, 24u, 500u, 40u, kernelSpill, false};
   }
 
-  // Application / UserInitiated / NonUi default workload.
-  // Spill quickly onto Prime when all 6 Perf cores are saturated and threads are queuing >= 2 ms.
-  const bool spill = perfClusterBusy && schedLatencyUs >= 2000u && nextUtil >= 550u;
-  return {spill ? 550u : 720u, spill ? 8u : 16u, 450u, 48u, false, false};
+  // Application / UserInitiated / NonUi workload:
+  // - Immediate spill when all 6 Perf cores are saturated and queuing >= 3 ms (e.g. make -j8).
+  // - Fast spill (6 ms) when Perf is already at high OPP (>= 1.997 GHz) and queuing >= 1.5 ms.
+  // - Faster interactive burst (8 ms) for foreground UI/UserInitiated during an active input gesture.
+  if (perfClusterBusy && schedLatencyUs >= 3000u && nextUtil >= 550u) {
+    return {550u, 6u, 450u, 48u, true, false};
+  }
+  if (perfAtHighOpp && schedLatencyUs >= 1500u && nextUtil >= 550u) {
+    return {550u, 6u, 450u, 48u, false, false};
+  }
+  const bool warmInteractiveBurst =
+      inputActive && ((cls & kClsUiApp) || perfClass == PerfClass::UserInitiated);
+  return {warmInteractiveBurst ? 650u : 720u, warmInteractiveBurst ? 8u : 16u, 450u, 48u, false, false};
 }
 
 }  // namespace detail
@@ -219,26 +249,63 @@ class ClusterPolicy {
  public:
   uint64_t upMigrations = 0;
   uint64_t downMigrations = 0;
+  uint64_t launchBoosts = 0;
 
   void reset()
   {
     __atomic_store_n(&upMigrations, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&downMigrations, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&launchBoosts, 0ULL, __ATOMIC_RELAXED);
+  }
+
+  // Returns true when `tgData` belongs to a group that should bypass the 32 ms Prime peak gate
+  // (active UI_APP/GAME_MODE cold launch, Critical compositor, or Game Mode).
+  static bool fastPeakEligible(const void *tgData)
+  {
+    if (!tgData) return false;
+    const uint64_t cur = __atomic_load_n(static_cast<const uint64_t *>(tgData), __ATOMIC_RELAXED);
+    const uint8_t cls = detail::unpackCls(cur);
+    return (cls & detail::kClsInitialized) != 0 &&
+           (cls & (detail::kClsLaunch | detail::kClsCritical | detail::kClsGame)) != 0;
+  }
+
+  // Returns true while `tgData` is inside its 250 ms cold-launch window.
+  static bool launchActive(const void *tgData)
+  {
+    if (!tgData) return false;
+    const uint64_t cur = __atomic_load_n(static_cast<const uint64_t *>(tgData), __ATOMIC_RELAXED);
+    const uint8_t cls = detail::unpackCls(cur);
+    return (cls & detail::kClsInitialized) != 0 && (cls & detail::kClsLaunch) != 0;
   }
 
   // Called from sched_perfcontrol thread_group_init (including thread_group_resync(TRUE)).
-  // Starts every group on CLUSTER_TYPE_E (6x Perf) so Prime stays in Cluster Power Collapse until needed.
-  Recommendation onInit(void *tgData, uint64_t tgId, uint32_t tgFlags, uint32_t tgSize, uint64_t nowMs)
+  // Starts normal groups on CLUSTER_TYPE_E (6x Perf); newly spawned UI_APP or GAME_MODE groups
+  // under Normal policy start immediately on CLUSTER_TYPE_P with a 250 ms launch burst window.
+  Recommendation onInit(void *tgData, uint64_t tgId, uint32_t tgFlags, uint32_t tgSize, uint64_t nowMs,
+                        PrimePolicy policy = PrimePolicy::Normal, bool allowLaunchBoost = false)
   {
     if (!tgData || tgSize < sizeof(uint64_t)) return Recommendation::None;
-    const uint8_t cls = detail::classifyFlags(tgFlags, detail::isStaticPinnedTgId(tgId), tgId == kTgIdSystem);
+    uint8_t cls = detail::classifyFlags(tgFlags, detail::isStaticPinnedTgId(tgId), tgId == kTgIdSystem);
+    const bool startOnPrime =
+        allowLaunchBoost && policy == PrimePolicy::Normal && !(cls & detail::kClsPinnedE) &&
+        ((tgFlags & (kTgFlagUiApp | kTgFlagGameMode)) != 0);
+    if (startOnPrime) {
+      cls |= detail::kClsLaunch;
+      const uint64_t word = detail::pack(nowMs, 0u, 0u, cls, detail::kRecP);
+      __atomic_store_n(static_cast<uint64_t *>(tgData), word, __ATOMIC_RELEASE);
+      __atomic_fetch_add(&launchBoosts, 1ULL, __ATOMIC_RELAXED);
+      return Recommendation::P;
+    }
     const uint64_t word = detail::pack(nowMs, 0u, 0u, cls, detail::kRecE);
     __atomic_store_n(static_cast<uint64_t *>(tgData), word, __ATOMIC_RELEASE);
     return Recommendation::E;
   }
 
   // Called from sched_perfcontrol thread_group_flags_update.
-  Recommendation onFlagsUpdate(void *tgData, uint32_t tgFlags, uint32_t tgSize, uint64_t nowMs)
+  // Promotes newly foregrounded UI_APP / GAME_MODE groups immediately on Normal policy,
+  // and immediately demotes groups marked EFFICIENT / BEST_EFFORT back to Perf.
+  Recommendation onFlagsUpdate(void *tgData, uint32_t tgFlags, uint32_t tgSize, uint64_t nowMs,
+                               PrimePolicy policy = PrimePolicy::Normal)
   {
     if (!tgData || tgSize < sizeof(uint64_t)) return Recommendation::None;
     auto *slot = static_cast<uint64_t *>(tgData);
@@ -246,18 +313,46 @@ class ClusterPolicy {
     for (unsigned attempt = 0; attempt < 8; ++attempt) {
       const uint8_t oldCls = detail::unpackCls(cur);
       if (!(oldCls & detail::kClsInitialized)) return Recommendation::None;
-      const uint8_t newCls = detail::classifyFlags(
+      uint8_t newCls = detail::classifyFlags(
           tgFlags, (oldCls & detail::kClsStaticPin) != 0, (oldCls & detail::kClsSystem) != 0);
       const uint8_t oldRec = detail::unpackRec(cur);
-      const bool mustDemote = (newCls & detail::kClsPinnedE) != 0 && oldRec == detail::kRecP;
-      const uint8_t newRec = mustDemote ? detail::kRecE : oldRec;
-      const uint32_t hold = mustDemote ? 0u : detail::unpackHold(cur);
-      const uint64_t next = detail::pack(nowMs, detail::unpackUtil(cur), hold, newCls, newRec);
-      if (__atomic_compare_exchange_n(slot, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        if (mustDemote) {
-          __atomic_fetch_add(&downMigrations, 1ULL, __ATOMIC_RELAXED);
-          return Recommendation::E;
+      const bool pinned = (newCls & detail::kClsPinnedE) != 0;
+      const bool gainedLaunchFlag =
+          !pinned && policy == PrimePolicy::Normal &&
+          (((tgFlags & kTgFlagUiApp) && !(oldCls & detail::kClsUiApp)) ||
+           ((tgFlags & kTgFlagGameMode) && !(oldCls & detail::kClsGame)));
+
+      if (pinned) {
+        const bool mustDemote = oldRec == detail::kRecP;
+        const uint64_t next = detail::pack(nowMs, detail::unpackUtil(cur), 0u, newCls, detail::kRecE);
+        if (__atomic_compare_exchange_n(slot, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+          if (mustDemote) {
+            __atomic_fetch_add(&downMigrations, 1ULL, __ATOMIC_RELAXED);
+            return Recommendation::E;
+          }
+          return Recommendation::None;
         }
+        continue;
+      }
+
+      if (gainedLaunchFlag) {
+        newCls |= detail::kClsLaunch;
+        const bool promote = oldRec != detail::kRecP;
+        const uint64_t next = detail::pack(nowMs, detail::unpackUtil(cur), 0u, newCls, detail::kRecP);
+        if (__atomic_compare_exchange_n(slot, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+          __atomic_fetch_add(&launchBoosts, 1ULL, __ATOMIC_RELAXED);
+          if (promote) {
+            __atomic_fetch_add(&upMigrations, 1ULL, __ATOMIC_RELAXED);
+            return Recommendation::P;
+          }
+          return Recommendation::None;
+        }
+        continue;
+      }
+
+      if (oldCls & detail::kClsLaunch) newCls |= detail::kClsLaunch;
+      const uint64_t next = detail::pack(nowMs, detail::unpackUtil(cur), detail::unpackHold(cur), newCls, oldRec);
+      if (__atomic_compare_exchange_n(slot, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return Recommendation::None;
       }
     }
@@ -277,16 +372,19 @@ class ClusterPolicy {
   // Lock-free: safe to invoke from splsched csw and QUANTUM_EXPIRY callouts.
   Recommendation evaluate(void *tgData, PerfClass perfClass, uint32_t threadFiSlot,
                           uint64_t schedLatencyUs, bool perfClusterBusy, bool allowBgUtilP,
-                          uint64_t nowMs, PrimePolicy policy)
+                          uint64_t nowMs, PrimePolicy policy, uint32_t threadWallSlot = 0,
+                          bool perfAtHighOpp = false, bool inputActive = false)
   {
     if (!tgData || perfClass == PerfClass::Idle) return Recommendation::None;
     const bool isLowQos = (perfClass == PerfClass::Background || perfClass == PerfClass::Utility);
     if (threadFiSlot > detail::kUtilMax) threadFiSlot = detail::kUtilMax;
+    if (threadWallSlot > detail::kUtilMax) threadWallSlot = detail::kUtilMax;
+    if (perfClusterBusy) perfAtHighOpp = true;
 
     auto *slot = static_cast<uint64_t *>(tgData);
     uint64_t cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     for (unsigned attempt = 0; attempt < 4; ++attempt) {
-      const uint8_t cls = detail::unpackCls(cur);
+      uint8_t cls = detail::unpackCls(cur);
       if (!(cls & detail::kClsInitialized)) return Recommendation::None;
 
       const uint8_t rec = detail::unpackRec(cur);
@@ -295,13 +393,26 @@ class ClusterPolicy {
       const uint64_t storeMs = dtMs ? (nowMs & detail::kMsMask) : prevMs;
       const uint32_t decayed = detail::decayUtil16ms(detail::unpackUtil(cur), dtMs);
 
+      // Combine frequency-invariant utilisation with wall-clock saturation once Perf is at >= 1.997 GHz
+      // (or during an active user gesture for foreground work) so the Perf input-boost shelf never
+      // stalls up-migration while Perf is still ramping toward 3.53 GHz.
+      uint32_t effectiveSlot = threadFiSlot;
+      if (perfAtHighOpp && !isLowQos) {
+        const bool wallBurst =
+            threadWallSlot >= detail::kWallBypassBusySlot ||
+            (inputActive && (detail::isInteractiveClass(perfClass) || (cls & detail::kClsUiApp)) &&
+             threadWallSlot >= detail::kWallBypassInputSlot);
+        if (wallBurst && threadWallSlot > effectiveSlot) effectiveSlot = threadWallSlot;
+      }
+
       // Low-QoS threads do not inflate their parent group's demand unless all_clusters is enabled,
       // preventing background helpers inside an app group from dragging the group onto Prime.
-      const uint32_t sampleUtil = (isLowQos && !allowBgUtilP) ? 0u : threadFiSlot;
+      const uint32_t sampleUtil = (isLowQos && !allowBgUtilP) ? 0u : effectiveSlot;
       const uint32_t nextUtil = sampleUtil > decayed ? sampleUtil : decayed;
 
       // Pinned-E groups stay on the 6-core Perf cluster unless all_clusters is explicitly enabled.
       if ((cls & detail::kClsPinnedE) && !allowBgUtilP) {
+        cls &= ~detail::kClsLaunch;
         const bool demote = (rec == detail::kRecP);
         const uint64_t next = detail::pack(storeMs, nextUtil, 0u, cls, detail::kRecE);
         if (__atomic_compare_exchange_n(slot, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -314,11 +425,39 @@ class ClusterPolicy {
         continue;
       }
 
-      const detail::Thresholds th =
-          detail::thresholdsFor(cls, perfClass, nextUtil, schedLatencyUs, perfClusterBusy, policy);
+      uint32_t nextHold = detail::unpackHold(cur);
+      // Cold-launch burst window: hold on Prime for up to kLaunchWindowMs (250 ms) under Normal policy
+      // so brief disk/Mach-O I/O stalls during app launch do not bounce the app back to Perf mid-launch.
+      if (cls & detail::kClsLaunch) {
+        if (policy != PrimePolicy::Normal) {
+          cls &= ~detail::kClsLaunch;
+          nextHold = 0u;
+        } else {
+          const uint32_t step = dtMs > detail::kHoldMax ? detail::kHoldMax : dtMs;
+          const uint32_t age = nextHold + step > detail::kHoldMax ? detail::kHoldMax : nextHold + step;
+          if (age < detail::kLaunchWindowMs) {
+            const uint8_t targetRec = detail::kRecP;
+            const bool promote = rec != detail::kRecP;
+            const uint64_t next = detail::pack(storeMs, nextUtil, age, cls, targetRec);
+            if (__atomic_compare_exchange_n(slot, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+              if (promote) {
+                __atomic_fetch_add(&upMigrations, 1ULL, __ATOMIC_RELAXED);
+                return Recommendation::P;
+              }
+              return Recommendation::None;
+            }
+            continue;
+          }
+          // Launch window expired: clear launch flag and hand off cleanly to normal hysteresis.
+          cls &= ~detail::kClsLaunch;
+          nextHold = 0u;
+        }
+      }
+
+      const detail::Thresholds th = detail::thresholdsFor(
+          cls, perfClass, nextUtil, schedLatencyUs, perfAtHighOpp, perfClusterBusy, inputActive, policy);
 
       uint8_t nextRec = rec ? rec : detail::kRecE;
-      uint32_t nextHold = detail::unpackHold(cur);
       Recommendation change = Recommendation::None;
 
       if (th.forceDemote) {

@@ -392,6 +392,7 @@ void Sm8750Thermal::updatePrimePolicy(unsigned thermalStage, unsigned primeCooli
     setProperty("cpu-prime-policy", cluster::primePolicyName(policy));
     setProperty("cpu-tg-up-migrations", __atomic_load_n(&clusterPolicy.upMigrations, __ATOMIC_RELAXED), 64);
     setProperty("cpu-tg-down-migrations", __atomic_load_n(&clusterPolicy.downMigrations, __ATOMIC_RELAXED), 64);
+    setProperty("cpu-tg-launch-boosts", __atomic_load_n(&clusterPolicy.launchBoosts, __ATOMIC_RELAXED), 64);
 }
 
 void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC) {

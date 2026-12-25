@@ -616,12 +616,39 @@ void testThreadGroupDynamicPlacement()
     installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &appT, nullptr);
     CHECK(tgApp.rec == CLUSTER_TYPE_E);
 
-    // 6. Unregister triggers thread_group_resync(FALSE) -> tgDeinit restores CLUSTER_TYPE_SMP on all groups.
+    // 6. Cold launch after boot resync: a newly spawned UI_APP starts immediately on Prime with fastPeak
+    //    and 50% interactive initial util, then demotes to E after the 250 ms launch window if idle.
+    __atomic_store_n(&schedState.primePolicy, uint8_t(cluster::PrimePolicy::Normal), __ATOMIC_RELEASE);
+    MockTg tgCold{0, 103, cluster::kTgFlagUiApp, CLUSTER_TYPE_SMP, 0};
+    registeredMockTgs[4] = &tgCold;
+    registeredMockTgCount = 5;
+    auto coldDesc = tgCold.descriptor();
+    clockNow += 10000;
+    installed.thread_group_init(&coldDesc);
+    CHECK(tgCold.rec == CLUSTER_TYPE_P && clusterPolicy.launchBoosts >= 1u);
+    CHECK(cluster::ClusterPolicy::launchActive(&tgCold.machineData));
+    governor::ThreadLoad coldMain{};
+    perfcontrol_thread_data coldT{PERFCONTROL_CLASS_UI, &coldMain, 0, &tgCold.machineData};
+    schedState.coreDomain[6] = 1;
+    installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &idleT, &coldT, nullptr, nullptr);
+    CHECK(coldMain.util == governor::kInitUtilInteractive && tracker.cores[6].fastPeak == 1u);
+    // After 250 ms launch window with idle load, cold-launched app clears launch flag and returns to Perf.
+    coldMain.util = governor::kUtilOne / 16;
+    coldMain.fiUtil = governor::kUtilOne / 16;
+    coldMain.fiEst = governor::kUtilOne / 16;
+    clockNow += 260000;
+    coldMain.stamp = clockNow;
+    installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &idleT, &coldT, nullptr, nullptr);
+    CHECK(!cluster::ClusterPolicy::launchActive(&tgCold.machineData) && tgCold.rec == CLUSTER_TYPE_E);
+
+    // 7. Unregister triggers thread_group_resync(FALSE) -> tgDeinit restores CLUSTER_TYPE_SMP on all groups.
     unregisterPerfcontrol();
     CHECK(tgApp.rec == CLUSTER_TYPE_SMP && tgCrit.rec == CLUSTER_TYPE_SMP &&
-          tgBg.rec == CLUSTER_TYPE_SMP && tgGame.rec == CLUSTER_TYPE_SMP);
+          tgBg.rec == CLUSTER_TYPE_SMP && tgGame.rec == CLUSTER_TYPE_SMP &&
+          tgCold.rec == CLUSTER_TYPE_SMP);
     CHECK(tgApp.machineData == 0ULL && tgCrit.machineData == 0ULL &&
-          tgBg.machineData == 0ULL && tgGame.machineData == 0ULL);
+          tgBg.machineData == 0ULL && tgGame.machineData == 0ULL &&
+          tgCold.machineData == 0ULL);
     registeredMockTgCount = 0;
 }
 

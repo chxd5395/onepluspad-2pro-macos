@@ -20,6 +20,7 @@ struct SchedState {
     uint32_t callbackState = 0;  // bit 0 admits callbacks, the upper bits count users
     uint32_t fastSwitchReady = 0;
     uint32_t tgDataReady = 0;
+    uint32_t resyncingTgs = 0;
     uint8_t primePolicy = 0;     // cluster::PrimePolicy
 } schedState;
 // Admission and counting share one atomic operation so stop cannot see zero
@@ -61,6 +62,31 @@ bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread) {
            thread->perfctl_class != PERFCONTROL_CLASS_BACKGROUND &&
            thread->perfctl_class != PERFCONTROL_CLASS_UTILITY;
 }
+cluster::PrimePolicy currentPrimePolicy() {
+    return static_cast<cluster::PrimePolicy>(__atomic_load_n(&schedState.primePolicy, __ATOMIC_RELAXED));
+}
+bool interactiveInitEligible(const struct perfcontrol_thread_data *thread) {
+    if (!thread) return false;
+    switch (thread->perfctl_class) {
+        case PERFCONTROL_CLASS_REALTIME:
+        case PERFCONTROL_CLASS_ABOVEUI:
+        case PERFCONTROL_CLASS_UI:
+        case PERFCONTROL_CLASS_USER_INITIATED:
+            return true;
+        default:
+            break;
+    }
+    return thread->thread_group_data &&
+           __atomic_load_n(&schedState.tgDataReady, __ATOMIC_ACQUIRE) &&
+           cluster::ClusterPolicy::launchActive(thread->thread_group_data);
+}
+bool fastPeakEligible(const struct perfcontrol_thread_data *thread) {
+    if (!thread || currentPrimePolicy() != cluster::PrimePolicy::Normal) return false;
+    if (thread->perfctl_class == PERFCONTROL_CLASS_REALTIME) return true;
+    return thread->thread_group_data &&
+           __atomic_load_n(&schedState.tgDataReady, __ATOMIC_ACQUIRE) &&
+           cluster::ClusterPolicy::fastPeakEligible(thread->thread_group_data);
+}
 cluster::PerfClass toPerfClass(int cls) {
     switch (cls) {
         case PERFCONTROL_CLASS_IDLE:           return cluster::PerfClass::Idle;
@@ -94,17 +120,19 @@ void applyTgRecommendation(void *tgData, cluster::Recommendation rec) {
     sched_perfcontrol_thread_group_recommend(tgData, target);
 }
 void evaluateThreadGroup(const struct perfcontrol_thread_data *thread, uint32_t fiSlot,
-                         uint64_t latencyTicks, uint64_t timestamp) {
+                         uint32_t wallSlot, uint64_t latencyTicks, uint64_t timestamp) {
     if (!thread || !thread->thread_group_data ||
         !__atomic_load_n(&schedState.tgDataReady, __ATOMIC_ACQUIRE)) return;
-    const bool perfBusy =
-        __atomic_load_n(&schedState.curKhz[0], __ATOMIC_RELAXED) >= governor::kPerfSpillBusyKhz;
+    const uint32_t perfKhz = __atomic_load_n(&schedState.curKhz[0], __ATOMIC_RELAXED);
+    const bool perfAtHighOpp = perfKhz >= governor::kPerfHighOppKhz;
+    const bool perfBusy = perfKhz >= governor::kPerfSpillBusyKhz;
+    const bool inputActive = tracker.inputBoostFloorKhz(0, timestamp) != 0;
     const bool allowBgUtilP = __atomic_load_n(&allClusters, __ATOMIC_RELAXED) != 0;
-    const auto policy = static_cast<cluster::PrimePolicy>(
-        __atomic_load_n(&schedState.primePolicy, __ATOMIC_RELAXED));
+    const auto policy = currentPrimePolicy();
     const auto rec = clusterPolicy.evaluate(
         thread->thread_group_data, toPerfClass(thread->perfctl_class), fiSlot,
-        ticksToUs(latencyTicks), perfBusy, allowBgUtilP, ticksToMs(timestamp), policy);
+        ticksToUs(latencyTicks), perfBusy, allowBgUtilP, ticksToMs(timestamp), policy,
+        wallSlot, perfAtHighOpp, inputActive);
     applyTgRecommendation(thread->thread_group_data, rec);
 }
 void tgInit(thread_group_data_t tg) {
@@ -112,9 +140,10 @@ void tgInit(thread_group_data_t tg) {
     if (!scope.admitted || !tg || !tg->thread_group_data ||
         tg->thread_group_size < sizeof(uint64_t)) return;
     __atomic_store_n(&schedState.tgDataReady, 1u, __ATOMIC_RELEASE);
+    const bool allowLaunchBoost = __atomic_load_n(&schedState.resyncingTgs, __ATOMIC_ACQUIRE) == 0;
     const auto rec = clusterPolicy.onInit(
         tg->thread_group_data, tg->thread_group_id, tg->thread_group_flags,
-        tg->thread_group_size, ticksToMs(mach_absolute_time()));
+        tg->thread_group_size, ticksToMs(mach_absolute_time()), currentPrimePolicy(), allowLaunchBoost);
     applyTgRecommendation(tg->thread_group_data, rec);
 }
 void tgFlagsUpdate(thread_group_data_t tg) {
@@ -123,7 +152,7 @@ void tgFlagsUpdate(thread_group_data_t tg) {
         tg->thread_group_size < sizeof(uint64_t)) return;
     const auto rec = clusterPolicy.onFlagsUpdate(
         tg->thread_group_data, tg->thread_group_flags, tg->thread_group_size,
-        ticksToMs(mach_absolute_time()));
+        ticksToMs(mach_absolute_time()), currentPrimePolicy());
     applyTgRecommendation(tg->thread_group_data, rec);
 }
 void tgDeinit(thread_group_data_t tg) {
@@ -135,13 +164,15 @@ void tgDeinit(thread_group_data_t tg) {
     applyTgRecommendation(tg->thread_group_data, rec);
 }
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
-                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait) {
+                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait,
+                     bool interactiveInit = false, bool fastPeak = false) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
     const bool quantum = event == QUANTUM_EXPIRY;
     // A quantum continues the same run. liveKhz() projects it from the last real switch.
-    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible, onWait);
+    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible, onWait,
+                                        interactiveInit, fastPeak);
     if (d < 0 || !schedState.domains[d].count ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
@@ -188,20 +219,25 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
     auto *off = threadLoad(offcore);
     auto *on = threadLoad(oncore);
     const uint64_t onWait = oncore ? oncore->scheduling_latency_at_same_basepri : 0;
-    updateFrequency(event, cpu, timestamp, off, on, interactiveFloorEligible(oncore), onWait);
+    updateFrequency(event, cpu, timestamp, off, on, interactiveFloorEligible(oncore), onWait,
+                    interactiveInitEligible(oncore), fastPeakEligible(oncore));
     if (off && offcore->thread_group_data &&
         (!on || !oncore->thread_group_data ||
          offcore->thread_group_data != oncore->thread_group_data)) {
         const uint32_t offFi = (off->fiEst > off->fiUtil ? off->fiEst : off->fiUtil) >> 10;
-        evaluateThreadGroup(offcore, offFi, 0, timestamp);
+        const uint32_t offWall = off->util >> 10;
+        evaluateThreadGroup(offcore, offFi, offWall, 0, timestamp);
     }
     if (on && oncore->thread_group_data) {
         uint32_t onFi = (on->fiEst > on->fiUtil ? on->fiEst : on->fiUtil) >> 10;
+        uint32_t onWall = on->util >> 10;
         if (off && offcore->thread_group_data == oncore->thread_group_data) {
             const uint32_t offFi = (off->fiEst > off->fiUtil ? off->fiEst : off->fiUtil) >> 10;
+            const uint32_t offWall = off->util >> 10;
             if (offFi > onFi) onFi = offFi;
+            if (offWall > onWall) onWall = offWall;
         }
-        evaluateThreadGroup(oncore, onFi, onWait, timestamp);
+        evaluateThreadGroup(oncore, onFi, onWall, onWait, timestamp);
     }
 }
 void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t flags,
@@ -217,7 +253,8 @@ void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint
             const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
             const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
             const uint32_t liveFi = tracker.liveThreadFiSlot(load, timestamp, curKhz, maxKhz, true);
-            evaluateThreadGroup(thread, liveFi, 0, timestamp);
+            const uint32_t liveWall = tracker.liveThreadWallSlot(load, timestamp, true);
+            evaluateThreadGroup(thread, liveFi, liveWall, 0, timestamp);
         }
     }
 }
@@ -263,8 +300,10 @@ void registerPerfcontrol() {
     callbacks.thread_group_flags_update = tgFlagsUpdate;
     callbacks.csw = contextSwitch;
     callbacks.state_update = stateUpdate;
+    __atomic_store_n(&schedState.resyncingTgs, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_or(&schedState.callbackState, kOpen, __ATOMIC_RELEASE);
     sched_perfcontrol_register_callbacks(&callbacks, sizeof(governor::ThreadLoad));
+    __atomic_store_n(&schedState.resyncingTgs, 0u, __ATOMIC_RELEASE);
 }
 
 void unregisterPerfcontrol() {
