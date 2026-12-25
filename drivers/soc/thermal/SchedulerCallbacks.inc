@@ -168,16 +168,22 @@ void tgDeinit(thread_group_data_t tg) {
     const auto rec = clusterPolicy.onDeinit(tg->thread_group_data, tg->thread_group_size);
     applyTgRecommendation(tg->thread_group_data, rec);
 }
+bool lowQosEfficiencyCap(const struct perfcontrol_thread_data *thread) {
+    if (!thread || __atomic_load_n(&allClusters, __ATOMIC_RELAXED) != 0) return false;
+    return thread->perfctl_class == PERFCONTROL_CLASS_BACKGROUND ||
+           thread->perfctl_class == PERFCONTROL_CLASS_UTILITY;
+}
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                      governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait,
-                     bool interactiveInit = false, uint8_t fastPeak = governor::kFastPeakNone) {
+                     bool interactiveInit = false, uint8_t fastPeak = governor::kFastPeakNone,
+                     bool lowQosCap = false) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
     const bool quantum = event == QUANTUM_EXPIRY;
     // A quantum continues the same run. liveKhz() projects it from the last real switch.
     if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible, onWait,
-                                        interactiveInit, fastPeak);
+                                        interactiveInit, fastPeak, lowQosCap);
     if (d < 0 || !schedState.domains[d].count ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
@@ -225,7 +231,7 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
     auto *on = threadLoad(oncore);
     const uint64_t onWait = oncore ? oncore->scheduling_latency_at_same_basepri : 0;
     updateFrequency(event, cpu, timestamp, off, on, interactiveFloorEligible(oncore), onWait,
-                    interactiveInitEligible(oncore), fastPeakFlags(oncore));
+                    interactiveInitEligible(oncore), fastPeakFlags(oncore), lowQosEfficiencyCap(oncore));
     if (off && offcore->thread_group_data &&
         (!on || !oncore->thread_group_data ||
          offcore->thread_group_data != oncore->thread_group_data)) {

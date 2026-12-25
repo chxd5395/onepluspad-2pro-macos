@@ -523,6 +523,15 @@ void testDualClusterDvfsAndPrimePeakGate()
     CHECK(tr.liveKhz(2, tPerf + 16000ULL * kUs, kPerfOpps[8], kPerfOpps[15], 0) == kPerfOpps[15]);
     CHECK(perf.levels[scmi::slowestAtLeast(perf, governor::kPerfHispeedKhz)].khz == 1996800u);
 
+    // 1c. Sustained BACKGROUND/UTILITY load stays in Perf's 1.9968 GHz sweet spot even after 200 ms,
+    //     while a foreground thread on another Perf core still scales Perf freely to 3.5328 GHz uncapped.
+    governor::ThreadLoad bgHeavy{tPerf, governor::kUtilOne * 95 / 100, governor::kUtilOne * 55 / 100, 0, 0};
+    tr.contextSwitch(3, tPerf, nullptr, &bgHeavy, kPerfOpps[8], kPerfOpps[15], false, 0, false,
+                     governor::kFastPeakNone, true);
+    CHECK(tr.liveKhz(3, tPerf + 200000ULL * kUs, kPerfOpps[8], kPerfOpps[15], 0) == governor::kPerfHispeedKhz);
+    CHECK(tr.domainDemandKhz((1ULL << 2) | (1ULL << 3), tPerf + 200000ULL * kUs, kPerfOpps[8], kPerfOpps[15], 0, 0) ==
+          kPerfOpps[15]);
+
     // 2. Interactive burst floor applies to Perf (domain 0) ONLY, never to Prime (domain 1).
     governor::ThreadLoad a{100ULL * kUs, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
     governor::ThreadLoad b{100ULL * kUs, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
@@ -673,8 +682,9 @@ void testClusterPolicyStateMachine()
     uint64_t shelfWord = 0, inputWord = 0;
     CHECK(pol.onInit(&shelfWord, 62, kTgFlagApplication, sizeof(shelfWord), 4000, PrimePolicy::Normal, false) ==
           Recommendation::E);
+    // Medium load (~74% = ~2.6 GHz equiv) stays on the more power-efficient Perf cores rather than waking Prime.
     for (uint64_t t = 4010; t <= 4060; t += 10)
-        CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 200, 0, false, false, t, PrimePolicy::Normal,
+        CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 750, 0, false, false, t, PrimePolicy::Normal,
                            900, true, false) == Recommendation::None);
     CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 450, 0, true, false, 4070, PrimePolicy::Normal,
                        900, true, false) == Recommendation::None);

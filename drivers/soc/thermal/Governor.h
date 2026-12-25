@@ -162,6 +162,7 @@ struct CoreLoad {
   uint32_t peak;           // kSlotOne units
   bool rqRunning;          // single-writer (core csw): whether a non-idle thread was running
   uint8_t fastPeak;        // atomic bitmask: bit 0 bypasses Perf hispeed gate, bit 1 bypasses Prime hispeed gate
+  uint8_t lowQosCap;       // atomic: BACKGROUND/UTILITY thread keeps Perf inside its 1.9-2.1 GHz sweet spot
 };
 
 constexpr uint8_t kFastPeakNone  = 0u;
@@ -181,10 +182,11 @@ constexpr unsigned kPerfPeakHoldMs = 16;
 constexpr unsigned kPrimePeakHoldMs = 32;
 constexpr uint32_t kPerfHispeedKhz = 1996800;   // Perf OPP 8 (2.00 GHz, center of 1.9-2.1 GHz sweet spot)
 constexpr uint32_t kPrimeHispeedKhz = 2649600;  // Prime OPP 7 (2.65 GHz, center of 2.5-2.7 GHz sweet spot)
-// Perf frequency thresholds for wall-clock saturation bypass and spillover onto Prime's 2.65 GHz sweet spot:
-// once Perf exceeds its 1.9-2.1 GHz sweet spot (>= 2.2272 GHz, OPP 9), sustained heavy work migrates to Prime.
+// Perf frequency thresholds for wall-clock saturation bypass and spillover onto Prime:
+// at the same clock Perf is more power-efficient than Prime, so non-interactive work stays on Perf
+// until Perf approaches its 3.53 GHz ceiling (>= 2.9184 GHz, OPP 12) before migrating to Prime.
 constexpr uint32_t kPerfHighOppKhz = 1996800;
-constexpr uint32_t kPerfSpillBusyKhz = 2227200;
+constexpr uint32_t kPerfSpillBusyKhz = 2918400;
 
 class Tracker {
  public:
@@ -215,7 +217,7 @@ class Tracker {
   // A switch on core `cpu` at `now`; nullptr for the idle thread. `on` had been runnable for `onWait`.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
                      uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true, uint64_t onWait = 0,
-                     bool interactiveInit = false, uint8_t fastPeakFlags = kFastPeakNone)
+                     bool interactiveInit = false, uint8_t fastPeakFlags = kFastPeakNone, bool lowQosCap = false)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
@@ -331,11 +333,13 @@ class Tracker {
       if (!highSince && effWall * 1000u >= kPrimeHighWallPermille * kSlotOne) highSince = now;
       __atomic_store_n(&core.highLoadSince, highSince, __ATOMIC_RELAXED);
       __atomic_store_n(&core.fastPeak, fastPeakFlags, __ATOMIC_RELAXED);
+      __atomic_store_n(&core.lowQosCap, lowQosCap ? uint8_t(1) : uint8_t(0), __ATOMIC_RELAXED);
     } else {
       core.lastIdleStamp = now;
       core.rqHighSince = 0;
       __atomic_store_n(&core.highLoadSince, 0ULL, __ATOMIC_RELAXED);
       __atomic_store_n(&core.fastPeak, kFastPeakNone, __ATOMIC_RELAXED);
+      __atomic_store_n(&core.lowQosCap, uint8_t(0), __ATOMIC_RELAXED);
     }
     __atomic_store_n(&core.slot, slot, __ATOMIC_RELAXED);
     __atomic_store_n(&core.fiSlot, fiSlot, __ATOMIC_RELAXED);
@@ -446,7 +450,8 @@ class Tracker {
     }
 
     // Two-stage sweet-spot peak gate on both clusters:
-    // - Perf (domain 0): hold short non-interactive bursts at 1.9968 GHz (OPP 8) until 16 ms sustained load.
+    // - Perf (domain 0): hold short non-interactive bursts at 1.9968 GHz (OPP 8) until 16 ms sustained load,
+    //   and keep sustained BACKGROUND/UTILITY work inside the 1.9-2.1 GHz sweet spot for maximum efficiency.
     // - Prime (domain 1): hold short bursts at 2.6496 GHz (OPP 7) until 32 ms sustained load.
     // Established peak threads (fi >= 90%) and cluster-appropriate fast-peak workloads bypass the gate.
     const uint32_t hispeedKhz = domain ? kPrimeHispeedKhz : kPerfHispeedKhz;
@@ -454,13 +459,14 @@ class Tracker {
       const uint64_t holdAbs = domain ? (primePeakHoldAbs ? primePeakHoldAbs : (halfLife * 2))
                                       : (perfPeakHoldAbs ? perfPeakHoldAbs : halfLife);
       const uint64_t sinceHigh = __atomic_load_n(&core.highLoadSince, __ATOMIC_RELAXED);
-      const bool sustainedCsw = running && sinceHigh && now >= sinceHigh && (now - sinceHigh) >= holdAbs;
+      const bool lowQos = domain == 0 && __atomic_load_n(&core.lowQosCap, __ATOMIC_RELAXED) != 0;
+      const bool sustainedCsw = !lowQos && running && sinceHigh && now >= sinceHigh && (now - sinceHigh) >= holdAbs;
       const bool sustainedRun =
-          running && wall * 1000u >= kPrimeHighWallPermille * kSlotOne &&
+          !lowQos && running && wall * 1000u >= kPrimeHighWallPermille * kSlotOne &&
           now >= wStamp && (now - wStamp) >= (holdAbs + halfLife);
       const bool establishedPeak = running && fi * 1000u >= kBoostPermille * kSlotOne;
       const uint8_t fastMask = domain ? kFastPeakPrime : kFastPeakPerf;
-      const bool fastTrack = running && (__atomic_load_n(&core.fastPeak, __ATOMIC_RELAXED) & fastMask) != 0;
+      const bool fastTrack = !lowQos && running && (__atomic_load_n(&core.fastPeak, __ATOMIC_RELAXED) & fastMask) != 0;
       if (!sustainedCsw && !sustainedRun && !establishedPeak && !fastTrack) req = hispeedKhz;
     }
     return req;

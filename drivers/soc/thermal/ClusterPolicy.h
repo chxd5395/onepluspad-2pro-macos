@@ -194,7 +194,7 @@ constexpr bool isInteractiveClass(PerfClass perfClass)
 }
 
 constexpr Thresholds thresholdsFor(uint8_t cls, PerfClass perfClass, uint32_t nextUtil,
-                                   uint64_t schedLatencyUs, bool perfAtHighOpp, bool perfClusterBusy,
+                                   uint64_t schedLatencyUs, bool perfClusterBusy,
                                    bool inputActive, PrimePolicy policy)
 {
   const bool isCritical = (cls & kClsCritical) != 0;
@@ -234,18 +234,21 @@ constexpr Thresholds thresholdsFor(uint8_t cls, PerfClass perfClass, uint32_t ne
   }
 
   // Application / UserInitiated / NonUi workload:
-  // - Immediate spill when all 6 Perf cores are saturated and queuing >= 3 ms (e.g. make -j8).
-  // - Fast spill (6 ms) when Perf is already at high OPP (>= 1.997 GHz) and queuing >= 1.5 ms.
+  // Perf is more power-efficient than Prime at equal clocks (up to 3.53 GHz uncapped), so routine
+  // work stays on Perf until demand exceeds ~2.75 GHz equivalent (780/1024) for 16 ms, and returns
+  // to Perf once demand drops below ~50% (inside Perf's efficiency zone).
+  // - Immediate spill when all 6 Perf cores are saturated (>= 2.92 GHz) and queuing >= 3 ms (make -j8).
+  // - Fast spill (6 ms) when Perf is saturated (>= 2.92 GHz) and queuing >= 1.5 ms.
   // - Faster interactive burst (8 ms) for foreground UI/UserInitiated during an active input gesture.
   if (perfClusterBusy && schedLatencyUs >= 3000u && nextUtil >= 550u) {
-    return {550u, 6u, 450u, 48u, true, false};
+    return {550u, 6u, 500u, 48u, true, false};
   }
-  if (perfAtHighOpp && schedLatencyUs >= 1500u && nextUtil >= 550u) {
-    return {550u, 6u, 450u, 48u, false, false};
+  if (perfClusterBusy && schedLatencyUs >= 1500u && nextUtil >= 550u) {
+    return {550u, 6u, 500u, 48u, false, false};
   }
   const bool warmInteractiveBurst =
       inputActive && ((cls & kClsUiApp) || perfClass == PerfClass::UserInitiated);
-  return {warmInteractiveBurst ? 650u : 720u, warmInteractiveBurst ? 8u : 16u, 450u, 48u, false, false};
+  return {warmInteractiveBurst ? 650u : 780u, warmInteractiveBurst ? 8u : 16u, 500u, 48u, false, false};
 }
 
 }  // namespace detail
@@ -465,7 +468,7 @@ class ClusterPolicy {
       }
 
       const detail::Thresholds th = detail::thresholdsFor(
-          cls, perfClass, nextUtil, schedLatencyUs, perfAtHighOpp, perfClusterBusy, inputActive, policy);
+          cls, perfClass, nextUtil, schedLatencyUs, perfClusterBusy, inputActive, policy);
 
       uint8_t nextRec = rec ? rec : detail::kRecE;
       Recommendation change = Recommendation::None;
