@@ -2,7 +2,7 @@
 // Host stand-ins for the XNU entry points used by the scheduler callbacks.
 namespace registered_callbacks {
 
-enum perfcontrol_event { CONTEXT_SWITCH, QUANTUM_EXPIRY, THREAD_GROUP_UPDATE, PERFCONTROL_ATTR_UPDATE };
+enum perfcontrol_event { IDLE, CONTEXT_SWITCH, QUANTUM_EXPIRY, THREAD_GROUP_UPDATE, PERFCONTROL_ATTR_UPDATE };
 enum cluster_type_t { CLUSTER_TYPE_SMP = 0, CLUSTER_TYPE_E = 1, CLUSTER_TYPE_P = 2 };
 enum {
     PERFCONTROL_CLASS_IDLE = 1,
@@ -516,8 +516,10 @@ void testShortBurstIdleDropWithoutStuckClock()
     installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &idleT, &warmT, nullptr, nullptr);
     CHECK(schedState.sched[1].nextLevel > 0 && hw.mmio1 == prime.levels[schedState.sched[1].nextLevel].key);
 
+    // XNU thread_csw_callout passes event = IDLE when switching to an idle thread.
     clockNow += 2500;
-    installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &warmT, &idleT, nullptr, nullptr);
+    installed.csw(IDLE, 6, clockNow, 0, &warmT, &idleT, nullptr, nullptr);
+    CHECK((tracker.cores[6].slot & (1ULL << 11)) == 0);
     CHECK(schedState.sched[1].nextLevel == 0);
     CHECK(hw.mmio1 == prime.levels[0].key);
 
@@ -535,9 +537,15 @@ void testShortBurstIdleDropWithoutStuckClock()
     CHECK(schedState.sched[0].nextLevel > 0 && perf.levels[schedState.sched[0].nextLevel].khz >= governor::kInteractiveFloorKhz);
 
     clockNow += 60;
-    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiAT, &idleT, nullptr, nullptr);
+    installed.csw(IDLE, 0, clockNow, 0, &uiAT, &idleT, nullptr, nullptr);
+    CHECK((tracker.cores[0].slot & (1ULL << 11)) == 0);
     CHECK(schedState.sched[0].nextLevel == 0);
     CHECK(hw.mmio == perf.levels[0].key);
+
+    // After staying idle across a 100 ms poll interval, neither cluster may climb back up.
+    clockNow += 100000;
+    CHECK(tracker.domainDemandKhz(schedState.domainMask[0], clockNow, perf.levels[0].khz, schedState.maxKhz[0], 0, 0) <= perf.levels[0].khz);
+    CHECK(tracker.domainDemandKhz(schedState.domainMask[1], clockNow, prime.levels[0].khz, schedState.maxKhz[1], 0, 1) <= prime.levels[0].khz);
 }
 
 void testEstimateFallsPerSleepNotPerPreemption()

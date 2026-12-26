@@ -304,15 +304,15 @@ bool lowQosEfficiencyCap(const struct perfcontrol_thread_data *thread) {
     return thread->perfctl_class == PERFCONTROL_CLASS_BACKGROUND ||
            thread->perfctl_class == PERFCONTROL_CLASS_UTILITY;
 }
-void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
+void updateFrequency(bool stateEvt, uint32_t cpu, uint64_t timestamp,
                      governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait,
                      bool interactiveInit = false, uint8_t fastPeak = governor::kFastPeakNone,
                      bool lowQosCap = false) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
-    const bool stateEvt = event != CONTEXT_SWITCH;
-    // State updates (QUANTUM_EXPIRY / ATTR_UPDATE / THREAD_GROUP_UPDATE) continue the same run.
+    // State updates (QUANTUM_EXPIRY / ATTR_UPDATE / THREAD_GROUP_UPDATE) continue the same run;
+    // csw delivers both CONTEXT_SWITCH and IDLE (switch to idle thread), so pass stateEvt explicitly.
     if (!stateEvt) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible, onWait,
                                          interactiveInit, fastPeak, lowQosCap);
     if (d < 0 || !schedState.domains[d].count ||
@@ -353,7 +353,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         commit();
     }
 }
-void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t,
+void contextSwitch(perfcontrol_event, uint32_t cpu, uint64_t timestamp, uint32_t,
                    struct perfcontrol_thread_data *offcore, struct perfcontrol_thread_data *oncore,
                    struct perfcontrol_cpu_counters *, uint64_t *) {
     CallbackScope scope;
@@ -361,7 +361,7 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
     auto *off = threadLoad(offcore);
     auto *on = threadLoad(oncore);
     const uint64_t onWait = oncore ? oncore->scheduling_latency_at_same_basepri : 0;
-    updateFrequency(event, cpu, timestamp, off, on, interactiveFloorEligible(oncore), onWait,
+    updateFrequency(false, cpu, timestamp, off, on, interactiveFloorEligible(oncore), onWait,
                     interactiveInitEligible(oncore), fastPeakFlags(oncore), lowQosEfficiencyCap(oncore));
     if (off && offcore->thread_group_data &&
         (!on || !oncore->thread_group_data ||
@@ -390,7 +390,7 @@ void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint
     if (!load) return;
     if (event == QUANTUM_EXPIRY) {
         tracker.noteQuantumRunning(cpu, timestamp);
-        updateFrequency(event, cpu, timestamp, nullptr, nullptr, false, 0);
+        updateFrequency(true, cpu, timestamp, nullptr, nullptr, false, 0);
         if (flags == 0 && thread->thread_group_data) {
             const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
             const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
@@ -405,7 +405,7 @@ void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint
         const bool lifted =
             tracker.updateRunningAttrs(cpu, fastPeakFlags(thread), lowQosEfficiencyCap(thread),
                                        interactiveFloorEligible(thread));
-        if (flags == 0 && lifted) updateFrequency(event, cpu, timestamp, nullptr, nullptr, false, 0);
+        if (flags == 0 && lifted) updateFrequency(true, cpu, timestamp, nullptr, nullptr, false, 0);
     }
 }
 bool governing(const CallbackScope &scope) {
