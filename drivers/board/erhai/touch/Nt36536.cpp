@@ -48,7 +48,9 @@ using namespace sm8750touch;
 
 #define PEN_IN_USE "ErhaiPenInUse"
 extern "C" void sm8750_cpu_input_boost(void);
+extern "C" void sm8750_cpu_key_boost(void);
 extern "C" void sm8750_gpu_input_boost(void);
+extern "C" void sm8750_gpu_key_boost(void);
 
 static_assert(erhai::height == sm8750touchboard::panel_width && erhai::width == sm8750touchboard::panel_height,
               "NT36536 sensor axes must match board.toml panel active size");
@@ -314,7 +316,11 @@ class ErhaiTouchHID : public IOService {
         penRange.frame(nowMs());
         __atomic_add_fetch(&penFrames,1u,__ATOMIC_RELAXED);
         if(!pen)return;
-        sm8750_cpu_input_boost();sm8750_gpu_input_boost();
+        if(sensor.axes.flags & (erhaitouch::stylus::kTip | erhaitouch::stylus::kBarrel | erhaitouch::stylus::kEraser)) {
+            sm8750_cpu_input_boost();sm8750_gpu_input_boost();
+        } else {
+            sm8750_cpu_key_boost();sm8750_gpu_key_boost();
+        }
         penTracker.frame(erhaitouch::stylus::mapPen(sensor,penAngle),penRange.lastMs,pen->doubleClickMs(),
                          [this](const erhaitouch::stylus::PenEvent &e){pen->post(e);});
     }

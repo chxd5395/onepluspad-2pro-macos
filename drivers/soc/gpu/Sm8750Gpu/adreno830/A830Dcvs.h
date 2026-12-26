@@ -58,6 +58,7 @@ struct A830DcvsOps {
 struct A830DcvsStats {
     uint32_t windows,votes,voteFailures,voteTimeouts;
     uint32_t boostRequests;             /* requestBoost calls (sm8750-gpu-boost: input kexts, the CPU agent) */
+    uint32_t keyBoosts,cliffGates,busMinVotes,busMaxVotes;   /* efficiency-curve diagnostics */
     /* machdep.sm8750_gpu_busy: bursts begun (burstGapMs), submissions inside a burst while the lowest level was voted; GPU busy time in
      * all and at the lowest level (each window's busy time counted at the level voted when the window closes); time at each GMU level. */
     uint32_t burstStarts,lowSubmits;
@@ -162,7 +163,7 @@ private:
     uint64_t khzNs_=0;                  /* the clock voted, over the window's time */
     bool haveSample_=false;
     uint32_t lastBusyPermille_=0;
-    bool idle_=false;
+    bool idle_=false,resumingBus_=false;
     /* boosts */
     uint32_t boostKhz_=0;uint64_t boostUntilNs_=0;   /* requestBoost: the floor and its end */
     uint32_t boostCapKhz_=0;uint64_t boostCapUntilNs_=0;   /* a boost's cap and its end */

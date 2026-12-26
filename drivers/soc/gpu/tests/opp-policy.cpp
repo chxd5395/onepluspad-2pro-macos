@@ -462,19 +462,59 @@ static void testEfficiencyCurveAndCliffGating()
         dcvs.serviceTick(gEnv.now);
         CHECK(dcvs.level()==1 && dcvs.bus()==2);
 
-        // Enter slumber: keyboard boost must not trigger heavy touch pre-wake.
+        // Enter slumber: keyboard boost must not wake the DCVS thread, pre-wake GPU, or pollute targetLevel_.
         gEnv.now+=600*Ms;
         dcvs.serviceTick(gEnv.now);
         gEnv.now+=600*Ms;
         dcvs.serviceTick(gEnv.now);
-        CHECK(power.phase()==A830PowerSlumber);
+        CHECK(power.phase()==A830PowerSlumber && power.targetLevel()==1);
+        const uint32_t wakesBeforeKey=gEnv.wakes;
         sm8750_gpu_key_boost();
+        CHECK(gEnv.wakes==wakesBeforeKey);   // zero useless DCVS wakes while slumbering
         gEnv.now+=1*Ms;
         dcvs.serviceTick(gEnv.now);
-        CHECK(power.phase()==A830PowerSlumber && power.stats().touchWakes==0);
+        CHECK(power.phase()==A830PowerSlumber && power.stats().touchWakes==0 && power.targetLevel()==1);
+
+        // Sleep-branch boost expiry deadline: explicit boost while asleep wakes on expiry to restore floor target.
+        dcvs.requestBoost(660000,50);
+        gEnv.now+=1*Ms;
+        next=dcvs.serviceTick(gEnv.now);
+        CHECK(power.phase()==A830PowerSlumber && dcvs.khz(power.targetLevel())==660000 && next<=gEnv.now+50*Ms);
+        gEnv.now+=50*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(power.targetLevel()==1);
+
+        // Submit wake from slumber uses bus_min (bus 4 for L8 660 MHz), matching touch wake rather than busOf (6).
+        CHECK(power.acquire()==kIOReturnSuccess);
+        CHECK(power.phase()==A830PowerActive && power.votedLevel()==8 && power.votedBus()==4);
+        power.release();
+        dcvs.serviceTick(gEnv.now);
+
+        // Slow typing across idleMs (64 ms): key boost + submit waking from active-idle stays at 443 MHz / bus 2
+        // instead of bouncing to 660 MHz resumeKhz().
+        gEnv.now+=80*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.isIdle());
+        sm8750_gpu_key_boost();
+        dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+        gEnv.now+=1*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(!dcvs.isIdle() && dcvs.khz(dcvs.level())==443000 && dcvs.bus()==2 && dcvs.stats().keyBoosts>=2);
+
+        // Real non-boost animation waking from idle gets nominal DDR bus (6 at L8 660 MHz) on its opening frame
+        // instead of dropping to bus_min (4) from the 0%-busy idle gap measurement.
+        gEnv.now+=120*Ms;
+        dcvs.serviceTick(gEnv.now);
+        gEnv.now+=80*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.isIdle());
+        dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+        gEnv.now+=1*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(!dcvs.isIdle() && dcvs.khz(dcvs.level())==660000 && dcvs.bus()==6);
     }
 
-    // 4. Dynamic [bus_min, bus, bus_max] DDR bus voting and hysteresis.
+    // 4. Dynamic [bus_min, bus, bus_max] DDR bus voting, cross-OPP hysteresis (L7 <-> L8), and frame() cliff gating.
     {
         A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
         A830DcvsConfig c;
@@ -488,10 +528,30 @@ static void testEfficiencyCurveAndCliffGating()
         // Moderate busy (500) uses nominal bus (6); saturated (>=850) steps to bus_max (8).
         CHECK(dcvs.busFor(8,500,false,false)==6);
         CHECK(dcvs.busFor(8,850,false,false)==8);
+        // Cross-OPP hysteresis: L7 (607 MHz) and L8 (660 MHz) share [4, 6, 8]; stepping from L8@bus4 -> L7 at 38%
+        // preserves bus 4 instead of bouncing to 6; stepping from L8@bus8 -> L7 at 75% preserves bus 8.
+        c.initialLevel=8;c.initialBus=4;
+        initBin2(power,recovery,dcvs,c);
+        CHECK(dcvs.busFor(7,380,false,false)==4);
+        c.initialLevel=8;c.initialBus=8;
+        initBin2(power,recovery,dcvs,c);
+        CHECK(dcvs.busFor(7,750,false,false)==8);
         // Fixed mode always returns nominal busOf().
         c.governor=false;c.fixedLevel=8;
         initBin2(power,recovery,dcvs,c);
         CHECK(dcvs.busFor(8,0,true,false)==6 && dcvs.busFor(8,950,false,false)==6);
+
+        // Stray single-frame TURBO spike from low clock (342 MHz, 22 ms -> raw ask ~993 MHz) is gated at 900 MHz NOM;
+        // consecutive late frames (or frames already running at >= 900 MHz) unlock full TURBO immediately.
+        A830Governor fg;
+        uint64_t t=100*Ms;
+        fg.frame(342000,1100000,t,t+22*Ms,t+8333333ull,8333333ull);   // 1st late frame from 342 MHz -> gated at 900 MHz
+        fg.window(t+24*Ms,342000,200);
+        CHECK(fg.khz()==A830Governor::PeakGateKhz && fg.cliffGates()>=1u);
+        t+=24*Ms;
+        fg.frame(900000,1100000,t,t+8800000ull,t+8333333ull,8333333ull); // already at 900 MHz -> unlocks TURBO (~1045 MHz)
+        fg.window(t+16*Ms,900000,500);
+        CHECK(fg.khz()>A830Governor::PeakGateKhz);
     }
 }
 

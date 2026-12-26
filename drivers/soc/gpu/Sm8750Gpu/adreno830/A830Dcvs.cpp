@@ -52,7 +52,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     setAcd(config.acd);
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     governor_=A830Governor{};
-    levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
+    levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;resumingBus_=false;
     submits_=seenSubmits_=inputEvents_=inputSeen_=keyEvents_=keySeen_=0;
     lastSubmitNs_=touchUntil_=keyUntil_=lastPeriodNs_=0;
     boostKhz_=boostCapKhz_=0;boostUntilNs_=boostCapUntilNs_=0;
@@ -162,10 +162,9 @@ uint8_t A830Dcvs::busFor(uint8_t level,uint32_t busyPermille,bool idle,bool boos
     if(boostOnly && busyPermille<450u)return lo;
     if(busyPermille>=850u)return hi;
     if(busyPermille<300u)return lo;
-    if(level==level_) {
-        if(bus_>=hi && busyPermille>=700u)return hi;
-        if(bus_<=lo && busyPermille<450u)return lo;
-    }
+    /* Preserve hysteresis across adjacent OPPs that share the same [bus_min, bus, bus_max] DDR range. */
+    if(bus_>=hi && busyPermille>=700u)return hi;
+    if(bus_<=lo && busyPermille<450u)return lo;
     return nom;
 }
 
@@ -213,7 +212,9 @@ void A830Dcvs::updateWakeTargets()
     const uint8_t top=ceiling();
     const uint8_t submit=min8(max8(levelAtLeast(governor_.khz()),floor_),top);
     const uint8_t touch=min8(max8(levelAtLeast(touchBoostTargetKhz()),floor_),top);
-    power_->setWakeTargets(submit,busOf(submit),touch,busMinOf(touch));
+    /* Start slumber wakes on bus_min (matching touchBus) so light background/caret wakes never over-vote DDR;
+     * active windows scale DDR up immediately if the burst is sustained. */
+    power_->setWakeTargets(submit,busMinOf(submit),touch,busMinOf(touch));
 }
 
 /* ---- hooks -------------------------------------------------------------------------------------------------------- */
@@ -239,7 +240,8 @@ void A830Dcvs::noteInput()
 void A830Dcvs::noteKeyInput()
 {
     __atomic_fetch_add(&keyEvents_,1u,__ATOMIC_RELEASE);
-    env_.wake(env_.context);
+    /* Keyboard typing does not pre-wake a slumbering GPU; only wake the DCVS thread while active. */
+    if(power_ && power_->phase()==A830PowerActive)env_.wake(env_.context);
 }
 
 void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
@@ -335,6 +337,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     /* 3. Slumber, pre-wake, IFPC switch. */
     uint64_t next=power_->tick(now);
     const bool active=power_->phase()==A830PowerActive;
+    const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
     if(active) {
         /* After a wake or a recovery the GMU runs what it was started with. */
         if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
@@ -348,15 +351,22 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
             uint32_t clock;
             measure(now,&clock);                       /* the pause is no part of the first window */
             __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
+            resumingBus_=true;
         }
         const auto period=[&] {return ms(idle_ && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs);};
         if(!haveSample_ || now-lastSample_>=period())window(now);
-        const uint8_t govLevel=idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);
+        const bool keyOnlyResume=config_.keyBoostKhz && now<keyUntil_ && now>=touchUntil_ &&
+                                 now>=__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE);
+        const uint32_t govKhz=governor_.khz(keyOnlyResume?config_.keyBoostKhz:0u);
+        const uint8_t govLevel=idle_?floor_:max8(levelAtLeast(govKhz),floor_);
         const uint8_t level=wanted(now);
-        const bool boostOnly=config_.governor && level>min8(govLevel,ceiling());
-        vote(now,level,busFor(level,lastBusyPermille_,idle_ && !boostOnly,boostOnly),lastBusyPermille_);
+        const bool boostOnly=config_.governor && (level>min8(govLevel,ceiling()) || keyOnlyResume);
+        /* On the opening frame waking from idle (when measure() saw 0% busy over the idle gap),
+         * give real non-boost animations nominal DDR bandwidth instead of bus_min to prevent a
+         * first-frame bandwidth dip and a redundant second HFI vote 16 ms later. */
+        const uint32_t effBusy=(resumingBus_ && !idle_ && !boostOnly && lastBusyPermille_<500u)?500u:lastBusyPermille_;
+        vote(now,level,busFor(level,effBusy,idle_ && !boostOnly,boostOnly),lastBusyPermille_);
         seenSubmits_=submits;
-        const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
         lookAt(lastSample_+period());
         lookAt(touchUntil_);
         lookAt(keyUntil_);
@@ -367,6 +377,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         /* Asleep, or being recovered: no register, no vote. The next GMU start gets the floor or a boost still running (HFI M9;
          * A830PowerState raises it for the submission or the touch that wakes the GPU). */
         haveSample_=false;
+        resumingBus_=false;
         account(now);
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
         governor_.pause();
@@ -374,6 +385,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         const uint8_t level=wanted(now);
         const bool boostOnly=config_.governor && level>min8(floor_,ceiling());
         power_->setTarget(level,busFor(level,0u,!boostOnly,boostOnly));
+        if(boostOnly) {
+            lookAt(touchUntil_);
+            lookAt(keyUntil_);
+            lookAt(__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE));
+        }
     }
     /* 5. Hang watchdog every 500 ms while work is in flight. */
     if(recovery_) {
@@ -402,8 +418,9 @@ void A830Dcvs::sampleInput(uint64_t now)
         touchUntil_=now+ms(config_.touchHoldMs);
         power_->noteTouch();
     }
-    if(gotKey && config_.keyBoostKhz && config_.keyHoldMs) {
+    if(gotKey && config_.keyBoostKhz && config_.keyHoldMs && power_->phase()==A830PowerActive) {
         keyUntil_=now+ms(config_.keyHoldMs);
+        ++stats_.keyBoosts;
     }
 }
 
@@ -462,17 +479,22 @@ void A830Dcvs::window(uint64_t now)
     const uint64_t submitted=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
     if(!power_->inFlight() && now>submitted && now-submitted>=ms(config_.idleMs)) {
         governor_.pause();
+        resumingBus_=false;
         updateWakeTargets();
         __atomic_store_n(&idle_,true,__ATOMIC_SEQ_CST);
         return;
     }
+    resumingBus_=false;
     governor_.window(now,clock,lastBusyPermille_);
+    stats_.cliffGates=governor_.cliffGates();
 }
 
 uint8_t A830Dcvs::wanted(uint64_t now) const
 {
     if(!config_.governor)return fixedLevel();
-    uint8_t level=idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);
+    const bool keyOnlyResume=config_.keyBoostKhz && now<keyUntil_ && now>=touchUntil_ &&
+                             now>=__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE);
+    uint8_t level=idle_?floor_:max8(levelAtLeast(governor_.khz(keyOnlyResume?config_.keyBoostKhz:0u)),floor_);
     if(now<touchUntil_)level=max8(level,levelAtLeast(touchBoostTargetKhz()));
     if(now<keyUntil_)level=max8(level,levelAtLeast(config_.keyBoostKhz));
     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
@@ -523,6 +545,8 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
 #endif
     ++stats_.votes;
+    if(bus<busOf(level))++stats_.busMinVotes;
+    else if(bus>busOf(level))++stats_.busMaxVotes;
     adreno830_status_add32(&adreno830_status.votes,1);
 }
 

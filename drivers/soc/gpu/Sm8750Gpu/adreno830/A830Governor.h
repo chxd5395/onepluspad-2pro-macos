@@ -55,7 +55,10 @@ public:
         if(busy_permille>=BusyFull || work>PeakGateKhz) {
             if(high_streak_<PeakHoldWindows)++high_streak_;
         } else high_streak_=0;
-        if(work>PeakGateKhz && high_streak_<PeakHoldWindows)work=PeakGateKhz;
+        if(work>PeakGateKhz && high_streak_<PeakHoldWindows) {
+            work=PeakGateKhz;
+            __atomic_fetch_add(&cliff_gates_,1u,__ATOMIC_RELAXED);
+        }
         asks_[next_%Windows]={work,frame};
         next_=(next_+1u)%Windows;
         if(filled_<Windows)++filled_;
@@ -74,14 +77,24 @@ public:
         uint64_t by=__atomic_load_n(&deaf_,__ATOMIC_ACQUIRE)?due+period:due;
         if(by<soonest)by+=(soonest-by+period-1)/period*period;
         const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
-        __atomic_store_n(&late_,done<=due?0:late || by==due?late+1:0,__ATOMIC_RELEASE);
+        const uint32_t nextLate=done<=due?0:late || by==due?late+1:0;
+        __atomic_store_n(&late_,nextLate,__ATOMIC_RELEASE);
         uint64_t ask=cycles/(by-since)*FrameMargin/1000;
+        /* Gate stray single-frame TURBO spikes from low/mid clocks at 900 MHz NOM; if already at >= 900 MHz
+         * or missing consecutive frames (nextLate >= 2), unlock full TURBO immediately. */
+        if(ask>PeakGateKhz && khz<PeakGateKhz && nextLate<2) {
+            ask=PeakGateKhz;
+            __atomic_fetch_add(&cliff_gates_,1u,__ATOMIC_RELAXED);
+        }
         if(ask>top_khz)ask=top_khz;
         if(ask>__atomic_load_n(&frame_,__ATOMIC_ACQUIRE))__atomic_store_n(&frame_,uint32_t(ask),__ATOMIC_RELEASE);
     }
     /* The GPU went idle: the next work starts at twice what the last asked for (capped at PeakGateKhz unless already above),
-     * until a window has measured it (Linux msm_devfreq_active). An animation opens with its heaviest frame, so never below resumeKhz(). */
+     * until a window has measured it (Linux msm_devfreq_active). An animation opens with its heaviest frame, so never below resumeKhz()
+     * (or resumeFloorOverride when a lightweight keyboard-only wake is active). */
     void pause() {resuming_=true;high_streak_=0;}
+    bool resuming() const {return resuming_;}
+    uint32_t cliffGates() const {return __atomic_load_n(&cliff_gates_,__ATOMIC_RELAXED);}
     uint64_t periodNs() const {return __atomic_load_n(&period_ns_,__ATOMIC_ACQUIRE);}
     uint32_t resumeKhz() const
     {
@@ -92,7 +105,7 @@ public:
         if(p<=12500000ull)return Resume90Khz;
         return Resume60Khz;
     }
-    uint32_t khz() const
+    uint32_t khz(uint32_t resumeFloorOverride=0) const
     {
         uint32_t most=0;
         for(uint32_t age=0;age<filled_;++age) {
@@ -108,7 +121,7 @@ public:
         if(!resuming_)return most;
         uint32_t wake=most*2;
         if(wake>PeakGateKhz && most<=PeakGateKhz)wake=PeakGateKhz;
-        const uint32_t floor=resumeKhz();
+        const uint32_t floor=resumeFloorOverride?resumeFloorOverride:resumeKhz();
         return wake>floor?wake:floor;
     }
 
@@ -118,6 +131,7 @@ private:
     uint8_t filled_=0;
     uint8_t high_streak_=0;                            /* consecutive windows hitting BusyFull or > PeakGateKhz */
     bool resuming_=false;
+    uint32_t cliff_gates_=0;                           /* windows/frames clamped at PeakGateKhz */
     uint32_t frame_=0;                                 /* the most a frame asked for since the last window */
     uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */
     uint64_t last_=0;                                  /* when the last frame began */
