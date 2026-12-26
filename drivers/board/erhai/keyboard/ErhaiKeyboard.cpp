@@ -27,6 +27,7 @@
 #include <Sm8750Irq.h>
 
 extern "C" void sm8750_cpu_input_boost(void);
+extern "C" void sm8750_cpu_key_boost(void);
 extern "C" void sm8750_gpu_input_boost(void);
 extern "C" void sm8750_gpu_key_boost(void);
 
@@ -549,7 +550,7 @@ void counts() {
 }
 void deliverKey(const uint8_t *data,unsigned length) {
     if(!devices[0]) return;
-    sm8750_cpu_input_boost();
+    sm8750_cpu_key_boost();
     sm8750_gpu_key_boost();
     auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
     if(r && devices[0]->handleReport(r)==kIOReturnSuccess) ++session.reports;

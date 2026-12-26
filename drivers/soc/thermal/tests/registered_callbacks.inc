@@ -156,6 +156,7 @@ void IOSleep(unsigned)
 }
 int cpuMode = 2;
 int allClusters = 0;
+int clusterPolicyEnabled = 1;
 uint32_t memoryPeak[2];
 
 #include "../SchedulerCallbacks.inc"
@@ -183,7 +184,7 @@ struct Sm8750Thermal : IOService {
     bool taskDemand = false, fastSwitchReady = true;
     bool start(IOService *);
     void startPolling() {}
-    IOSimpleLock lock, lock1;
+    IOSimpleLock lock, lock1, tgLock;
     uint32_t mmio = 0, mmio1 = 0;
     bool prepareHardware() {
         schedState = {};
@@ -200,6 +201,7 @@ struct Sm8750Thermal : IOService {
         auto &prime = schedState.domains[1];
         prime = makeDomain(kPrimeOpps);
         schedState.fcLock[1] = &lock1;
+        schedState.tgTrackLock = &tgLock;
         schedState.fcSet[1].chan = &mmio1;
         schedState.domainMask[1] = 1ULL << 6;
         schedState.curKhz[1] = kPrimeOpps[0];
@@ -208,12 +210,15 @@ struct Sm8750Thermal : IOService {
         schedState.sched[1].maxLevel = 15;
         schedState.fastSwitchReady = 1;
         schedState.inputBoostDurationAbs = uint64_t(governor::kInputBoostDurationMs) * 1000ULL;
+        schedState.keyBoostDurationAbs = uint64_t(governor::kKeyBoostDurationMs) * 1000ULL;
         schedState.ticksPerMs = 1000ULL;
         clusterPolicy.reset();
         tracker.halfLife = uint64_t(governor::kPeltHalfLifeMs) * 1000ULL;
         tracker.perfPeakHoldAbs = uint64_t(governor::kPerfPeakHoldMs) * 1000ULL;
         tracker.primePeakHoldAbs = uint64_t(governor::kPrimePeakHoldMs) * 1000ULL;
         tracker.bgInheritAbs = uint64_t(governor::kBgInheritMs) * 1000ULL;
+        tracker.burstClearAbs = uint64_t(governor::kBurstIdleClearMs) * 1000ULL;
+        tracker.rapidWakeAbs = uint64_t(governor::kRapidWakeMs) * 1000ULL;
         tracker.base = mach_absolute_time();
         return true;
     }
@@ -225,6 +230,7 @@ struct TestDomain : Sm8750Thermal {
     TestDomain() {
         clockNow = 0;
         allClusters = 0;
+        clusterPolicyEnabled = 1;
         registeredMockTgCount = 0;
         CHECK(start(nullptr));
         CHECK(installed.version == SCHED_PERFCONTROL_CALLBACKS_VERSION_6 && installed.csw && installed.state_update &&
@@ -574,6 +580,7 @@ void testThreadGroupDynamicPlacement()
     Sm8750Thermal hw;
     clockNow = 100000;
     allClusters = 0;
+    clusterPolicyEnabled = 1;
     registeredMockTgs[0] = &tgApp;
     registeredMockTgs[1] = &tgCrit;
     registeredMockTgs[2] = &tgBg;
@@ -692,7 +699,7 @@ void testThreadGroupDynamicPlacement()
     perfcontrol_thread_data p6T{PERFCONTROL_CLASS_NONUI, &p6}, p7T{PERFCONTROL_CLASS_NONUI, &p7};
     installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &idleT, &p6T, nullptr, nullptr);
     installed.csw(CONTEXT_SWITCH, 7, clockNow, 0, &idleT, &p7T, nullptr, nullptr);
-    const auto sumNow = readClusterSummary(clockNow, false);
+    const auto sumNow = readClusterSummary(clockNow);
     CHECK(sumNow.valid && sumNow.primeSaturated && sumNow.perfBusyCores == 0);
     // Launch boost is rejected while Prime is saturated.
     MockTg tgColdSat{0, 104, cluster::kTgFlagUiApp, CLUSTER_TYPE_SMP, 0};
@@ -704,18 +711,83 @@ void testThreadGroupDynamicPlacement()
     // Releasing core 7 within < 4 ms still reads cached summary until 4 ms elapses.
     clockNow += 2000;
     installed.csw(CONTEXT_SWITCH, 7, clockNow, 0, &p7T, &idleT, nullptr, nullptr);
-    CHECK(readClusterSummary(clockNow, false).primeSaturated);
-    clockNow += 3000;  // +5 ms total -> refreshes snapshot
-    CHECK(!readClusterSummary(clockNow, false).primeSaturated);
+    CHECK(readClusterSummary(clockNow).primeSaturated);
+    // Active input uses 2 ms TTL (no per-csw stampede): at +2 ms it refreshes cleanly without force-bypassing < 2 ms.
+    CHECK(!readClusterSummary(clockNow, 2u).primeSaturated);
+    clockNow += 3000;  // +5 ms total -> refreshes under 4 ms TTL too
+    CHECK(!readClusterSummary(clockNow).primeSaturated);
+
+    // 7b. Idle P-group sweep demotes sleeping P-groups after 200 ms and LowPower sweep demotes immediately
+    //     while keeping Critical intact.
+    MockTg tgIdleP{0, 105, cluster::kTgFlagUiApp, CLUSTER_TYPE_SMP, 0};
+    registeredMockTgs[6] = &tgIdleP;
+    registeredMockTgCount = 7;
+    auto idlePDesc = tgIdleP.descriptor();
+    installed.thread_group_init(&idlePDesc);
+    CHECK(tgIdleP.rec == CLUSTER_TYPE_P);
+    clockNow += 100000;  // 100 ms < 200 ms -> stays on P
+    sweepTrackedPrimeTgs(clockNow, cluster::PrimePolicy::Normal, false);
+    CHECK(tgIdleP.rec == CLUSTER_TYPE_P);
+    clockNow += 120000;  // 220 ms >= 200 ms -> idle sweep demotes to E before next light wakeup!
+    sweepTrackedPrimeTgs(clockNow, cluster::PrimePolicy::Normal, false);
+    CHECK(tgIdleP.rec == CLUSTER_TYPE_E && clusterPolicy.idleDemotes >= 1u);
+    // LowPower sweep immediately sheds non-critical P-group while preserving an active Critical group (tgCrit).
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &wsT, nullptr, nullptr);
+    MockTg tgLpmP{0, 106, cluster::kTgFlagUiApp, CLUSTER_TYPE_SMP, 0};
+    registeredMockTgs[7] = &tgLpmP;
+    registeredMockTgCount = 8;
+    auto lpmPDesc = tgLpmP.descriptor();
+    installed.thread_group_init(&lpmPDesc);
+    CHECK(tgLpmP.rec == CLUSTER_TYPE_P && tgCrit.rec == CLUSTER_TYPE_P);
+    clockNow += 10000;
+    sweepTrackedPrimeTgs(clockNow, cluster::PrimePolicy::LowPower, false);
+    CHECK(tgLpmP.rec == CLUSTER_TYPE_E && tgCrit.rec == CLUSTER_TYPE_P);
+
+    // 7c. PERFCONTROL_ATTR_UPDATE / THREAD_GROUP_UPDATE clears lowQosCap on QoS inheritance and raises OPP.
+    governor::ThreadLoad piLoad{clockNow, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, kPerfOpps[15]};
+    perfcontrol_thread_data piBg{PERFCONTROL_CLASS_BACKGROUND, &piLoad, 0, &tgBg.machineData};
+    clockNow += 20000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &piBg, nullptr, nullptr);
+    CHECK(tracker.cores[0].lowQosCap == 1 &&
+          schedState.domains[0].levels[schedState.sched[0].nextLevel].khz <= governor::kPerfHispeedKhz);
+    perfcontrol_thread_data piUpgraded{PERFCONTROL_CLASS_UI, &piLoad, 0, &tgApp.machineData};
+    clockNow += 2000;
+    installed.state_update(PERFCONTROL_ATTR_UPDATE, 0, clockNow, 0, &piUpgraded, nullptr);
+    CHECK(tracker.cores[0].lowQosCap == 0 &&
+          (tracker.cores[0].fastPeak & governor::kFastPeakPerf) != 0 &&
+          schedState.domains[0].levels[schedState.sched[0].nextLevel].khz > governor::kPerfHispeedKhz);
+
+    // 7d. Lightweight keyboard boost raises Perf to 1.3632 GHz (1555 MHz DDR step, NOT 3187 MHz) for 80 ms
+    //     without activating inputBoostActive().
+    installed.csw(CONTEXT_SWITCH, 0, clockNow + 1000, 0, &piUpgraded, &idleT, nullptr, nullptr);
+    clockNow += 5000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &idleT, nullptr, nullptr);
+    schedState.sched[0].nextLevel = 0;
+    schedState.sched[0].lastUpdate = 0;
+    boostKeyNow();
+    const uint32_t keyKhz = schedState.domains[0].levels[schedState.sched[0].nextLevel].khz;
+    CHECK(keyKhz == governor::kKeyBoostFloorPerfKhz && memoryPeak[0] == 1555 * 4000 &&
+          !tracker.inputBoostActive(clockNow) && tracker.keyBoostActive(clockNow) && schedState.keyBoosts == 1u);
+    CHECK(!tracker.keyBoostActive(clockNow + uint64_t(governor::kKeyBoostDurationMs) * 1000ULL));
+
+    // 7e. Live cluster_policy=0 A/B toggle restores CLUSTER_TYPE_SMP cleanly.
+    __atomic_store_n(&clusterPolicyEnabled, 0, __ATOMIC_RELEASE);
+    sweepTrackedPrimeTgs(clockNow, cluster::PrimePolicy::Normal, true);
+    CHECK(tgCrit.rec == CLUSTER_TYPE_SMP);
+    evaluateThreadGroup(&appT, 500, 500, 0, clockNow);
+    CHECK(tgApp.rec == CLUSTER_TYPE_SMP);
+    __atomic_store_n(&clusterPolicyEnabled, 1, __ATOMIC_RELEASE);
 
     // 8. Unregister triggers thread_group_resync(FALSE) -> tgDeinit restores CLUSTER_TYPE_SMP on all groups.
     unregisterPerfcontrol();
     CHECK(tgApp.rec == CLUSTER_TYPE_SMP && tgCrit.rec == CLUSTER_TYPE_SMP &&
           tgBg.rec == CLUSTER_TYPE_SMP && tgGame.rec == CLUSTER_TYPE_SMP &&
-          tgCold.rec == CLUSTER_TYPE_SMP && tgColdSat.rec == CLUSTER_TYPE_SMP);
+          tgCold.rec == CLUSTER_TYPE_SMP && tgColdSat.rec == CLUSTER_TYPE_SMP &&
+          tgIdleP.rec == CLUSTER_TYPE_SMP && tgLpmP.rec == CLUSTER_TYPE_SMP);
     CHECK(tgApp.machineData == 0ULL && tgCrit.machineData == 0ULL &&
           tgBg.machineData == 0ULL && tgGame.machineData == 0ULL &&
-          tgCold.machineData == 0ULL && tgColdSat.machineData == 0ULL);
+          tgCold.machineData == 0ULL && tgColdSat.machineData == 0ULL &&
+          tgIdleP.machineData == 0ULL && tgLpmP.machineData == 0ULL);
     registeredMockTgCount = 0;
 }
 

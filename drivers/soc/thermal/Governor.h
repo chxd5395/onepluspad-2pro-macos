@@ -38,18 +38,29 @@ constexpr uint32_t kInteractiveThreshold = 512;
 constexpr uint32_t kInteractiveMax = 1024;
 constexpr uint32_t kHandoffBoost = 384;
 constexpr uint32_t kRapidWakeBoost = 256;
-// Touch/keyboard/trackpad input boost on the 6-core Perf cluster only (1.9968 GHz, OPP 8, 120 ms),
+// Touch/trackpad/pen input boost on the 6-core Perf cluster only (1.9968 GHz, OPP 8, 120 ms),
 // strictly subordinate to thermalCapKhz via effectiveTargetKhz. Prime stays at 0 so routine gestures
 // never wake or pin the 2-core Prime cluster; heavy UI/compositor work promotes via ClusterPolicy.
 constexpr uint32_t kInputBoostFloorPerfKhz = 1996800;
 constexpr uint32_t kInputBoostFloorPrimeKhz = 0;
 constexpr uint32_t kInputBoostDurationMs = 120;
+// Lightweight keyboard typing boost on the 6-core Perf cluster only (1.3632 GHz, OPP 5, 80 ms):
+// stays within the 1555 MHz DDR memory step (kMemorySteps[0]) and avoids triggering warmInteractiveBurst.
+constexpr uint32_t kKeyBoostFloorPerfKhz = 1363200;
+constexpr uint32_t kKeyBoostDurationMs = 80;
+// Explicit idle-clear (2 ms) and rapid-wake (1 ms) thresholds for the 1.69 GHz interactive burst score.
+constexpr unsigned kBurstIdleClearMs = 2;
+constexpr unsigned kRapidWakeMs = 1;
 
 // Storage commands in flight ask for the same floor: a thread that waits for the disk loads its core too little for the clock to
 // follow, and each wait then costs more CPU time (Linux: schedutil's iowait boost).
 constexpr uint32_t boostTargetKhz(unsigned domain)
 {
   return domain ? kInputBoostFloorPrimeKhz : kInputBoostFloorPerfKhz;
+}
+constexpr uint32_t keyBoostTargetKhz(unsigned domain)
+{
+  return domain ? 0u : kKeyBoostFloorPerfKhz;
 }
 
 // Unified SM8750 dual-cluster DVFS configuration (0 = 6x Oryon Perf, 1 = 2x Oryon Prime):
@@ -161,14 +172,15 @@ inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
 struct ThreadLoad {
   uint64_t stamp;          // last update; 0 before the first switch seen
   uint32_t util;           // wall-clock PELT, kUtilOne = always running
-  uint32_t fiUtil;         // frequency-invariant PELT (kernel/sched/pelt.c), kUtilOne = 100% at max OPP
+  uint32_t fiUtil;         // frequency-invariant PELT (kernel/sched/pelt.c), kUtilOne = 100% at cluster max OPP
   uint32_t fiEst;          // UTIL_EST EWMA of fiUtil (kernel/sched/fair.c util_est_update)
-  uint32_t pad;
+  uint32_t lastMaxKhz;     // cluster maxKhz of last run (0 = unknown); used to rescale fiUtil/fiEst across clusters
   uint64_t highLoadSince = 0;  // timestamp when this thread began sustained heavy load (0 = inactive)
 };
 
-// One core. slot/fiSlot = (stamp - base) << 12 | running << 11 | utilisation in kSlotOne units.
-struct CoreLoad {
+// One core (64 B cacheline-aligned to prevent cross-core false sharing in cores[kCores]).
+// slot/fiSlot = (stamp - base) << 12 | running << 11 | utilisation in kSlotOne units.
+struct alignas(64) CoreLoad {
   uint64_t slot;
   uint64_t fiSlot;
   uint64_t burstSlot;      // (stamp - base) << 12 | floorEligible << 11 | interactive burst score (0..1024)
@@ -222,8 +234,11 @@ class Tracker {
   uint64_t perfPeakHoldAbs = 0;   // timestamp units (0 defaults to halfLife)
   uint64_t primePeakHoldAbs = 0;  // timestamp units (0 defaults to 2 * halfLife)
   uint64_t bgInheritAbs = 0;      // timestamp units (0 defaults to 3/4 * halfLife = 12 ms at 16 ms halfLife)
+  uint64_t burstClearAbs = 0;     // timestamp units (0 defaults to halfLife >> 3 = 2 ms at 16 ms halfLife)
+  uint64_t rapidWakeAbs = 0;      // timestamp units (0 defaults to halfLife >> 4 = 1 ms at 16 ms halfLife)
   uint64_t base = 0;              // a timestamp before the first switch
   uint64_t inputBoostUntilAbs = 0;
+  uint64_t keyBoostUntilAbs = 0;
   bool storageBusy = false;
   CoreLoad cores[kCores]{};
 
@@ -237,16 +252,33 @@ class Tracker {
     }
   }
 
+  void boostKey(uint64_t now, uint64_t durationAbs)
+  {
+    if (!durationAbs) return;
+    const uint64_t until = now + durationAbs;
+    uint64_t prev = __atomic_load_n(&keyBoostUntilAbs, __ATOMIC_RELAXED);
+    while (until > prev &&
+           !__atomic_compare_exchange_n(&keyBoostUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+  }
+
   bool inputBoostActive(uint64_t now) const
   {
     const uint64_t until = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_ACQUIRE);
     return until != 0 && now < until;
   }
 
+  bool keyBoostActive(uint64_t now) const
+  {
+    const uint64_t until = __atomic_load_n(&keyBoostUntilAbs, __ATOMIC_ACQUIRE);
+    return until != 0 && now < until;
+  }
+
   uint32_t boostFloorKhz(unsigned domain, uint64_t now) const
   {
     if (__atomic_load_n(&storageBusy, __ATOMIC_ACQUIRE)) return boostTargetKhz(domain);
-    return inputBoostActive(now) ? boostTargetKhz(domain) : 0u;
+    if (inputBoostActive(now)) return boostTargetKhz(domain);
+    return keyBoostActive(now) ? keyBoostTargetKhz(domain) : 0u;
   }
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread. `on` had been runnable for `onWait`.
@@ -291,6 +323,7 @@ class Tracker {
         off->fiUtil = moveToward(off->fiUtil, scale, f);
       }
       off->stamp = now;
+      if (maxKhz) off->lastMaxKhz = maxKhz;
       if (off->fiUtil > off->fiEst) off->fiEst = off->fiUtil;
       leftWall = off->util >> 10;
       leftFi = off->fiUtil >> 10;
@@ -310,8 +343,10 @@ class Tracker {
     const uint64_t prevBurstSlot = __atomic_load_n(&core.burstSlot, __ATOMIC_RELAXED);
     const uint64_t bStamp = base + (prevBurstSlot >> 12);
     uint32_t burst = uint32_t(prevBurstSlot & 2047u);
-    if (!off && on && halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
-        (now - core.lastIdleStamp) >= (halfLife >> 4)) {
+    const uint64_t clearThreshold = burstClearAbs ? burstClearAbs : (halfLife >> 3);
+    const uint64_t rapidThreshold = rapidWakeAbs ? rapidWakeAbs : (halfLife >> 4);
+    if (!off && on && clearThreshold && core.lastIdleStamp && now >= core.lastIdleStamp &&
+        (now - core.lastIdleStamp) >= clearThreshold) {
       // Clear stale burst history when waking from >= 2 ms idle so periodic background timers
       // across the 6-core cluster cannot accumulate into a permanent 1.69 GHz cluster floor.
       burst = 0;
@@ -321,8 +356,8 @@ class Tracker {
     if (on && floorEligible) {
       if (off) {
         burst += kHandoffBoost;
-      } else if (halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
-                 (now - core.lastIdleStamp) < (halfLife >> 5)) {
+      } else if (rapidThreshold && core.lastIdleStamp && now >= core.lastIdleStamp &&
+                 (now - core.lastIdleStamp) < rapidThreshold) {
         burst += kRapidWakeBoost;
       }
     }
@@ -352,6 +387,17 @@ class Tracker {
         on->fiUtil = fade(on->fiUtil, f);
       }
       on->stamp = now;
+      if (maxKhz && on->lastMaxKhz && on->lastMaxKhz != maxKhz) {
+        // Rescale cluster-relative frequency-invariant load across Perf <-> Prime migration so
+        // Perf 3.53 GHz doesn't overshoot Prime to 4.32 GHz and Prime -> Perf doesn't undershoot.
+        auto rescale = [&](uint32_t v) -> uint32_t {
+          const uint64_t scaled = (uint64_t(v) * on->lastMaxKhz + maxKhz / 2u) / maxKhz;
+          return scaled > kUtilOne ? kUtilOne : uint32_t(scaled);
+        };
+        on->fiUtil = rescale(on->fiUtil);
+        on->fiEst = rescale(on->fiEst);
+      }
+      if (maxKhz) on->lastMaxKhz = maxKhz;
       const uint32_t activeFi = on->fiEst > on->fiUtil ? on->fiEst : on->fiUtil;
       const uint32_t inWallSlot = on->util >> 10;
       const uint32_t inFiSlot = activeFi >> 10;
@@ -463,9 +509,36 @@ class Tracker {
     return current > peak ? current : peak;
   }
 
+  // Called on PERFCONTROL_ATTR_UPDATE / THREAD_GROUP_UPDATE when a running thread changes QoS class
+  // (e.g. priority/voucher inheritance) or adopts a new thread group (config_sched_auto_join).
+  // Lock-free and wake-safe: clears lowQosCap immediately on upgrade to prevent priority inversion.
+  // Returns true only when frequency constraints actually relaxed (lowQosCap cleared, fastPeak gained,
+  // or interactive floor newly enabled on an active burst).
+  bool updateRunningAttrs(unsigned cpu, uint8_t fastPeakFlags, bool lowQosCap, bool floorEligible)
+  {
+    if (cpu >= kCores) return false;
+    CoreLoad &core = cores[cpu];
+    const uint64_t slot = __atomic_load_n(&core.slot, __ATOMIC_RELAXED);
+    if (!(slot >> 11 & 1)) return false;
+    const uint8_t prevFast = __atomic_load_n(&core.fastPeak, __ATOMIC_RELAXED);
+    const bool prevLowQos = __atomic_load_n(&core.lowQosCap, __ATOMIC_RELAXED) != 0;
+    const uint64_t prevBurst = __atomic_load_n(&core.burstSlot, __ATOMIC_RELAXED);
+    const bool prevFloor = (prevBurst >> 11 & 1) != 0;
+    if (fastPeakFlags != prevFast) __atomic_store_n(&core.fastPeak, fastPeakFlags, __ATOMIC_RELAXED);
+    if (!lowQosCap && prevLowQos) __atomic_store_n(&core.bgInheritUntil, 0ULL, __ATOMIC_RELAXED);
+    if (lowQosCap != prevLowQos)
+      __atomic_store_n(&core.lowQosCap, lowQosCap ? uint8_t(1) : uint8_t(0), __ATOMIC_RELAXED);
+    const uint64_t nextBurst = floorEligible ? (prevBurst | (1ULL << 11)) : (prevBurst & ~(1ULL << 11));
+    if (nextBurst != prevBurst) __atomic_store_n(&core.burstSlot, nextBurst, __ATOMIC_RELAXED);
+    return (prevLowQos && !lowQosCap) ||
+           ((fastPeakFlags & ~prevFast) != 0) ||
+           (!prevFloor && floorEligible && (prevBurst & 2047u) >= kInteractiveThreshold);
+  }
+
   // Non-destructive per-core frequency request at `now` matching schedutil's max(util_avg, util_est)
-  // with per-domain headroom (25% Perf, ~17.6% Prime), saturation jump, and two-stage Prime peak gate.
-  uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz, unsigned domain = 0) const
+  // with per-domain headroom (25% Perf, ~17.6% Prime), saturation jump, and two-stage sweet-spot peak gate.
+  uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
+                   unsigned domain = 0, uint32_t effMaxKhz = 0) const
   {
     if (cpu >= kCores || !maxKhz) return 0;
     const CoreLoad &core = cores[cpu];
@@ -508,7 +581,7 @@ class Tracker {
     // - Perf (domain 0): hold short non-interactive bursts at 1.9968 GHz (OPP 8) until 16 ms sustained load;
     //   BACKGROUND/UTILITY threads may only inherit an outgoing foreground peak during the 12 ms window.
     // - Prime (domain 1): hold short bursts at 2.6496 GHz (OPP 7) until 32 ms sustained load.
-    // Established peak threads (fi >= 90%) and cluster-appropriate fast-peak workloads bypass the gate.
+    // Established peak threads (fi >= 90% of effective ceiling) and cluster-appropriate fast-peak workloads bypass the gate.
     const uint32_t hispeedKhz = cfg.hispeedKhz;
     if (req > hispeedKhz && maxKhz > hispeedKhz) {
       const uint64_t holdAbs = domain ? (primePeakHoldAbs ? primePeakHoldAbs : (halfLife * 2))
@@ -517,11 +590,14 @@ class Tracker {
       const bool lowQos = domain == 0 && __atomic_load_n(&core.lowQosCap, __ATOMIC_RELAXED) != 0;
       const uint64_t inheritUntil = lowQos ? __atomic_load_n(&core.bgInheritUntil, __ATOMIC_RELAXED) : 0ULL;
       const bool allowBgInherit = !lowQos || (inheritUntil != 0ULL && now < inheritUntil);
-      const bool sustainedCsw = !lowQos && running && sinceHigh && now >= sinceHigh && (now - sinceHigh) >= holdAbs;
+      const bool sustainedCsw = allowBgInherit && running && sinceHigh && now >= sinceHigh && (now - sinceHigh) >= holdAbs;
       const bool sustainedRun =
-          !lowQos && running && wall * 1000u >= kPrimeHighWallPermille * kSlotOne &&
+          allowBgInherit && running && wall * 1000u >= kPrimeHighWallPermille * kSlotOne &&
           now >= wStamp && (now - wStamp) >= (holdAbs + halfLife);
-      const bool establishedPeak = running && allowBgInherit && fi * 1000u >= kBoostPermille * kSlotOne;
+      const uint32_t peakRefKhz = (effMaxKhz && effMaxKhz < maxKhz) ? effMaxKhz : maxKhz;
+      const bool establishedPeak =
+          running && allowBgInherit &&
+          uint64_t(maxKhz) * fi * 1000u >= uint64_t(peakRefKhz) * kBoostPermille * kSlotOne;
       const uint8_t fastMask = domain ? kFastPeakPrime : kFastPeakPerf;
       const bool fastTrack = !lowQos && running && (__atomic_load_n(&core.fastPeak, __ATOMIC_RELAXED) & fastMask) != 0;
       if (!sustainedCsw && !sustainedRun && !establishedPeak && !fastTrack) req = hispeedKhz;
@@ -598,11 +674,12 @@ class Tracker {
   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
                            uint32_t thermalCapKhz = 0, unsigned domain = 0) const
   {
+    const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
     uint32_t peak = 0;
     for (uint64_t m = coreMask; m; m &= m - 1) {
       const unsigned cpu = unsigned(__builtin_ctzll(m));
       if (cpu >= kCores) continue;
-      uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, domain);
+      uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, domain, cap);
       if (domain == 0) {
         const uint32_t burstFloor = coreInteractiveFloorKhz(cpu, now);
         if (burstFloor > req) req = burstFloor;
@@ -614,7 +691,6 @@ class Tracker {
       if (req > peak) peak = req;
     }
     const uint32_t boostFloor = boostFloorKhz(domain, now);
-    const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
     return effectiveTargetKhz(cap, peak, boostFloor);
   }
 };

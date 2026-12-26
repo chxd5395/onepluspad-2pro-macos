@@ -659,6 +659,70 @@ void testDualClusterDvfsAndPrimePeakGate()
     CHECK(tr.domainAllCoresBusy(primeMask, tb + 52500ULL * kUs));
     tr.contextSwitch(7, tb + 53000ULL * kUs, &launch, nullptr, kPrimeOpps[13], kPrimeOpps[15]);
     CHECK(tr.cores[7].fastPeak == governor::kFastPeakNone && !tr.domainAllCoresBusy(primeMask, tb + 53000ULL * kUs));
+
+    // 6. CoreLoad cacheline alignment, Prime establishedPeak under cap1 (3.8016 GHz), mid-heavy FG->BG
+    //    12 ms inheritance, explicit 2 ms/1 ms burst thresholds at 16 ms PELT, and cross-cluster rescaling.
+    static_assert(alignof(governor::CoreLoad) >= 64, "CoreLoad must be cacheline-aligned");
+
+    // 6a. Prime establishedPeak scales against effective cap (3.8016 GHz -> 90% = 3.421 GHz -> ~79.2% of 4.32 GHz).
+    const uint64_t tCap = tb + 80000ULL * kUs;
+    governor::ThreadLoad primeEst{tCap, governor::kUtilOne * 95 / 100, governor::kUtilOne * 83 / 100,
+                                  governor::kUtilOne * 83 / 100, kPrimeOpps[15]};
+    tr.contextSwitch(7, tCap, nullptr, &primeEst, kPrimeOpps[13], kPrimeOpps[15]);
+    // Without effMaxKhz (4.32 GHz ref), 83% < 90% holds at 2.65 GHz; with cap1=3.8016 GHz ref, unlocks 3.8016 GHz!
+    CHECK(tr.liveKhz(7, tCap + 5000ULL * kUs, kPrimeOpps[13], kPrimeOpps[15], 1) == governor::kPrimeHispeedKhz);
+    CHECK(tr.domainDemandKhz(1ULL << 7, tCap + 5000ULL * kUs, kPrimeOpps[13], kPrimeOpps[15],
+                             governor::kPrimeDefaultCapKhz, 1) == 3801600u);
+
+    // 6b. Mid-heavy foreground (wall >= 85%, fi = 65% < 90%, sustained >= 16 ms) -> BG inherits > 1.9968 GHz
+    //     for < 12 ms via allowBgInherit on sustainedCsw, then clamps to 1.9968 GHz at >= 12 ms.
+    const uint64_t tMidBg = tCap + 30000ULL * kUs;
+    governor::ThreadLoad midFg{tMidBg, governor::kUtilOne * 92 / 100, governor::kUtilOne * 65 / 100, 0, kPerfOpps[15]};
+    governor::ThreadLoad midBg{tMidBg, governor::kUtilOne * 92 / 100, governor::kUtilOne * 65 / 100, 0, kPerfOpps[15]};
+    tr.contextSwitch(2, tMidBg, nullptr, &midFg, kPerfOpps[12], kPerfOpps[15], true, 0, false,
+                     governor::kFastPeakNone, false);
+    tr.contextSwitch(2, tMidBg + 20000ULL * kUs, &midFg, &midBg, kPerfOpps[12], kPerfOpps[15], false, 0, false,
+                     governor::kFastPeakNone, true);
+    CHECK(tr.liveKhz(2, tMidBg + 25000ULL * kUs, kPerfOpps[12], kPerfOpps[15], 0) > governor::kPerfHispeedKhz);
+    CHECK(tr.liveKhz(2, tMidBg + 32000ULL * kUs, kPerfOpps[12], kPerfOpps[15], 0) == governor::kPerfHispeedKhz);
+
+    // 6c. Explicit 2 ms idle-clear and 1 ms rapid-wake thresholds at 16 ms PELT half-life.
+    governor::Tracker trBurst;
+    trBurst.halfLife = uint64_t(governor::kPeltHalfLifeMs) * 1000ULL * kUs;
+    trBurst.burstClearAbs = uint64_t(governor::kBurstIdleClearMs) * 1000ULL * kUs;
+    trBurst.rapidWakeAbs = uint64_t(governor::kRapidWakeMs) * 1000ULL * kUs;
+    trBurst.base = 0;
+    uint64_t tB = 100000ULL * kUs;
+    governor::ThreadLoad buA{tB, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    trBurst.contextSwitch(0, tB, nullptr, &buA, kPerfOpps[0], kPerfOpps[15]);
+    tB += 200ULL * kUs;
+    trBurst.contextSwitch(0, tB, &buA, nullptr, kPerfOpps[0], kPerfOpps[15]);
+    tB += 800ULL * kUs;  // 0.8 ms < 1 ms -> rapid wake boost applies
+    trBurst.contextSwitch(0, tB, nullptr, &buA, kPerfOpps[0], kPerfOpps[15]);
+    CHECK((trBurst.cores[0].burstSlot & 2047u) >= governor::kRapidWakeBoost);
+    tB += 200ULL * kUs;
+    trBurst.contextSwitch(0, tB, &buA, nullptr, kPerfOpps[0], kPerfOpps[15]);
+    tB += 1500ULL * kUs;  // 1.5 ms < 2 ms -> decayed but NOT cleared to zero
+    trBurst.contextSwitch(0, tB, nullptr, &buA, kPerfOpps[0], kPerfOpps[15]);
+    CHECK((trBurst.cores[0].burstSlot & 2047u) > 0u);
+    tB += 200ULL * kUs;
+    trBurst.contextSwitch(0, tB, &buA, nullptr, kPerfOpps[0], kPerfOpps[15]);
+    tB += 2200ULL * kUs;  // 2.2 ms >= 2 ms -> cleared to zero
+    trBurst.contextSwitch(0, tB, nullptr, &buA, kPerfOpps[0], kPerfOpps[15]);
+    CHECK((trBurst.cores[0].burstSlot & 2047u) == 0u);
+
+    // 6d. Cross-cluster capacity rescaling (Perf 3.5328 GHz <-> Prime 4.32 GHz).
+    governor::ThreadLoad mig{tB, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, kPerfOpps[15]};
+    trBurst.contextSwitch(6, tB, nullptr, &mig, kPrimeOpps[7], kPrimeOpps[15]);
+    // 1.0 * 3532800 / 4320000 = 0.8178 (no overshoot to 1.0 on Prime).
+    CHECK(mig.lastMaxKhz == kPrimeOpps[15] && mig.fiUtil < governor::kUtilOne * 85 / 100 &&
+          mig.fiUtil > governor::kUtilOne * 78 / 100);
+    mig.fiUtil = governor::kUtilOne * 60 / 100;
+    mig.fiEst = mig.fiUtil;
+    trBurst.contextSwitch(1, tB, nullptr, &mig, kPerfOpps[8], kPerfOpps[15]);
+    // 0.60 * 4320000 / 3532800 = 0.7337 (no undershoot back on Perf).
+    CHECK(mig.lastMaxKhz == kPerfOpps[15] && mig.fiUtil > governor::kUtilOne * 70 / 100 &&
+          mig.fiUtil < governor::kUtilOne * 77 / 100);
 }
 
 void testClusterPolicyStateMachine()
@@ -790,6 +854,23 @@ void testClusterPolicyStateMachine()
     CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication, sizeof(bgLaunch), 3530,
                             PrimePolicy::Normal, false) == Recommendation::None);  // backgrounded -> launch cleared
     CHECK(!ClusterPolicy::launchActive(&bgLaunch));
+    // Idle sweep demotes silent P-group to E while preserving its last-active timestamp; a later
+    // Cmd+Tab (> 500 ms idle, util == 0) must NOT spuriously wake Prime.
+    bool keepTracked = true;
+    CHECK(pol.sweepTrackedPrime(&bgLaunch, 3800, PrimePolicy::Normal, false, &keepTracked) == Recommendation::E);
+    CHECK(!keepTracked && detail::unpackRec(bgLaunch) == detail::kRecE);
+    CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication | kTgFlagUiApp, sizeof(bgLaunch), 4100,
+                            PrimePolicy::Normal, false) == Recommendation::None);
+    CHECK(!ClusterPolicy::launchActive(&bgLaunch) && detail::unpackRec(bgLaunch) == detail::kRecE);
+    // Switching foreground to an actively busy app (>= 30% util) or entering Game Mode still admits launch.
+    uint64_t busySwitch = 0;
+    CHECK(pol.onInit(&busySwitch, 73, kTgFlagApplication, sizeof(busySwitch), 3000, PrimePolicy::Normal, false) ==
+          Recommendation::E);
+    CHECK(pol.evaluate(&busySwitch, PerfClass::NonUi, 450, 0, false, false, 4195, PrimePolicy::Normal) ==
+          Recommendation::None);
+    CHECK(pol.onFlagsUpdate(&busySwitch, kTgFlagApplication | kTgFlagUiApp, sizeof(busySwitch), 4200,
+                            PrimePolicy::Normal, false) == Recommendation::P);
+    CHECK(ClusterPolicy::launchActive(&busySwitch));
 
     // Independent single-thread foreground heavy path + Perf-busy spillover + input boost:
     // - Medium foreground load (fi=750, wall=800 < 85%) stays on Perf even at high Perf OPP.
@@ -913,12 +994,19 @@ void testClusterPolicyStateMachine()
     CHECK(pol.evaluate(&rtWord, PerfClass::Realtime, 200, 1600, false, false, 5015, PrimePolicy::Normal) ==
           Recommendation::P);
 
-    // Multi-core saturation spillover: Perf busy + >= 3 ms wait promotes immediately when Prime has room.
+    // Multi-core saturation spillover: Perf busy + >= 3 ms wait promotes immediately when Prime has room,
+    // and can override foreground cooldown when Prime has idle headroom (but not when Prime is saturated).
     uint64_t compileWord = 0;
     CHECK(pol.onInit(&compileWord, 64, 0, sizeof(compileWord), 6000, PrimePolicy::Normal, false) ==
           Recommendation::E);
     CHECK(pol.evaluate(&compileWord, PerfClass::NonUi, 600, 3200, true, false, 6002, PrimePolicy::Normal) ==
           Recommendation::P);
+    CHECK(pol.evaluate(&compileWord, PerfClass::NonUi, 100, 0, false, false, 6060, PrimePolicy::Normal) ==
+          Recommendation::E);  // enters 32 ms foreground cooldown
+    CHECK(pol.evaluate(&compileWord, PerfClass::NonUi, 600, 3200, true, false, 6065, PrimePolicy::Normal,
+                       600, true, false, true) == Recommendation::None);  // Prime saturated -> wait out cooldown
+    CHECK(pol.evaluate(&compileWord, PerfClass::NonUi, 600, 3200, true, false, 6070, PrimePolicy::Normal,
+                       600, true, false, false) == Recommendation::P);    // Prime has headroom -> emergency spill!
 }
 
 void testUninterruptedQuantumRise()
