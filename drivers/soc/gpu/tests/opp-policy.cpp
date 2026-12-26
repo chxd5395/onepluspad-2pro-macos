@@ -121,11 +121,11 @@ static void testIdleAndResume()
     g.desk.count();
     g.desk.run(&caret,2000);
     CHECK(g.desk.mhz()<200);
-    // The first frame of an animation is a whole desktop's: 4 million cycles make its refresh.
+    // The first frame of an animation is a whole desktop's: 4 million cycles make its 120 Hz refresh at L8 (660 MHz, SVS_L0).
     g.desk.run(nullptr,200);
     CHECK(g.dcvs.isIdle());
     g.desk.run(&video,5);
-    CHECK(g.dcvs.khz(g.dcvs.level())>=700000);
+    CHECK(g.dcvs.khz(g.dcvs.level())==660000);
 }
 
 /* A submission between the look that finds the GPU idle and the mark of it. */
@@ -335,19 +335,19 @@ static void testInputPrewakeAndBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.level()==1 && power.phase()==A830PowerActive);
 
-    // 1. Active GPU: sm8750_gpu_input_boost wakes thread and jumps to 734 MHz immediately, then drops on time at 300 ms.
+    // 1. Active GPU: sm8750_gpu_input_boost wakes thread and jumps to 660 MHz (L8 SVS_L0, bus_min=4) at 120 Hz, then drops at 160 ms.
     const uint32_t wakesBefore=gEnv.wakes;
     sm8750_gpu_input_boost();
     CHECK(gEnv.wakes==wakesBefore+1);
     const uint64_t boostStart=gEnv.now;
     uint64_t next=dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000);
-    gEnv.now=boostStart+299*Ms;
+    CHECK(dcvs.khz(dcvs.level())==660000 && dcvs.bus()==4);
+    gEnv.now=boostStart+159*Ms;
     next=dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000 && next==boostStart+300*Ms);
-    gEnv.now=boostStart+300*Ms;
+    CHECK(dcvs.khz(dcvs.level())==660000 && next==boostStart+160*Ms);
+    gEnv.now=boostStart+160*Ms;
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.level()==1);
+    CHECK(dcvs.level()==1 && dcvs.bus()==2);
 
     // 2. Quiet past idleMs: enters full slumber; slumber must not schedule 16 ms touch polling.
     gEnv.now+=600*Ms;
@@ -357,13 +357,13 @@ static void testInputPrewakeAndBoost()
     CHECK(power.phase()==A830PowerSlumber);
     CHECK(next>=gEnv.now+500*Ms);
 
-    // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes GPU at 734 MHz before any Metal submit.
+    // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes GPU at 660 MHz / bus_min=4 before any Metal submit.
     const uint32_t wakesSlumber=gEnv.wakes;
     sm8750_gpu_input_boost();
     CHECK(gEnv.wakes==wakesSlumber+1);
     gEnv.now+=1*Ms;
     dcvs.serviceTick(gEnv.now);
-    CHECK(power.phase()==A830PowerActive && dcvs.khz(dcvs.level())==734000);
+    CHECK(power.phase()==A830PowerActive && dcvs.khz(dcvs.level())==660000 && dcvs.bus()==4);
 
     // 4. Thermal/external ceiling still dominates touch boost.
     adreno830_dcvs_set_ceiling(525000);
@@ -371,6 +371,128 @@ static void testInputPrewakeAndBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.khz(dcvs.level())==525000);
     adreno830_dcvs_set_ceiling(0);
+}
+
+static void testEfficiencyCurveAndCliffGating()
+{
+    constexpr uint64_t Ms=1000000ull;
+
+    // 1. Two-stage cliff gating (>900 MHz NOM) and short 2-window high-frequency tail decay.
+    {
+        A830Governor gov;
+        uint64_t now=100*Ms;
+        // First saturated 16 ms window at 607 MHz (raw 2x = 1214 MHz) is gated at 900 MHz NOM.
+        gov.window(now,607000,950);
+        CHECK(gov.khz()==A830Governor::PeakGateKhz);
+        // Second consecutive saturated window (32 ms sustained) unlocks TURBO (>900 MHz).
+        now+=16*Ms;
+        gov.window(now,900000,950);
+        CHECK(gov.khz()>A830Governor::PeakGateKhz);
+        // Light window 1 (peak age = 1 < PeakTailWindows): holds TURBO for 1 more window (no thrashing).
+        now+=16*Ms;
+        gov.window(now,1100000,100);
+        CHECK(gov.khz()>A830Governor::PeakGateKhz);
+        // Light window 2 (peak age = 2 >= PeakTailWindows): drops immediately back to <= 900 MHz NOM.
+        now+=16*Ms;
+        gov.window(now,1100000,100);
+        CHECK(gov.khz()==A830Governor::PeakGateKhz);
+        // After remaining 4 windows age out (total 6 windows = 96 ms), falls cleanly to light load demand.
+        for(unsigned i=0;i<4;++i) {now+=16*Ms;gov.window(now,900000,100);}
+        CHECK(gov.khz()<200000);
+        // Pause/resume from mid-range (607 MHz) doubles up to NOM (900 MHz), not TURBO (1100 MHz).
+        now+=16*Ms;
+        gov.window(now,607000,750);
+        gov.pause();
+        CHECK(gov.khz()==A830Governor::PeakGateKhz);
+    }
+
+    // 2. Refresh-rate-adaptive ResumeKhz and touchBoostTargetKhz across 144 / 120 / 90 / 60 Hz.
+    {
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        A830DcvsConfig c;
+        c.acd=true;c.initialLevel=1;c.initialBus=2;c.idleWindowMs=250;
+        initBin2(power,recovery,dcvs,c);
+        dcvs.serviceTick(gEnv.now);
+        const struct {uint64_t periodNs;uint32_t wantKhz;uint8_t wantBusMin;} modes[]={
+            {6944444ull,  734000u, 6u},   // 144 Hz -> L9 (SVS_L1, bus_min 6)
+            {8333333ull,  660000u, 4u},   // 120 Hz -> L8 (SVS_L0, bus_min 4)
+            {11111111ull, 607000u, 4u},   // 90 Hz  -> L7 (SVS, bus_min 4)
+            {16666667ull, 525000u, 2u},   // 60 Hz  -> L6 (LOW_SVS_L2, bus_min 2)
+        };
+        for(const auto &m:modes) {
+            gEnv.now+=200*Ms;
+            dcvs.serviceTick(gEnv.now);
+            dcvs.noteFrame(gEnv.now,gEnv.now+2*Ms,gEnv.now+m.periodNs,m.periodNs);
+            CHECK(dcvs.touchBoostTargetKhz()==m.wantKhz);
+            sm8750_gpu_input_boost();
+            gEnv.now+=1*Ms;
+            dcvs.serviceTick(gEnv.now);
+            CHECK(dcvs.khz(dcvs.level())==m.wantKhz && dcvs.bus()==m.wantBusMin);
+            gEnv.now+=160*Ms;
+            dcvs.serviceTick(gEnv.now);
+        }
+    }
+
+    // 3. Lightweight keyboard boost (443 MHz / 100 ms / bus_min=2) and no heavy slumber pre-wake.
+    {
+        resetAll();
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        A830PowerConfig pc;
+        pc.slumber=A830SlumberFull;pc.idleMs=500;pc.touchPrewake=true;
+        CHECK(power.init(pc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+        CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
+        power.start(1,2);
+        A830DcvsConfig c;
+        c.acd=true;c.initialLevel=1;c.initialBus=2;c.idleWindowMs=250;
+        static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
+        static const Sm8750TsensIo sensors={nullptr,tsens};
+        temperature=450;
+        CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
+        CHECK(dcvs.start()==kIOReturnSuccess);
+        dcvs.serviceTick(gEnv.now);
+
+        sm8750_gpu_key_boost();
+        const uint64_t keyStart=gEnv.now;
+        uint64_t next=dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.khz(dcvs.level())==443000 && dcvs.bus()==2);
+        gEnv.now=keyStart+99*Ms;
+        next=dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.khz(dcvs.level())==443000 && next==keyStart+100*Ms);
+        gEnv.now=keyStart+100*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.level()==1 && dcvs.bus()==2);
+
+        // Enter slumber: keyboard boost must not trigger heavy touch pre-wake.
+        gEnv.now+=600*Ms;
+        dcvs.serviceTick(gEnv.now);
+        gEnv.now+=600*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(power.phase()==A830PowerSlumber);
+        sm8750_gpu_key_boost();
+        gEnv.now+=1*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(power.phase()==A830PowerSlumber && power.stats().touchWakes==0);
+    }
+
+    // 4. Dynamic [bus_min, bus, bus_max] DDR bus voting and hysteresis.
+    {
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        A830DcvsConfig c;
+        c.acd=true;c.initialLevel=8;c.initialBus=6;   // L8 (660 MHz): bus_min=4, bus=6, bus_max=8
+        initBin2(power,recovery,dcvs,c);
+        CHECK(dcvs.busMinOf(8)==4 && dcvs.busOf(8)==6 && dcvs.busMaxOf(8)==8);
+        // Idle or boost-only low-busy uses bus_min (4); low active (<300) drops to bus_min (4).
+        CHECK(dcvs.busFor(8,0,true,false)==4);
+        CHECK(dcvs.busFor(8,400,false,true)==4);
+        CHECK(dcvs.busFor(8,250,false,false)==4);
+        // Moderate busy (500) uses nominal bus (6); saturated (>=850) steps to bus_max (8).
+        CHECK(dcvs.busFor(8,500,false,false)==6);
+        CHECK(dcvs.busFor(8,850,false,false)==8);
+        // Fixed mode always returns nominal busOf().
+        c.governor=false;c.fixedLevel=8;
+        initBin2(power,recovery,dcvs,c);
+        CHECK(dcvs.busFor(8,0,true,false)==6 && dcvs.busFor(8,950,false,false)==6);
+    }
 }
 
 int main()
@@ -385,7 +507,8 @@ int main()
     testIdleAndResume();
     testIdleRace();
     testInputPrewakeAndBoost();
+    testEfficiencyCurveAndCliffGating();
     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
                 "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "
-                "input pre-wake and boost\n");
+                "input pre-wake and boost, efficiency curve cliff gating, refresh-adaptive boost, key boost, dynamic DDR bus\n");
 }
