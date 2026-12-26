@@ -50,7 +50,7 @@ struct MsiReceiver {
     io.write(kDbiMsiStatus, vectors);
     (void)io.read(kDbiMsiMask);   // a level line: down before the end of the interrupt
     ++taken;
-    if (vectors & ((1u << kMsiVectorCe) - 1)) ++takenMhi;
+    if (vectors & ((1u << kMsiVectorCe) - 1)) __atomic_add_fetch(&takenMhi, 1ull, __ATOMIC_RELEASE);
     if (vectors & 1u << kMsiVectorCe) ++takenCe;
     if (vectors & 1u << kMsiVectorDp) ++takenDp;
     return vectors;
@@ -65,9 +65,9 @@ struct MsiReceiver {
   }
 };
 
-// The longest sleep: the clock of everything counted in seconds (scan periods, join timeouts), and the most a lost interrupt
-// can hold a frame back, about the first timeout of a TCP connection (RFC 6298 section 2: 1 s).
-constexpr uint32_t kSleepMaxMs = 1000;
+// The longest sleep when no shorter timer or deadline is armed (matching Sm8750Irq.h kLongestWaitMs = 60 s):
+// callers pass exact upcoming deadlines (scan, stats, AWDL sync, MHI idle) so an idle desktop wakes at most once a minute.
+constexpr uint32_t kSleepMaxMs = 60000;
 // The longest sleep after an interrupt was lost, until one comes again: the receive ring's 2048 entries hold 12 ms at 2 Gbit/s.
 constexpr uint32_t kSleepLostMs = 10;
 // A ring's interrupt waits at most 4 ms (kCeStatusIrqUs): a shorter sleep says nothing about a lost one.

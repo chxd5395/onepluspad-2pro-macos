@@ -161,7 +161,7 @@ static void sleep()
   p.ring = [] { return false; };
   p.count = 2;
   CHECK(sleepForWork(w, p, 1000) == Slept::interrupt && !w.inARow);
-  CHECK(sleepForWork(w, p, 1000) == Slept::clock && p.waitedMs == kSleepMaxMs && w.lost == 2);
+  CHECK(sleepForWork(w, p, kSleepMaxMs) == Slept::clock && p.waitedMs == kSleepMaxMs && w.lost == 2);
   p.onLine = false;                                                      // no line at all
   CHECK(sleepForWork(w, p, 1000) == Slept::clock && p.waitedMs == kSleepLostMs);
 }
