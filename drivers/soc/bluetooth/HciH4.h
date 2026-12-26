@@ -70,6 +70,7 @@ class H4Decoder {
         header_ = headerLength(b);
         if (!header_) {
           ++stats_.resyncs;
+          lost_ = true;
           continue;
         }
         type_ = b;
@@ -87,6 +88,7 @@ class H4Decoder {
         if (need_ > kMax) {
           skip_ = true;
           ++stats_.oversized;
+          lost_ = true;
         }
         if (payload) continue;
       }
@@ -99,12 +101,14 @@ class H4Decoder {
     return n;
   }
   bool idle() const { return type_ == 0; }
+  // A byte that starts no packet, or a length that no packet has: "a reset is needed" (Vol 4 Part A 4).
+  bool lost() const { return lost_; }
   const Stats &stats() const { return stats_; }
   void reset()
   {
     type_ = 0;
     have_ = need_ = header_ = 0;
-    skip_ = false;
+    skip_ = lost_ = false;
   }
 
  private:
@@ -133,11 +137,17 @@ class H4Decoder {
   uint8_t buf_[kMax] = {};
   uint8_t type_ = 0;
   size_t have_ = 0, need_ = 0, header_ = 0;
-  bool skip_ = false;
+  bool skip_ = false, lost_ = false;
   Stats stats_;
 };
 
 // Events: [code][parameter length][parameters].
+// The controller says that it failed: Hardware Error, or the vendor event that this one sends when its firmware crashes. About 1.2 MB of
+// its memory follow without H4 framing, then it starts again without what the host had set.
+inline bool controllerFailed(const uint8_t *ev, size_t len)
+{
+  return ev[0] == kEvHardwareError || (ev[0] == kEvVendor && len >= 4 && ev[2] == 0x01 && ev[3] == 0x09);
+}
 struct CommandComplete {
   uint8_t ncmd = 0;
   uint16_t opcode = 0;

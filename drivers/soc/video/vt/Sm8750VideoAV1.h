@@ -244,10 +244,6 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, ObuWalk *w
   return w.hasFrame || w.hasSeqHdr;
 }
 
-inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, ObuWalk *walk = nullptr) {
-  return accessUnit(p, n, c, walk);
-}
-
 inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
   ObuWalk w;
   if (!out || !accessUnit(p, n, c, &w)) return 0;

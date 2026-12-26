@@ -15,7 +15,7 @@
     _owner = commandBuffer;
     NSString *problem = nil;
     if (!_pass.make(descriptor, &problem))
-        [commandBuffer fail:[@"parallelRenderCommandEncoderWithDescriptor: " stringByAppendingString:problem]];
+        commandBuffer->_recording->fail([@"parallelRenderCommandEncoderWithDescriptor: " stringByAppendingString:problem]);
     return self;
 }
 
@@ -28,7 +28,7 @@
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index { _pass.setStoreAction(action, unsigned(index)); }
 - (void)setDepthStoreAction:(MTLStoreAction)action { _pass.setDepthStoreAction(action); }
 - (void)setStencilStoreAction:(MTLStoreAction)action { _pass.setStencilStoreAction(action); }
-- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before { _owner->_hazards.wait(everyUnit, everyUnit); }
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before { _owner->_recording->hazards.wait(everyUnit, everyUnit); }
 - (void)insertSplit {}
 - (BOOL)separateCommits { return NO; }
 - (void)setSeparateCommits:(BOOL)separate {}
@@ -36,7 +36,7 @@
 - (void)endEncoding {
     std::vector<PassPart *> parts;
     for (const auto &part : _parts) parts.push_back(part.get());
-    if (!_owner->_failure) _pass.record(_owner, parts);
+    _pass.record(*_owner->_recording, parts);
     _parts.clear();
     [super endEncoding];
 }

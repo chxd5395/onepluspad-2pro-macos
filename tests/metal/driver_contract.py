@@ -42,9 +42,18 @@ OBJECTS = {
     # Their SPI reads a command back, which only debuggers do.
     'AdrenoIndirectRenderCommand': ('_MTLIndirectRenderCommand', 'MTLIndirectRenderCommand'),
     'AdrenoIndirectComputeCommand': ('_MTLIndirectComputeCommand', 'MTLIndirectComputeCommand'),
+    'AdrenoQueue4': ('_MTL4CommandQueue', 'MTL4CommandQueueSPI'),
+    'AdrenoCommandAllocator': ('_MTL4CommandAllocator', 'MTL4CommandAllocatorSPI'),
+    'AdrenoCommandBuffer4': ('_MTL4CommandBuffer', 'MTL4CommandBufferSPI'),
+    'AdrenoRenderEncoder4': ('_MTL4RenderCommandEncoder', 'MTL4RenderCommandEncoderSPI'),
+    'AdrenoComputeEncoder4': ('_MTL4ComputeCommandEncoder', 'MTL4ComputeCommandEncoderSPI'),
+    'AdrenoArgumentTable': ('_MTL4ArgumentTable', 'MTL4ArgumentTableSPI'),
+    'AdrenoCounterHeap': ('NSObject', 'MTL4CounterHeap'),
+    'AdrenoCompiler4': ('_MTL4Compiler', 'MTL4CompilerSPI'),
 }
 # Optional methods that are left out. A client that asks respondsToSelector: takes its other way, which a refusal would keep it from, and
-# no framework of the desktop sends one of these to a driver's object without asking: only wrappers, which pass on what they are sent.
+# neither a framework of the desktop nor its OpenGL sends one of these to a driver's object without asking: only wrappers, which pass on what
+# they are sent.
 UNANSWERED = {
     # Resource groups, fixed addresses, captures, and shaders from compiled graphs.
     'AdrenoDevice': """
@@ -63,15 +72,15 @@ UNANSWERED = {
         computeCommandEncoderWithDispatchType:substreamCount: doCorruptCBSPI: dropResourceGroups:count:
         encodeCacheHintFinalize:resourceGroups:count: encodeCacheHintTag:resourceGroups:count: setResourceGroups:count:
         videoCommandEncoder""",
-    # What OpenGL has and Metal does not, and tile functions.
+    # What OpenGL has and Metal does not, which its renderer asks for first or sends only to the GPUs it knows, and tile functions.
     'AdrenoRenderEncoder': """
         dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:
         dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:withCondition: dispatchThreadsPerTile:withCondition:
         enableNullBufferBinds: resetTileCondition setAlphaTestReferenceValue: setClipPlane:p2:p3:p4:atIndex:
         setColorResolveTexture:slice:depthPlane:level:atIndex: setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:
-        setCommandDataCorruptModeSPI: setDepthCleared setDepthResolveTexture:slice:depthPlane:level:
+        setCommandDataCorruptModeSPI: setDepthResolveTexture:slice:depthPlane:level:
         setDepthResolveTexture:slice:depthPlane:level:yInvert: setFragmentSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:
-        setPointSize: setPrimitiveRestartEnabled: setPrimitiveRestartEnabled:index: setProvokingVertexMode: setStencilCleared
+        setPointSize: setPrimitiveRestartEnabled: setPrimitiveRestartEnabled:index: setProvokingVertexMode:
         setStencilResolveTexture:slice:depthPlane:level: setStencilResolveTexture:slice:depthPlane:level:yInvert:
         setTransformFeedbackState: setTriangleFrontFillMode:backFillMode: setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:
         setViewportTransformEnabled: useResourceGroup:usage:stages:""",
@@ -90,12 +99,18 @@ UNANSWERED = {
     'AdrenoTexture': """
         canGenerateMipmapLevels generateMipmapLevel:slice: gpuAddress newCompressedTextureViewWithPixelFormat:textureType:level:slice:
         newTextureViewWithPixelFormat:resourceIndex: newTextureViewWithPixelFormat:textureType:levels:slices:resourceIndex:
-        newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex: resourceIndex uniqueIdentifier writeAccessPattern""",
+        newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex: resourceIndex writeAccessPattern""",
     'AdrenoHeap': 'detachBacking replaceBackingWithRanges:readOnly:',
     'AdrenoResidencySet': 'currentGeneration expiredGeneration generationForAllocation: setCurrentGeneration: setExpiredGeneration:',
     'AdrenoIndirectCommands': 'gpuAddress resourceIndex',
 }
-PARENTS = {'AdrenoBuffer': 'AdrenoResource', 'AdrenoTexture': 'AdrenoResource'}
+# What the base class only raises for although no protocol names it.
+UNNAMED = {
+    'AdrenoQueue4': 'commitBlock:',
+    'AdrenoCommandBuffer4': 'encodeSignalEvent:value: encodeWaitForEvent:value: encodeWaitForEvent:value:timeout:',
+}
+PARENTS = dict.fromkeys(('AdrenoBuffer', 'AdrenoTexture', 'AdrenoIndirectCommands'), 'AdrenoResource')
+SUBCLASSES = {'AdrenoCompiler': 'MTLCompiler'}
 
 
 class Contract:
@@ -173,7 +188,7 @@ def coverage(contract, driver, listing):
         unanswered = set(UNANSWERED.get(owner, '').split())
         problems += [f'{owner}: {selector} need not be in UNANSWERED' for selector in sorted(unanswered - optional.keys() | unanswered & own.keys())]
         counts = Counter()
-        for selector in sorted({**required, **optional}):
+        for selector in sorted({*required, *optional, *UNNAMED.get(owner, '').split()}):
             if selector in own:
                 kind = 'refused' if own[selector] else 'implemented'
             elif selector in inherited and not contract.raises(inherited[selector][1]):
@@ -193,11 +208,11 @@ def coverage(contract, driver, listing):
 def encodings(contract, image):
     problems = []
     for owner, own in LinkedImage(image).methods_by_class().items():
-        base, protocol = OBJECTS.get(owner, (None, None))
+        base, protocol = OBJECTS.get(owner, (SUBCLASSES.get(owner), None))
         if not base:
             continue
         system = {selector: encoding for selector, (encoding, _) in contract.base_methods(base).items()}
-        for methods in contract.methods(protocol):
+        for methods in contract.methods(protocol) if protocol else ():
             system.update(methods)
         for selector, encoding in own.items():
             if selector in system and normalized(encoding) != normalized(system[selector]):

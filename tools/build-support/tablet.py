@@ -617,6 +617,12 @@ def macos_build():
     return _build()['PIN']['desktop_collection']['build']
 
 
+def workspace_of(partition_bytes, pages):
+    """The store's first page on the partition and the pages from it to assemble in, which leave SCRATCH after them."""
+    first = 1 + system_disk.bitmap_blocks(pages)
+    return first, min(WORKSPACE, partition_bytes - first * PAGE - SCRATCH) // PAGE
+
+
 def assemble(device, layout, recipe, downloads, progress=None, *, out=None, module=MODULE, programs=PROGRAMS, **sources):
     """Download the Apple files and the prebuilt archives and assemble the system disk on the macos partition DEVICE (a
     block device) for install layout LAYOUT; RECIPE: a recipe file as tools/build --recipe takes, None for the default
@@ -631,13 +637,10 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, modu
     partition_bytes = system_disk.size_of(partition)
     pages = system_disk.store_pages(partition_bytes)
     logical = pages * PAGE
-    first = 1 + system_disk.bitmap_blocks(pages)
-    workspace = min(WORKSPACE, logical) // PAGE
+    first, workspace = workspace_of(partition_bytes, pages)
     _, main = system_disk.geometry(logical)
     grown = (workspace * PAGE - main[0]) // CHUNK * CHUNK
     tail = partition_bytes - (first + workspace) * PAGE
-    if tail < SCRATCH:
-        raise ValueError(f'the macos partition of {partition_bytes} bytes leaves {tail} for the downloads, {SCRATCH} needed')
     stats = dict(partition_bytes=partition_bytes, logical=logical, workspace=workspace * PAGE, grown=grown)
     # No header (a store stopped from here on does not open), [0, WORKSPACE) zeros, the scratch filesystem on the rest.
     subprocess.run(['blockdev', '--setrw', partition], check=True)   # the installation environment starts disks read-only

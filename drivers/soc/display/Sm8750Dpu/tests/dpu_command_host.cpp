@@ -751,7 +751,7 @@ static void testLuminance()
 {
   using namespace sm8750dpu::panel;
   const uint32_t least = kLuminance[0].nits, most = kLuminance[kLuminanceCount - 1].nits;
-  CHECK(levelOf(0) == 0 && levelOf(1) == kLuminance[0].level && levelOf(least) == kLuminance[0].level);
+  CHECK(levelOf(0) == kLuminance[0].level && levelOf(1) == kLuminance[0].level && levelOf(least) == kLuminance[0].level);
   CHECK(levelOf(most) == 3515 && levelOf(UINT32_MAX) == 3515 && nitsOf(0) == 0 && nitsOf(3515) == most && nitsOf(4094) == most);
   bool round = true, rising = true;
   for (uint32_t l = 1; l <= 3515; ++l) {

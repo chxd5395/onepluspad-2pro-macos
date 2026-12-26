@@ -41,7 +41,8 @@ def disk_cache_key(root_identity, data_digest, size_mib, tools):
     meta = {'root_identity': root_identity, 'data_digest': data_digest, 'size_mib': size_mib,
             'keyboard_types': board['desktop']['keyboard_types'], 'tools': _image_tools_digest(tools)}
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
-    for name in ('image/build_volumes.py', 'image/data-template.sh', 'image/seed_settings.py', 'tools/build-support/volumes.py'):
+    for name in ('image/build_volumes.py', 'image/system_disk.py', 'image/data-template.sh', 'image/seed_settings.py',
+                 'tools/build-support/volumes.py'):
         state.update(name.encode() + b'\0' + (REPO / name).read_bytes() + b'\0')
     return state.hexdigest()
 

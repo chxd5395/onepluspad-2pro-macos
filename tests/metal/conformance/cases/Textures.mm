@@ -382,6 +382,34 @@ kernel void cubes(texturecube_array<float> image [[texture(0)]], device float4 *
     expect(near(second, {128 / 255.f, 12 / 255.f, 1 / 255.f, 1}, 1e-6f), @"face +z of the second cube: %@", text(second));
 }
 
+CASE("texture.read-without-the-usage") {
+    // A usage is advice, not a permission: Vulkan drivers over Metal sample what they made as a render target only.
+    MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatBGRA8Unorm, 16, 16);
+    descriptor.usage = MTLTextureUsageRenderTarget;
+    descriptor.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> image = texture(descriptor);
+    render(passTo(image, MTLClearColorMake(0.2, 0.4, 0.6, 1)), ^(id<MTLRenderCommandEncoder>) {});
+    id<MTLTexture> view = [image newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm textureType:MTLTextureType2DArray
+                                                        levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+    expect(image.gpuResourceID._impl && view.gpuResourceID._impl && image.gpuResourceID._impl != view.gpuResourceID._impl,
+           @"handles %llx and, of its view, %llx", image.gpuResourceID._impl, view.gpuResourceID._impl);
+    id<MTLLibrary> readers = library(@R"metal(
+kernel void f(texture2d<float> image [[texture(0)]], texture2d_array<float> view [[texture(1)]], device float4 *out [[buffer(0)]]) {
+    constexpr sampler closest(filter::nearest);
+    out[0] = image.sample(closest, float2(0.5));
+    out[1] = view.sample(closest, float2(0.5), 0);
+}
+)metal");
+    id<MTLBuffer> out = buffer(32);
+    dispatch(kernel(readers, @"f"), MTLSizeMake(1, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setTexture:image atIndex:0];
+        [encoder setTexture:view atIndex:1];
+        [encoder setBuffer:out offset:0 atIndex:0];
+    });
+    const Color *read = contents<Color>(out);
+    for (int i = 0; i < 2; i++) expect(near(read[i], {0.2f, 0.4f, 0.6f, 1}, 0.003f), @"%s: %@", i ? "its view" : "itself", text(read[i]));
+}
+
 CASE("texture.swizzles") {
     id<MTLTexture> image = texture(textureDescriptor(MTLPixelFormatRGBA32Float, 4, 4, MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView));
     Color value = {0.1f, 0.2f, 0.3f, 0.4f};

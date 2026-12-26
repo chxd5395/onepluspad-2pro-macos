@@ -44,7 +44,7 @@ Release 的预构建包不含 Apple 文件，也没有和 Apple 内核扩展链�
 
 能。安装在平板上完成，电脑只运行一次 `fastboot boot installer.img`，Windows、macOS 和 Linux 上 Google 的 platform-tools 都可以，之后下载、组装和写盘都由平板自己做，见[安装](INSTALL.md#安装)。平板要连能上网的 Wi‑Fi。
 
-只有电脑路线（自定分区大小、换 macOS 版本并保留数据、源码构建）要 x86_64 Linux，见[构建](BUILD.md)。
+只有电脑路线（预置文件、源码构建）要 x86_64 Linux，见[构建](BUILD.md)。
 
 ## 平板连不上 GitHub 或下载很慢怎么办
 
@@ -110,6 +110,8 @@ fastboot reboot
 
 - 睡眠时系统不在后台更新数据（Mac 上的“电能小憩”）：平板只在你按电源键、打开键盘盖、插上充电器，或到了应用、`pmset` 预约的时间时醒来。
 - 外接显示器最高 4K 60 Hz，没有 4K 120 Hz；平板只有一个 USB-C 口，要同时接显示器、外设和充电，需要带供电的扩展坞。
+- 用平板上的“屏幕共享”连接别的 Mac 时请选“标准”：“高性能”用 4:4:4 的视频，这块芯片只能解码 4:2:0，画面是黑的。
+- 要求低延迟码率控制的应用创建 H.264 编码器会失败，它们的屏幕共享因此没有画面：macOS 只对 Apple 自己的编码器开放这项功能。
 - 8 GB 内存的版本不支持。
 - 没有 Ubuntu 的多系统布局，装好后不能改启动菜单的默认系统和倒计时，见[启动菜单](INSTALL.md#启动菜单)。
 - 应用不能创建每次使用都要确认密码或生物识别的 `SecureEnclave` 密钥，创建时会报错；不带这类条件的可以创建，由软件保护，见[安全说明](../SECURITY.md)。
@@ -125,6 +127,12 @@ sudo defaults write /Library/Preferences/com.apple.Sharing PINPairingAirDrop -bo
 ```
 
 “接力”、通用剪贴板和 iMessage 仍然不能用：它们只认账户设备列表里的设备，本机的设置改变不了。
+
+## 能用 GPU 跑 PyTorch 和大模型吗
+
+能。用 `pip` 安装的 PyTorch（设备选 `mps`）、MLX，以及 llama.cpp 的 Metal 版本都不用改，直接就能用这块 GPU 训练和运行模型。后台在计算时，桌面和别的应用照样流畅。
+
+模型要放得进 GPU 能用的内存，16 GB 的平板约 8.2 GiB。很小的模型用 CPU 可能更快：Qwen3 0.6B（4 位量化）用 MLX 在 GPU 上每秒约 75 个词；用 llama.cpp，CPU 四线程每秒约 150 个词，GPU 约 33 个。
 
 ## 装完和原生 macOS 有哪些设置不同
 

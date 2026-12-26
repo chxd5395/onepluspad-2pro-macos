@@ -268,8 +268,7 @@ IOReturn ErhaiBacklight::request(bool powerRequest, int64_t value, bool sync) {
     unsigned code = 0;
     bool powerOn = false;
     if (powerRequest) powerOn = value != 0;
-    else if (value > 0) code = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
-    else if (value == 0) code = 0;
+    else if (value >= 0) code = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
     else { IOLockUnlock(stateLock); return kIOReturnBadArgument; }
     const bool needsSync = policy.updateRequest(powerRequest, code, powerOn, sync);
     if (needsSync && !sync) IOLockWakeup(stateLock, &policy, true);

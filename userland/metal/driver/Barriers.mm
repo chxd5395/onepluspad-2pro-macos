@@ -27,6 +27,14 @@ Units unitsOf(MTLRenderStages stages) {
     return (stages & MTLRenderStageVertex ? bit(UnitVertex) : 0) | (stages & MTLRenderStageFragment ? bit(UnitFragment) : 0);
 }
 
+Units everyUnitOf(MTLStages stages) {
+    if (stages & ~(MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit)) return everyUnit;
+    return Units((stages & MTLStageVertex ? bit(UnitCommand) | bit(UnitVertex) : 0) |
+                 (stages & MTLStageFragment ? bit(UnitFragment) | bit(UnitAttachment) : 0) |
+                 (stages & MTLStageDispatch ? bit(UnitCommand) | bit(UnitCompute) : 0) |
+                 (stages & MTLStageBlit ? bit(UnitTransfer) | bit(UnitCompute) : 0));     // which some textures are copied by
+}
+
 void record(VkCommandBuffer commands, const Barrier &barrier, VkDependencyFlags flags) {
     VkMemoryBarrier2 barriers[UnitCount];
     uint32_t count = 0;

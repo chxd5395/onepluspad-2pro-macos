@@ -1782,11 +1782,11 @@ static void testV5DemandLifetime()
     if (kind == 3) x.m->f.releaseSmrStuck = true;
     const int rc = x.b->teardown();
     CHECK(rc == (kind == 1 ? kErrScm : kind ? kErrSmmu : kOk));
-    CHECK(x.b->dmaHeld == (kind != 0) && x.m->dmaFrees == (kind ? 0u : 1u));
+    CHECK(x.b->dmaHeld && !x.m->dmaFrees && x.b->failure == rc);
     if (!kind) CHECK(x.m->allOff() && !x.m->fw.authed);
     quiet(*x.m, "V5 demand owner teardown");
   }
-  // Resident session prepare/release quarantine checks: TLB sync timeout retains arena and sets quarantine.
+  // A TLB sync timeout keeps the arena and fails the core.
   {
     Run x(6);
     CHECK(x.go() == kOk && x.b->firstHfi);
@@ -1799,33 +1799,46 @@ static void testV5DemandLifetime()
     CHECK(x.b->admit(lease) == kOk && x.b->prepareResidentSession(lease) == kOk && lease.arena.cpu != nullptr);
     CHECK(x.m->count("smmu global-sync") == globalSyncsAfterBoot);
     x.m->f.tlbStuck = true;
-    CHECK(x.b->releaseResidentSession(lease) == kErrSmmu && lease.arena.cpu != nullptr && x.b->quarantineReason == kErrSmmu);
+    CHECK(x.b->releaseResidentSession(lease) == kErrSmmu && lease.arena.cpu != nullptr && x.b->failure == kErrSmmu);
     x.m->f.tlbStuck = false;
     CHECK(x.b->releaseResidentSession(lease) == kOk && lease.arena.cpu == nullptr && !x.b->leaseCount());
     CHECK(x.m->count("smmu global-sync") == globalSyncsAfterBoot);
   }
 }
 
-static void testNativeQuarantine()
+// Whatever made the core fail, teardown() turns it off, and the next run() starts it from cold with a session of before still holding its arena.
+static void testRestart()
 {
-  // Real Bringup against the existing register/PAS/DMA model: quarantine must
-  // precede every cleanup MMIO, PAS shutdown, domain detach and physical off.
-  for (unsigned kind=0;kind<4;++kind) {
+  for (unsigned kind = 0; kind < 6; ++kind) {
     Run x(6);
-    CHECK(x.go()==kOk && x.b->dmaHeld && x.b->pst.on && x.m->fw.authed);
-    if(kind==0)x.b->quarantineReason=kErrHfiTimeout;
-    if(kind==1)x.b->watchdogSeen=8;
-    if(kind==2)x.b->rep.fsr=2;
-    if(kind==3)x.m->R(kIris+kWrapperIntrStatus)=8;
-    const unsigned reads=x.b->ops.reads,writes=x.b->log.writes,frees=x.m->dmaFrees;
-    const auto calls=x.m->calls;
-    const int want=kind==0?kErrHfiTimeout:(kind==1||kind==3)?kErrWatchdog:kErrFault;
-    CHECK(x.b->teardown()==want && x.b->quarantineReason==want);
-    CHECK(x.b->ops.reads==reads+(kind==3?1u:0u) && x.b->log.writes==writes && x.m->calls==calls);
-    CHECK(x.b->dmaHeld && x.b->pst.on && x.m->fw.authed && x.m->dmaFrees==frees);
-    CHECK(x.b->teardown()==want && x.b->ops.reads==reads+(kind==3?1u:0u) && x.b->log.writes==writes);
-    CHECK(x.m->logged("no-cleanup-MMIO 1 reboot-required 1"));
-    quiet(*x.m,"native failure quarantine");
+    CHECK(x.go() == kOk);
+    Lease before, after;
+    for (Lease *l : {&before, &after}) {
+      l->demand.mbpf = vload::mbpf(1920, 1088);
+      CHECK(l->layout.initCodec(caps::CodecId::Vp9, 1920, 1088, 8));
+    }
+    CHECK(x.b->admit(before) == kOk && x.b->prepareResidentSession(before) == kOk);
+    if (kind == 0) x.b->failure = kErrHfiTimeout;
+    if (kind == 1) x.b->watchdogSeen = 8;
+    if (kind == 2) x.b->rep.fsr = 2;
+    if (kind == 3) x.m->R(kIris + kWrapperIntrStatus) = 8;
+    if (kind == 4) x.m->f.scmFail = "shutdown";
+    if (kind == 5) { CHECK(x.b->suspendResident() == kOk); x.b->failure = kErrSmmu; }
+    const int down = x.b->teardown();
+    CHECK(down == (kind == 4 ? kErrScm : kOk) && x.b->failure == down && x.b->dmaHeld && !x.m->dmaFrees);
+    if (kind == 4) {   // it may still write to its memory: nothing opens until it is off
+      CHECK(x.m->fw.authed && x.b->prepareResidentSession(before) != kOk);
+      x.m->f.scmFail.clear();
+      CHECK(x.b->teardown() == kOk && !x.b->failure);
+    }
+    CHECK(x.m->allOff() && !x.m->fw.authed && !x.b->firstHfi && !x.b->watchdogSeen && !x.b->residentCollapsed);
+    CHECK(x.go() == kOk && x.b->firstHfi && x.m->fw.authed);
+    CHECK(x.b->admit(after) == kOk && x.b->prepareResidentSession(after) == kOk);
+    uint64_t pa = 0;
+    CHECK(!x.m->translate(kStreamFirst, before.layout.iovaBase, &pa) && x.m->translate(kStreamFirst, after.layout.iovaBase, &pa));
+    CHECK(x.b->releaseResidentSession(before) == kOk && x.m->translate(kStreamFirst, after.layout.iovaBase, &pa));
+    CHECK(x.b->releaseResidentSession(after) == kOk && !x.b->leaseCount());
+    quiet(*x.m, "restart after a failure");
   }
 }
 
@@ -1880,7 +1893,7 @@ static void testZeroCopyLifecycle()
     Pin badPin{};
     uint32_t badIova = 0; int badSlot = -1;
     CHECK(x.b->importExternalBuffer(lease, &badMd, 0, kFrameBytes, badPages.data(), 16, &badPin, &badIova, &badSlot, releaseCb) == kErrArgument);
-    CHECK(!x.b->quarantineReason && !badPin.released && lease.extSlots.activeCount() == 1);
+    CHECK(!x.b->failure && !badPin.released && lease.extSlots.activeCount() == 1);
 
     // Unbind invariant: cannot unbind while firmware still holds slot (inFlight == true).
     CHECK(x.b->unbindExternalBuffer(lease, slot1, releaseCb) == kErrArgument);
@@ -1911,9 +1924,9 @@ static void testZeroCopyLifecycle()
     CHECK(x.b->releaseExternalBufferInFlight(lease, slot2));
     x.m->f.tlbStuck = true;
     CHECK(x.b->unbindExternalBuffer(lease, slot2, releaseCb) == kErrSmmu);
-    CHECK(x.b->quarantineReason == kErrSmmu && !pin2.released);
+    CHECK(x.b->failure == kErrSmmu && !pin2.released);
     x.m->f.tlbStuck = false;
-    x.b->quarantineReason = kOk;
+    x.b->failure = kOk;
 
     // After STOP/CLOSE (firmwareQuiesced=true), unbindAllExternalBuffers releases all remaining handles.
     CHECK(x.b->unbindAllExternalBuffers(lease, releaseCb, true) == kOk);
@@ -2228,7 +2241,7 @@ static void testResidentSleepResume()
     Run x(6);
     CHECK(x.go() == kOk && x.b->firstHfi);
     x.m->fw.wfi = false; x.m->fw.idle = false; x.m->fw.pcReady = false;
-    CHECK(x.b->suspendResident() == kErrPc && !x.b->residentCollapsed && x.b->pst.on && !x.b->quarantineReason);
+    CHECK(x.b->suspendResident() == kErrPc && !x.b->residentCollapsed && x.b->pst.on && !x.b->failure);
     x.m->fw.wfi = true; x.m->fw.idle = true;
     CHECK(x.b->teardown() == kOk && x.m->allOff());
   }
@@ -2270,7 +2283,7 @@ static void testResidentSleepResume()
 
     // While firmware holds an external slot in flight, sleep collapse is refused without unmapping.
     CHECK(x.b->suspendResident(relCb) == kErrPc);
-    CHECK(!x.b->residentCollapsed && x.b->pst.on && !x.b->quarantineReason);
+    CHECK(!x.b->residentCollapsed && x.b->pst.on && !x.b->failure);
     CHECK(!pin1.released && !pin2.released && x.m->translate(kStreamFirst, iova1, &pa));
 
     // Once idle, suspendResident unbinds & TLB-syncs L1[1] strictly BEFORE VPU power collapse.
@@ -2321,10 +2334,10 @@ static void testResidentSleepResume()
     CHECK(x.b->releaseExternalBufferInFlight(lease, sl));
     x.m->f.tlbStuck = true;
     CHECK(x.b->suspendResident(relCb) == kErrSmmu);
-    CHECK(x.b->quarantineReason == kErrSmmu && !x.b->residentCollapsed && x.b->pst.on);
+    CHECK(x.b->failure == kErrSmmu && !x.b->residentCollapsed && x.b->pst.on);
     CHECK(!pin.released && lease.extSlots.tlbFailures == 1 && lease.extSlots.leaked == 1);
     x.m->f.tlbStuck = false;
-    x.b->quarantineReason = kOk;
+    x.b->failure = kOk;
     CHECK(x.b->unbindAllExternalBuffers(lease, relCb, true) == kOk && pin.released);
     CHECK(x.b->teardown() == kOk && x.m->allOff());
   }
@@ -2545,7 +2558,7 @@ int main()
   testV3SepFault();
   testV4Lifetime();
   testV5DemandLifetime();
-  testNativeQuarantine();
+  testRestart();
   testZeroCopyLifecycle();
   testQueues();
   testPackets();

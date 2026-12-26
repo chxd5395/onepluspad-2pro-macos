@@ -352,7 +352,7 @@ def unhook_kernel(kernel):
 
 
 def inspect_hooked_boot(data):
-    """Extract Stage 0 and BootShim metadata from a v2 or v4 boot image; return None if unhooked or non-v2/v4."""
+    """Whether a hooked v2 or v4 boot image holds Android, and its BootShim; None if unhooked or non-v2/v4."""
     avb = parse_avb_footer(data)
     body = data[:avb['original_size']] if avb else data
     if len(body) < PAGE or body[:8] != b'ANDROID!':
@@ -371,55 +371,8 @@ def inspect_hooked_boot(data):
             kernel = zlib.decompress(kernel, wbits=31)
     else:
         return None
-    pos = kernel.find(STAGE0_META_MAGIC)
-    if pos < 0:
-        return None
     unhooked = unhook_kernel(kernel)
-    fields = META_TAIL.unpack_from(kernel, pos + 16)
-    stage0_off, orig_code1, have_android, uefi_off, uefi_size, orig_img_size, orig_kern_size = fields[:7]
-    return dict(
-        have_android=have_android,
-        stage0_off=stage0_off,
-        meta_pos_in_stage0=pos - stage0_off,
-        orig_code1=orig_code1,
-        uefi_off=uefi_off,
-        uefi_size=uefi_size,
-        orig_img_size=orig_img_size,
-        orig_kern_size=orig_kern_size,
-        stage0_region=bytes(kernel[stage0_off:uefi_off]),
-        shim=unhooked[2],
-    )
-
-
-def matches_stage0_and_uefi(boot_data, *, stage0_path, uefi_path, board_path=DEFAULT_BOARD, gop_path=None):
-    """Return (True, None) when boot_data carries this bundle's Stage 0, board parameters and BootShim UEFI."""
-    try:
-        info = inspect_hooked_boot(boot_data)
-    except (ValueError, zlib.error) as exc:
-        return False, f'boot_a is not a valid Stage 0 boot image: {exc}'
-    if info is None:
-        return False, 'boot_a does not carry the unified Stage 0 boot image'
-    board = load_board_config(board_path, gop_path)
-    stage0 = read_regular(stage0_path, STAGE0_LIMIT)
-    meta_pos = validate_stage0_template(stage0)
-    uefi = read_uefi_input(read_regular(uefi_path, board['boot_bytes']))
-    if info['shim'] != uefi['shim']:
-        return False, 'board UEFI in boot_a differs from this bundle'
-    if info['meta_pos_in_stage0'] != meta_pos or len(info['stage0_region']) < len(stage0):
-        return False, 'Stage 0 binary in boot_a differs from this bundle'
-    expected_stage0 = pack_meta(
-        stage0, meta_pos, board,
-        stage0_off=info['stage0_off'],
-        orig_code1=info['orig_code1'],
-        have_android=info['have_android'],
-        uefi_off=info['uefi_off'],
-        uefi_size=info['uefi_size'],
-        orig_img_size=info['orig_img_size'],
-        orig_kern_size=info['orig_kern_size'],
-    )
-    if info['stage0_region'][:len(stage0)] != expected_stage0 or any(info['stage0_region'][len(stage0):]):
-        return False, 'Stage 0 binary or board parameters in boot_a differ from this bundle'
-    return True, None
+    return dict(have_android=unhooked[0], shim=unhooked[2]) if unhooked else None
 
 
 def inspect_arm64_kernel(kernel, label='kernel'):
@@ -887,6 +840,32 @@ def seal_boot_version(image_path, source_path, avbtool, output_path):
     return Path(output_path)
 
 
+def compose_payload(android, stage0, uefi, board, board_path):
+    """The boot image that starts UEFI, a read_uefi_input result: around ANDROID, a read_android_v4 result, or alone."""
+    meta_pos = validate_stage0_template(stage0)
+    if android:
+        kernel = compose_with_android(android['kernel'], stage0, meta_pos, uefi['shim'], board, len(android['ramdisk']))
+        return write_android_v4(android['header'], kernel, android['ramdisk'])
+    kernel = compose_standalone(stage0, meta_pos, uefi['shim'], board)
+    if not board['device_tree']:
+        need(not uefi['dtb'], f'{board_path}: [boot] names no device_tree, so the image cannot carry one')
+        return write_v4_boot(kernel)
+    need(bool(uefi['dtb']), '--no-android requires a DTB in --uefi (Android v2 ESP loader) or via --dtb')
+    dtb = ensure_splash_dtb(uefi['dtb'], board['splash_base'], board['splash_size'])
+    need(len(dtb) <= board['dtb_window'], f'DTB ({len(dtb)} bytes) exceeds dtb_window ({board["dtb_window"]})')
+    return write_v2_boot(kernel, b'', dtb, b'', uefi['version'], uefi['addresses'])
+
+
+def is_hooked_with(boot_data, *, stage0_path, uefi_path, board_path=DEFAULT_BOARD, gop_path=None):
+    """Whether hook_boot_image with these inputs would write the contents a hooked boot_a already has."""
+    board = load_board_config(board_path, gop_path)
+    avb = parse_avb_footer(boot_data)
+    android = read_android_v4(boot_data) if inspect_hooked_boot(boot_data)['have_android'] else None
+    return avb is not None and boot_data[:avb['original_size']] == compose_payload(
+        android, read_regular(stage0_path, STAGE0_LIMIT), read_uefi_input(read_regular(uefi_path, board['boot_bytes'])),
+        board, board_path)
+
+
 def hook_boot_image(*, android_path=None, no_android=False, stage0_path, uefi_path, output_path,
                     dtb_path=None, board_path=DEFAULT_BOARD, gop_path=None, avbtool_path=DEFAULT_AVBTOOL,
                     bundle_path=None, manager_path=None, ram=False):
@@ -898,38 +877,25 @@ def hook_boot_image(*, android_path=None, no_android=False, stage0_path, uefi_pa
     capacity = board['boot_bytes']
 
     stage0 = read_regular(stage0_path, STAGE0_LIMIT)
-    meta_pos = validate_stage0_template(stage0)
     uefi = read_uefi_input(read_regular(uefi_path, RAM_IMAGE_BYTES if ram else capacity))
-    shim = uefi['shim']
-    need(len(shim) >= 64, 'BootShim payload is empty or invalid')
+    need(len(uefi['shim']) >= 64, 'BootShim payload is empty or invalid')
 
     if android_path:
         need(dtb_path is None, '--dtb cannot be combined with --android (Android uses vendor_boot + dtbo)')
-        raw_android = read_regular(android_path, capacity)
-        android = read_android_v4(raw_android)
+        android = read_android_v4(read_regular(android_path, capacity))
         if android['avb'] is not None:
             need(android['avb']['partition_size'] == capacity,
                  f"Android AVB partition_size ({android['avb']['partition_size']}) != board boot_bytes ({capacity})")
-        combined_kernel = compose_with_android(
-            android['kernel'], stage0, meta_pos, shim, board, len(android['ramdisk']))
-        payload = write_android_v4(android['header'], combined_kernel, android['ramdisk'])
+        payload = compose_payload(android, stage0, uefi, board, board_path)
         seal_boot_image(payload, capacity, android['avb'], avbtool_path, output_path)
         return output_path
 
-    raw_dtb = read_regular(dtb_path, board['dtb_window']) if dtb_path else uefi['dtb']
-    if board['device_tree']:
-        need(bool(raw_dtb), '--no-android requires a DTB in --uefi (Android v2 ESP loader) or via --dtb')
-        dtb = ensure_splash_dtb(raw_dtb, board['splash_base'], board['splash_size'])
-        need(len(dtb) <= board['dtb_window'], f'DTB ({len(dtb)} bytes) exceeds dtb_window ({board["dtb_window"]})')
-    else:
-        need(not raw_dtb, f'{board_path}: [boot] names no device_tree, so the image cannot carry one')
+    if dtb_path:
+        uefi['dtb'] = read_regular(dtb_path, board['dtb_window'])
     if bundle_path:
-        shim = embed_bundle(shim, read_regular(bundle_path, RAM_IMAGE_BYTES), read_regular(manager_path, 16 << 20))
-    standalone_kernel = compose_standalone(stage0, meta_pos, shim, board)
-    if board['device_tree']:
-        payload = write_v2_boot(standalone_kernel, b'', dtb, b'', uefi['version'], uefi['addresses'])
-    else:
-        payload = write_v4_boot(standalone_kernel)
+        uefi['shim'] = embed_bundle(uefi['shim'], read_regular(bundle_path, RAM_IMAGE_BYTES),
+                                    read_regular(manager_path, 16 << 20))
+    payload = compose_payload(None, stage0, uefi, board, board_path)
     if ram:
         need(len(payload) <= RAM_IMAGE_BYTES, f'RAM image ({len(payload)} bytes) exceeds {RAM_IMAGE_BYTES} bytes')
         write_file(payload, output_path)

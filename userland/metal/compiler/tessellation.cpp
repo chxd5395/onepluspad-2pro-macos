@@ -53,7 +53,7 @@ std::vector<nir_shader *> patchStages(const shader::Tessellation &t, const shade
     const glsl_type *pair = glsl_uvec2_type();
 
     auto vertex = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "patch");
-    nir_store_var(&vertex, pairVariable(vertex.shader, nir_var_shader_out, pair, VARYING_SLOT_VAR0, "patch"), nir_vec2(&vertex, nir_load_vertex_id(&vertex), loadInstance(&vertex)), 3);
+    nir_store_var(&vertex, pairVariable(vertex.shader, nir_var_shader_out, pair, VARYING_SLOT_VAR0, "patch"), nir_vec2(&vertex, nir_load_vertex_id(&vertex), loadInstance(&vertex, nir_load_base_instance(&vertex))), 3);
 
     auto control = nir_builder_init_simple_shader(MESA_SHADER_TESS_CTRL, options, "patch factors");
     auto *b = &control;

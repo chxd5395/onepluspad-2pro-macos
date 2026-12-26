@@ -4,6 +4,7 @@
 tu_link_with += static_library(
   'adreno',
   files(
+    'commands.cc',
     'conversions.cc',
     'device.cc',
     'heap.cc',

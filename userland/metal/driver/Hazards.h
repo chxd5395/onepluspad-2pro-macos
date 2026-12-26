@@ -34,6 +34,9 @@ struct Barrier {
     void add(Units from, Units to) {
         forEachBit(from, [&](unsigned unit) { waits[unit] |= to; });
     }
+    void add(const Barrier &other) {
+        for (int unit = 0; unit < UnitCount; unit++) waits[unit] |= other.waits[unit];
+    }
     bool operator==(const Barrier &) const = default;
 };
 
@@ -123,7 +126,7 @@ public:
         reads &= ~state.now.reads;
         writes &= ~state.now.writes;
         if (reads | writes) waitFor(state.writers, state.written, reads | writes);
-        if (writes) waitFor(state.readers, state.read, writes);
+        if (writes) forEachBit(state.readers, [&](unsigned u) { waitFor(Units(1 << u), state.read[u], writes); });
         state.now.reads |= reads;
         state.now.writes |= writes;
     }
@@ -132,6 +135,7 @@ public:
     }
     // The current scope waits for all that FROM did so far, whatever it was to.
     void wait(Units from, Units to) { _barrier.add(from, to); }
+    void wait(const Barrier &barrier) { _barrier.add(barrier); }
 
     // The barrier to record in front of the current scope.
     Barrier take() {
@@ -158,7 +162,7 @@ private:
         uint32_t scope;                                // of the last access
         Access now;                                    // in that scope
         Units writers, readers;                        // in the scopes before it: who wrote last, and who has read since
-        uint32_t written, read;                        // the last of those scopes
+        uint32_t written, read[UnitCount];             // the last of those scopes, for reads by unit
         bool everWritten;
 
         void forget() {
@@ -173,7 +177,7 @@ private:
             }
             if (now.reads) {
                 readers |= now.reads;
-                read = scope;
+                forEachBit(now.reads, [&](unsigned u) { read[u] = scope; });
             }
             scope = current;
             now = {};

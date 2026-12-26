@@ -28,4 +28,20 @@ nir_def *convertFloat(nir_builder *, nir_def *, const llvm::Type *from, const ll
 // texture.cpp
 Value emitTexture(const Call &);
 
+// matrix.cpp
+Value loadMatrix(const Call &);
+Value storeMatrix(const Call &);
+Value filledMatrix(const Call &);
+Value diagonalMatrix(const Call &);
+Value elementsPerThread(const Call &);
+Value elementCoordinates(const Call &);
+Value multiplyAccumulate(const Call &);
+
+// commands.cpp
+Value resetCommand(const Call &);
+Value setCommandVertexBuffer(const Call &);
+Value setCommandFragmentBuffer(const Call &);
+Value drawFromCommand(const Call &);
+Value drawIndexedFromCommand(const Call &);
+
 }  // namespace compiler

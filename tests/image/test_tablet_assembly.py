@@ -47,6 +47,17 @@ class StoreCommit(unittest.TestCase):
             self.assertEqual(read([0])[0], system_disk.store_header(pages, present))
 
 
+class Workspace(unittest.TestCase):
+    def test_the_least_partition_holds_the_disk_and_the_downloads(self):
+        least = runpy.run_path(str(REPO / 'tools/installer/layout.py'))['LEAST_GIB']['macos']
+        for gib in (least, 221):
+            size = gib << 30
+            first, workspace = TABLET['workspace_of'](size, system_disk.store_pages(size))
+            self.assertGreaterEqual(size - (first + workspace) * PAGE, TABLET['SCRATCH'])
+            self.assertGreater(workspace * PAGE, 32 << 30)   # macOS with the default account ends at 22.2 GiB
+        self.assertEqual(workspace * PAGE, TABLET['WORKSPACE'])
+
+
 class PartitionTableEnd(unittest.TestCase):
     def test_whole_pages_of_the_backup(self):
         logical = 64 << 30

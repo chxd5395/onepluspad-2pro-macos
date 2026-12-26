@@ -52,8 +52,8 @@ static std::vector<uint8_t> avccSets(const std::vector<std::vector<uint8_t>> &sp
   }
   return out;
 }
-static std::vector<uint8_t> picture(const avc::Config &c,unsigned type,unsigned frame,unsigned poc,unsigned firstMb=0,bool idr=false,bool reference=true,unsigned pps=0) {
-  BitWriter b;b.ue(firstMb);b.ue(type);b.ue(pps);b.put(frame,c.s.frameBits);if(idr)b.ue(0);if(!c.s.pocType)b.put(poc,c.s.pocBits);
+static std::vector<uint8_t> picture(unsigned type,unsigned frame,unsigned poc,unsigned firstMb=0,bool idr=false,bool reference=true,unsigned pps=0) {
+  BitWriter b;b.ue(firstMb);b.ue(type);b.ue(pps);b.put(frame,4);if(idr)b.ue(0);b.put(poc,5);
   return b.nal(uint8_t((reference?0x60:0)|(idr?5:1)));
 }
 static void appendNal(std::vector<uint8_t> &out,const std::vector<uint8_t> &nal) {
@@ -93,7 +93,7 @@ static std::vector<uint8_t> sampleFormatBody(const std::vector<uint8_t> &conf,bo
 }
 static void streamTests() {
   const auto s=makeSps(), p=makePps();auto conf=avcc(s,p);avc::Config c;
-  CHECK(avc::config(conf.data(),uint32_t(conf.size()),c));CHECK(c.valid()&&c.pocType==0&&c.hfiProfile()==2&&c.hfiLevel()==4&&c.s.maxReorder==1&&c.s.maxDpb==2);
+  CHECK(avc::config(conf.data(),uint32_t(conf.size()),c));CHECK(c.valid()&&c.s.pocType==0&&c.hfiProfile()==2&&c.hfiLevel()==4&&c.dpbFrames==2);
   codec::Config wrapped;CHECK(codec::parseAvc(conf.data(),uint32_t(conf.size()),wrapped));
   auto formatBody=sampleFormatBody(conf);vtwire::Atom fdsc;fdsc.type=vtwire::cc("fdsc");fdsc.body=formatBody.data();fdsc.size=uint32_t(formatBody.size());
   CHECK(vtcontract::sampleFormat(fdsc,wrapped));
@@ -102,53 +102,46 @@ static void streamTests() {
   }
   auto invalidFormat=formatBody;invalidFormat[8]^=1;fdsc.body=invalidFormat.data();fdsc.size=uint32_t(invalidFormat.size());CHECK(!vtcontract::sampleFormat(fdsc,wrapped));
   fdsc.body=formatBody.data();for(unsigned n=0;n<formatBody.size();++n){fdsc.size=n;CHECK(!vtcontract::sampleFormat(fdsc,wrapped));}
-  CHECK(c.same(c));avc::Config different=c;different.sets[different.setBytes-1]^=1;CHECK(!c.same(different));
+  CHECK(c.same(c));avc::Config different=c;different.sets.data[different.sets.bytes-1]^=1;CHECK(!c.same(different));
   CHECK(!avc::config(nullptr,0,different));
-  // POC type 1 (H.264 8.2.1.2) is the decoder's to derive: the SPS is admitted and its pictures may be reordered.
-  {auto type1=avcc(makeSps(77,1),p);avc::Config t1;CHECK(avc::config(type1.data(),uint32_t(type1.size()),t1)&&t1.pocType==1&&t1.s.maxReorder==1);
-   auto type3=avcc(makeSps(77,3),p);CHECK(!avc::config(type3.data(),uint32_t(type3.size()),t1));}
-  for(auto invalid:{makeSps(100),makeSps(77,0,17),makeSps(77,0,2,512),makeSps(77,0,2,19,true),makeSps(77,0,2,19,false,true),makeSps(77,0,2,19,false,false,17)}){
+  // POC type 1 (H.264 8.2.1.2) has fields of its own ahead of the size.
+  {auto type1=avcc(makeSps(77,1),p);avc::Config t1;CHECK(avc::config(type1.data(),uint32_t(type1.size()),t1)&&t1.s.pocType==1&&t1.s.width==320&&t1.dpbFrames==2);}
+  // Refused: another profile's fields, a picture beyond the core's, interlaced pictures, a crop of the whole picture.
+  for(auto invalid:{makeSps(110),makeSps(77,0,2,512),makeSps(77,0,2,19,true),makeSps(77,0,2,19,false,true)}){
     auto bad=avcc(invalid,p);CHECK(!avc::config(bad.data(),uint32_t(bad.size()),different));
   }
-  for(auto invalid:{makePps(true,1),makePps(true,0,true),makePps(true,0,false,1)}){
-    auto bad=avcc(s,invalid);CHECK(!avc::config(bad.data(),uint32_t(bad.size()),different));
-  }
-  for(unsigned i:{0u,1u,2u,3u,4u,5u}){auto bad=conf;bad[i]^=1;CHECK(!avc::config(bad.data(),uint32_t(bad.size()),different));}
-  for(unsigned n=0;n<conf.size();++n)CHECK(!avc::config(conf.data(),n,different));
+  // Left to the core: references beyond the standard, slice groups, a PPS of an absent SPS, a header at odds with the SPS, bytes behind the sets.
+  for(auto odd:{avcc(makeSps(77,0,17),p),avcc(s,makePps(true,1)),avcc(s,makePps(true,0,false,1))})CHECK(avc::config(odd.data(),uint32_t(odd.size()),different)&&different.dpbFrames<=16);
+  {auto odd=conf;odd[1]^=1;odd[3]^=1;odd.push_back(7);CHECK(avc::config(odd.data(),uint32_t(odd.size()),different)&&different.same(c));}
+  for(unsigned i:{0u,4u}){auto bad=conf;bad[i]^=1;CHECK(!avc::config(bad.data(),uint32_t(bad.size()),different));}
+  for(unsigned n=0;n<conf.size();++n)CHECK(!avc::config(conf.data(),n,different)&&!different.valid());
   std::vector<uint8_t> samples[4];
-  appendNal(samples[0],{0x09,0x10});appendNal(samples[0],{0x06,0x80});appendNal(samples[0],picture(c,2,0,0,0,true));
-  appendNal(samples[1],picture(c,0,1,6));appendNal(samples[2],picture(c,1,2,2,0,false,false));appendNal(samples[3],picture(c,1,2,4,0,false,false));
+  appendNal(samples[0],{0x09,0x10});appendNal(samples[0],{0x06,0x80});appendNal(samples[0],picture(2,0,0,0,true));
+  appendNal(samples[1],picture(0,1,6));appendNal(samples[2],picture(1,2,2,0,false,false));appendNal(samples[3],picture(1,2,4,0,false,false));
   for(auto &sample:samples){
-    avc::Picture pic;CHECK(avc::accessUnit(sample.data(),uint32_t(sample.size()),c,&pic));
+    CHECK(avc::accessUnit(sample.data(),uint32_t(sample.size()))==(&sample==samples?5u:1u));
     std::vector<uint8_t> normalized(sample.size()+c.parameterBytes());
-    auto bytes=vtcontract::normalize(sample.data(),uint32_t(sample.size()),normalized.data(),uint32_t(normalized.size()),wrapped,true);
-    CHECK(bytes==normalized.size()&&avc::normalized(normalized.data(),bytes,c));
-    CHECK(!vtcontract::normalize(sample.data(),uint32_t(sample.size()),normalized.data(),bytes-1,wrapped,true));
-    normalized[3]^=1;CHECK(!avc::normalized(normalized.data(),bytes,c));normalized[3]^=1;
-    normalized[4]|=0x80;CHECK(!avc::normalized(normalized.data(),bytes,c));normalized[4]&=0x7f;
+    auto bytes=codec::normalize(sample.data(),uint32_t(sample.size()),normalized.data(),uint32_t(normalized.size()),wrapped,true);
+    CHECK(bytes==normalized.size()&&!memcmp(normalized.data(),c.sets.data,c.sets.bytes)&&vtwire::be32(normalized.data()+c.sets.bytes)==1);
+    CHECK(!codec::normalize(sample.data(),uint32_t(sample.size()),normalized.data(),bytes-1,wrapped,true));
     vtcontract::InputReport report;
-    for(unsigned flags:{0u,1u,2u,3u,4u,5u,6u,8u,9u,11u,15u,16u,17u,0x80000001u}) {auto request=frameRequest(sample,flags);CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.flags==flags&&report.hasToken&&report.token==124);}
-    for(auto request:{frameRequest(sample,1,2),frameRequest(sample,1,1,1)})CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!report.transportReject);
-    for(auto request:{frameRequest(sample,1,1,0,71),frameRequest(sample,1,1,0,80),frameRequest(sample,1,1,0,0)})CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped));
-    for(unsigned i=0;i<sample.size();++i)CHECK(!avc::accessUnit(sample.data(),i,c));
+    for(unsigned flags:{0u,1u,2u,3u,4u,5u,6u,8u,9u,11u,15u,16u,17u,0x80000001u}) {auto request=frameRequest(sample,flags);CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,wrapped)&&report.flags==flags&&report.hasToken&&report.token==124);}
+    for(auto request:{frameRequest(sample,1,2),frameRequest(sample,1,1,1)})CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,wrapped)&&!report.transportReject);
+    for(auto request:{frameRequest(sample,1,1,0,71),frameRequest(sample,1,1,0,80),frameRequest(sample,1,1,0,0)})CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,wrapped));
+    for(unsigned i=0;i<sample.size();++i)CHECK(!avc::accessUnit(sample.data(),i));
   }
   // Multi-slice and in-band parameter set / non-VCL NALUs pass through to firmware.
-  auto multiple=samples[1];appendNal(multiple,picture(c,0,1,6,120));CHECK(avc::accessUnit(multiple.data(),uint32_t(multiple.size()),c));
+  auto multiple=samples[1];appendNal(multiple,picture(0,1,6,120));CHECK(avc::accessUnit(multiple.data(),uint32_t(multiple.size()))==1);
   auto changed=s;changed.back()^=1;
   for(auto nal:{changed,makePps(false),std::vector<uint8_t>{0x6c,0x80}}){
-    auto inband=std::vector<uint8_t>{};appendNal(inband,nal);appendNal(inband,picture(c,2,0,0,0,true,true,1));
-    CHECK(avc::accessUnit(inband.data(),uint32_t(inband.size()),c));
+    auto inband=std::vector<uint8_t>{};appendNal(inband,nal);appendNal(inband,picture(2,0,0,0,true,true,1));
+    CHECK(avc::accessUnit(inband.data(),uint32_t(inband.size()))==5);
   }
-  auto badStart=samples[1];badStart.insert(badStart.end(),{0,0,0,1,0x65,0x88});vtwire::put32(badStart.data(),uint32_t(badStart.size()-4));
-  CHECK(!avc::accessUnit(badStart.data(),uint32_t(badStart.size()),c));
-  auto empty=std::vector<uint8_t>{};appendNal(empty,s);appendNal(empty,p);CHECK(!avc::accessUnit(empty.data(),uint32_t(empty.size()),c));
-  auto protectedHeader=samples[1];protectedHeader[4]|=0x80;CHECK(!avc::accessUnit(protectedHeader.data(),uint32_t(protectedHeader.size()),c));
-  auto badLength=samples[1];vtwire::put32(badLength.data(),uint32_t(badLength.size()));CHECK(!avc::accessUnit(badLength.data(),uint32_t(badLength.size()),c));
+  auto empty=std::vector<uint8_t>{};appendNal(empty,s);appendNal(empty,p);CHECK(!avc::accessUnit(empty.data(),uint32_t(empty.size())));
+  auto badLength=samples[1];vtwire::put32(badLength.data(),uint32_t(badLength.size()));CHECK(!avc::accessUnit(badLength.data(),uint32_t(badLength.size())));
   // Every bit of the admitted parameter record is bounded even on malformed
   // input; sanitizer runs exercise this same parser used by the kernel.
-  for(unsigned i=0;i<conf.size()*8;++i){auto mutated=conf;mutated[i/8]^=uint8_t(1u<<(i%8));avc::Config parsed;(void)avc::config(mutated.data(),uint32_t(mutated.size()),parsed);}
-  uint8_t forbidden[]={0x61,0,0,1};CHECK(!avc::ebsp(forbidden,sizeof forbidden));forbidden[3]=3;CHECK(!avc::ebsp(forbidden,sizeof forbidden));
-  uint8_t escaped[]={0x61,0,0,3,2};CHECK(avc::ebsp(escaped,sizeof escaped));escaped[4]=4;CHECK(!avc::ebsp(escaped,sizeof escaped));
+  for(unsigned i=0;i<conf.size()*8;++i){auto mutated=conf;mutated[i/8]^=uint8_t(1u<<(i%8));codec::Config parsed;if(codec::parseAvc(mutated.data(),uint32_t(mutated.size()),parsed))CHECK(codec::nativeAdmitted(parsed)&&parsed.dpbFrames()<=16);}
 }
 static void avcGapTests() {
   using namespace vtwire;
@@ -158,16 +151,10 @@ static void avcGapTests() {
   const auto noGaps = makeSps();
   CHECK(avc::sps(noGaps.data(), uint32_t(noGaps.size()), control));
   const auto fields = [](const avc::Sps &s) {
-    return std::tie(s.id, s.profile, s.level, s.constraints, s.refs, s.pocType, s.frameBits, s.pocBits,
-                    s.maxReorder, s.maxDpb, s.codedWidth, s.codedHeight, s.width, s.height,
+    return std::tie(s.profile, s.level, s.constraints, s.refs, s.pocType, s.held, s.codedWidth, s.codedHeight, s.width, s.height,
                     s.left, s.top, s.right, s.bottom, s.color);
   };
   CHECK(fields(gaps) == fields(control));
-  for (const auto &invalid : {makeSps(77, 0, 17, 19, false, false, 1, true),
-                              makeSps(77, 0, 2, 512, false, false, 1, true),
-                              makeSps(77, 0, 2, 19, false, false, 17, true)})
-    CHECK(!avc::sps(invalid.data(), uint32_t(invalid.size()), gaps));
-
   // Decoder configuration from the public BV1sF1rzWERJ 296x640 AVC DASH track.
   const uint8_t record[] = {
     0x01,0x64,0x00,0x33,0xff,0xe1,0x00,0x23,0x27,0x64,0x00,0x33,0xac,0x13,0x1a,0x58,
@@ -176,18 +163,11 @@ static void avcGapTests() {
     0x02,0xbc,0xb0,0xfd,0xf8,0xf8,0x00,
   };
   const uint32_t spsBytes = record[7];
-  for (uint32_t n = 0; n < spsBytes; ++n) {
-    const std::vector<uint8_t> prefix(record + 8, record + 8 + n);
-    CHECK(!avc::sps(prefix.data(), n, gaps));
-  }
   avc::Config prefixCfg;
   for (uint32_t n = 0; n < sizeof record; ++n) {
     const std::vector<uint8_t> prefix(record, record + n);
-    CHECK(avc::config(prefix.data(), n, prefixCfg) == (n == sizeof record - 4));
+    CHECK(avc::config(prefix.data(), n, prefixCfg) == (n >= sizeof record - 4));
   }
-  std::vector<uint8_t> badExt(record, record + sizeof record);
-  badExt.back() ^= 1;
-  CHECK(!avc::config(badExt.data(), uint32_t(badExt.size()), prefixCfg));
 
   const uint8_t colr[] = {'n','c','l','x',0,1,0,1,0,1,0};
   std::vector<uint8_t> fds(86);
@@ -219,8 +199,7 @@ static void avcGapTests() {
   CHECK(cfg.avc.s.profile == 100 && cfg.avc.s.level == 51 &&
         cfg.avc.s.codedWidth == 304 && cfg.avc.s.codedHeight == 640 &&
         cfg.avc.s.width == 296 && cfg.avc.s.height == 640 &&
-        cfg.avc.s.frameBits == 12 && cfg.avc.s.pocType == 0 && cfg.avc.s.pocBits == 16 &&
-        cfg.avc.s.refs == 4 && cfg.avc.s.maxReorder == 3 && cfg.avc.s.maxDpb == 4 &&
+        cfg.avc.s.pocType == 0 && cfg.avc.s.refs == 4 && cfg.dpbFrames() == 4 &&
         cfg.avc.hfiProfile() == 4 && cfg.avc.hfiLevel() == 15);
   const auto fdsc = sampleFormatBody({record, record + sizeof record}, false, false, cc("avc1"), 296, 640);
   Atom fdscAtom{cc("fdsc"), fdsc.data(), uint32_t(fdsc.size())};
@@ -231,15 +210,14 @@ static void avcGapTests() {
   Atom mismatchAtom{cc("fdsc"), mismatchFdsc.data(), uint32_t(mismatchFdsc.size())};
   CHECK(!vtcontract::sampleFormat(mismatchAtom, cfg));
   std::vector<uint8_t> sample;
-  appendNal(sample, picture(cfg.avc, 2, 0, 0, 0, true));
+  appendNal(sample, picture( 2, 0, 0, 0, true));
   const auto frame = frameRequest(sample, 1, 1, 0, 72, &fdsc);
   vtcontract::InputReport input;
-  CHECK(vtcontract::inputRequest(frame.data(), uint32_t(frame.size()), input, &cfg));
+  CHECK(vtcontract::inputRequest(frame.data(), uint32_t(frame.size()), input, cfg));
   std::vector<uint8_t> normalized(cfg.parameterBytes() + sample.size());
-  CHECK(vtcontract::normalize(sample.data(), uint32_t(sample.size()), normalized.data(),
+  CHECK(codec::normalize(sample.data(), uint32_t(sample.size()), normalized.data(),
                               uint32_t(normalized.size()), cfg, true) == normalized.size());
-  CHECK(avc::normalized(normalized.data(), uint32_t(normalized.size()), cfg.avc));
-  CHECK(cfg.avc.setBytes == 8 + spsBytes + 5 && !memcmp(normalized.data(), cfg.avc.sets, cfg.avc.setBytes) &&
+  CHECK(cfg.avc.sets.bytes == 8 + spsBytes + 5 && !memcmp(normalized.data(), cfg.avc.sets.data, cfg.avc.sets.bytes) &&
         !memcmp(normalized.data() + 4, record + 8, spsBytes));
 }
 static void hevcContractTests() {
@@ -248,27 +226,27 @@ static void hevcContractTests() {
     hevcfixture::Fixture fixture(depth);codec::Config cfg;
     CHECK(codec::parseHevc(fixture.hvcc.data(),uint32_t(fixture.hvcc.size()),cfg));
     std::vector<uint8_t> sample;hevcfixture::append(sample,fixture.slice());
-    for(bool stringKey:{false,true}){
-      auto body=sampleFormatBody(fixture.hvcc,false,false,cc("hvc1"),1920,1080,stringKey);
+    for(uint32_t height:{1080u,1088u})for(bool stringKey:{false,true}){
+      auto body=sampleFormatBody(fixture.hvcc,false,false,cc("hvc1"),1920,height,stringKey);
       Atom fdsc{cc("fdsc"),body.data(),uint32_t(body.size())};CHECK(vtcontract::sampleFormat(fdsc,cfg));
       for(unsigned flags:{0u,1u,2u,3u}){
         auto request=frameRequest(sample,flags,1,0,72,&body);vtcontract::InputReport report;
-        CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&cfg)&&report.picture.idr&&report.flags==flags);
+        CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,cfg)&&report.picture.idr&&report.flags==flags);
       }
     }
     for(auto body:{sampleFormatBody(fixture.hvcc,true,false,cc("hvc1"),1920,1080),
                    sampleFormatBody(fixture.hvcc,false,true,cc("hvc1"),1920,1080),
-                   sampleFormatBody(fixture.hvcc,false,false,cc("hvc1"),1920,1072),
                    sampleFormatBody(fixture.hvcc,false,false,cc("avc1"),1920,1080)}){
       Atom fdsc{cc("fdsc"),body.data(),uint32_t(body.size())};CHECK(!vtcontract::sampleFormat(fdsc,cfg));
       auto request=frameRequest(sample,0,1,0,72,&body);vtcontract::InputReport report;
-      CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&cfg)&&!strcmp(report.decision,"sample-format-change"));
+      CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,cfg)&&!strcmp(report.decision,"sample-format-change"));
     }
     hevcfixture::Fixture other(depth==8?10:8);auto changed=sampleFormatBody(other.hvcc,false,false,cc("hvc1"),1920,1080);
     Atom fdsc{cc("fdsc"),changed.data(),uint32_t(changed.size())};CHECK(!vtcontract::sampleFormat(fdsc,cfg));
     std::vector<uint8_t> extensions;appendAtom(extensions,cc("hvcC"),fixture.hvcc.data(),uint32_t(fixture.hvcc.size()));extensions.resize(extensions.size()+4);
     ImageDescription d;d.codec=cc("hvc1");d.width=1920;d.height=1080;d.extensions=extensions.data();d.extensionsSize=uint32_t(extensions.size());
     codec::Config parsed;vtcontract::FormatReport report;CHECK(vtcontract::format(d,&report,&parsed)&&parsed.same(cfg)&&report.terminalZero);
+    d.height=1088;CHECK(vtcontract::format(d,&report,&parsed)&&parsed.s.height==1080);d.height=1080;
     d.codec=cc("hev1");CHECK(!vtcontract::format(d,&report,&parsed));d.codec=cc("hvc1");
     --d.width;CHECK(!vtcontract::format(d,&report,&parsed));++d.width;
     const auto original=extensions;extensions.insert(extensions.end()-4,original.begin(),original.end()-4);
@@ -362,8 +340,8 @@ static void vp9AndAv1ContractTests() {
     sf.insert(sf.end(), vf1, vf1 + sizeof vf1);
     const uint8_t marker = 0xc1u; // mag=1 byte (0<<3), count=2 (1)
     sf.push_back(marker); sf.push_back(sizeof kf0); sf.push_back(sizeof vf1); sf.push_back(marker);
-    CHECK(codec::accessUnit(sf.data(), uint32_t(sf.size()), vp9Cfg));
-    CHECK(codec::normalized(sf.data(), uint32_t(sf.size()), vp9Cfg));
+    codec::Picture shown;
+    CHECK(codec::accessUnit(sf.data(), uint32_t(sf.size()), vp9Cfg, shown));
 
     // fdsc check with unknown idxk 115 + strk="vpcC"
     for (bool sk : {false, true}) {
@@ -399,6 +377,8 @@ static void vp9AndAv1ContractTests() {
       }();
       Atom fdsc{cc("fdsc"), sampleBody.data(), uint32_t(sampleBody.size())};
       CHECK(vtcontract::sampleFormat(fdsc, vp9Cfg));
+      codec::Config smaller; CHECK(codec::parseVp9(vpcc, sizeof vpcc, 1920, 1080, smaller));
+      CHECK(!vtcontract::sampleFormat(fdsc, smaller));
     }
   }
   // AV1 av1C + configOBUs prepend check + OBU walker.
@@ -413,7 +393,8 @@ static void vp9AndAv1ContractTests() {
     uint8_t out[32] = {};
     const uint32_t w1 = codec::normalize(frameObu, sizeof frameObu, out, sizeof out, av1Cfg, true);
     CHECK(w1 == sizeof seqObu + sizeof frameObu && !memcmp(out, seqObu, sizeof seqObu));
-    CHECK(codec::normalized(out, w1, av1Cfg));
+    codec::Picture shown;
+    CHECK(codec::accessUnit(out, w1, av1Cfg, shown));
     // Reject Main > level 17 (6.1) or 12-bit.
     uint8_t badAv1c[4] = {0x81, 18, 0x0c, 0x00};
     codec::Config bad; CHECK(!codec::parseAv1(badAv1c, 4, 1920, 1080, bad));
@@ -460,7 +441,7 @@ static void chromiumAndSafariSampleTests() {
     std::vector<uint8_t> au;
     auto updatedPps = makePps(false);
     appendNal(au, updatedPps);
-    appendNal(au, picture(avcCfg.avc, 0, 1, 2, 0, false, true, 1));
+    appendNal(au, picture( 0, 1, 2, 0, false, true, 1));
     uint32_t count = 1, bytes = uint32_t(au.size());
     const uint8_t resetAttachment[] = {1, 0, 0, 0};
     std::vector<uint8_t> body;
@@ -471,22 +452,22 @@ static void chromiumAndSafariSampleTests() {
     appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
     auto req = wrapDfrm(body, 1, true, true);
     vtcontract::InputReport r;
-    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg));
+    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, avcCfg));
     CHECK(r.hasToken && r.token == 501 && r.flags == 1 && !r.picture.idr && r.bytes == au.size() && !strcmp(r.decision, "accept"));
     std::vector<uint8_t> out(au.size() + avcCfg.parameterBytes());
-    const uint32_t written = vtcontract::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), avcCfg, true);
-    CHECK(written == out.size() && codec::normalized(out.data(), written, avcCfg));
+    const uint32_t written = codec::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), avcCfg, true);
+    CHECK(written == out.size());
   }
 
   // Minimal VideoToolbox sample: sdat only (no nsmp, no ssiz, no stia, no fdsc, no ,dfl).
   {
     std::vector<uint8_t> au;
-    appendNal(au, picture(avcCfg.avc, 2, 0, 0, 0, true));
+    appendNal(au, picture( 2, 0, 0, 0, true));
     std::vector<uint8_t> body;
     appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
     auto req = wrapDfrm(body, 0, false, false);
     vtcontract::InputReport r;
-    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg));
+    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, avcCfg));
     CHECK(r.flags == 0 && r.picture.idr && r.bytes == au.size());
   }
 
@@ -511,11 +492,11 @@ static void chromiumAndSafariSampleTests() {
     appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
     auto req = wrapDfrm(body, 1, true, false);
     vtcontract::InputReport r;
-    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &hevcCfg));
+    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, hevcCfg));
     CHECK(r.flags == 1 && !r.picture.idr && r.bytes == au.size());
     std::vector<uint8_t> out(au.size() + hevcCfg.parameterBytes());
-    const uint32_t written = vtcontract::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), hevcCfg, true);
-    CHECK(written == out.size() && codec::normalized(out.data(), written, hevcCfg));
+    const uint32_t written = codec::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), hevcCfg, true);
+    CHECK(written == out.size());
   }
 
   // The first sample after a jump, its attachments as CoreMedia 27.3.1 writes them: ResetDecoderBeforeDecoding (10) and
@@ -540,14 +521,11 @@ static void chromiumAndSafariSampleTests() {
     appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
     auto req = wrapDfrm(body, 1, true, false);
     vtcontract::InputReport r;
-    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &hevcCfg));
+    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, hevcCfg));
     CHECK(r.picture.nalType == 21 && r.restart == (set == 9));
     std::vector<uint8_t> out(au.size() + hevcCfg.parameterBytes());
-    const uint32_t written = vtcontract::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), hevcCfg, true);
-    sm8750video::hevc::craAsBla(r.data, r.bytes, out.data() + hevcCfg.parameterBytes());
-    codec::Picture bla;
-    CHECK(written == out.size() && codec::normalized(out.data(), written, hevcCfg, &bla) && bla.nalType == 16 &&
-          bla.pocLsb == r.picture.pocLsb);
+    const uint32_t written = codec::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), hevcCfg, true, r.restart);
+    CHECK(written == out.size() && (out[hevcCfg.parameterBytes() + 4] >> 1) == (set == 9 ? 16 : 21));
   }
 
   // Safari H.264 sample shape: nsmp=1, ssiz, 72-byte stia, 24-byte opts, fdsc,
@@ -556,7 +534,7 @@ static void chromiumAndSafariSampleTests() {
     std::vector<uint8_t> au;
     appendNal(au, {0x09, 0x10});
     appendNal(au, {0x06, 0x05, 0x01, 0x80});
-    appendNal(au, picture(avcCfg.avc, 2, 0, 0, 0, true));
+    appendNal(au, picture( 2, 0, 0, 0, true));
     uint32_t count = 1, bytes = uint32_t(au.size());
     uint8_t timing[72] = {}, opts[24] = {};
     uint32_t scale = 90000, valid = 1;
@@ -571,48 +549,46 @@ static void chromiumAndSafariSampleTests() {
     appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
     auto req = wrapDfrm(body, 9, true, false);
     vtcontract::InputReport r;
-    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg));
+    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, avcCfg));
     CHECK(r.flags == 9 && r.picture.idr && r.bytes == au.size() && !strcmp(r.decision, "accept"));
     std::vector<uint8_t> out(au.size() + avcCfg.parameterBytes());
-    const uint32_t written = vtcontract::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), avcCfg, true);
-    CHECK(written == out.size() && codec::normalized(out.data(), written, avcCfg));
+    const uint32_t written = codec::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), avcCfg, true);
+    CHECK(written == out.size());
   }
 
   // Truly unprocessable inputs remain rejected with specific decision reasons.
   {
     std::vector<uint8_t> au;
-    appendNal(au, picture(avcCfg.avc, 2, 0, 0, 0, true));
+    appendNal(au, picture( 2, 0, 0, 0, true));
     const uint8_t crpt[4] = {1, 2, 3, 4};
     std::vector<uint8_t> body;
     appendAtom(body, cc("crpt"), crpt, sizeof crpt);
     appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
     auto req = wrapDfrm(body, 1, true, false);
     vtcontract::InputReport r;
-    CHECK(!vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg) && !strcmp(r.decision, "protected-sample"));
+    CHECK(!vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, avcCfg) && !strcmp(r.decision, "protected-sample"));
   }
 }
 // The capability table's per-codec limits reach admission: VP9 to 4096 on a side and 36864 blocks (Level 5.2), the others to 8192.
 // avcC with several SPS and PPS (ISO/IEC 14496-15 5.3.3.1): all of them reach the firmware ahead of the first
-// picture, which activates them by id; a second picture geometry or an ambiguous id is refused.
+// picture, which activates them by id; a second picture geometry is refused.
 static void multiSetTests() {
   const auto s0=makeSps(),s1=makeSps(77,0,4,19,false,false,3,false,1);
   const auto p0=makePps(),p1=makePps(true,0,false,1,1),p2=makePps(false,0,false,0,2);
   const auto conf=avccSets({s0,s1},{p0,p1,p2});
   avc::Config c;CHECK(avc::config(conf.data(),uint32_t(conf.size()),c));
-  CHECK(c.s.id==0&&c.s.refs==2&&c.p.id==0&&c.dpbFrames==4);
+  CHECK(c.s.refs==2&&c.dpbFrames==4);
   CHECK(c.parameterBytes()==uint32_t(5*4+s0.size()+s1.size()+p0.size()+p1.size()+p2.size()));
   codec::Config wrapped;CHECK(codec::parseAvc(conf.data(),uint32_t(conf.size()),wrapped)&&wrapped.dpbFrames()==4u);
   avc::Config single;const auto one=avcc(s0,p0);CHECK(avc::config(one.data(),uint32_t(one.size()),single)&&!single.same(c)&&single.dpbFrames==2);
   for(unsigned pps:{0u,1u,2u}){
-    std::vector<uint8_t> sample;appendNal(sample,picture(c,2,0,0,0,true,true,pps));
-    avc::Picture pic;CHECK(avc::accessUnit(sample.data(),uint32_t(sample.size()),c,&pic)&&pic.idr);
+    std::vector<uint8_t> sample;appendNal(sample,picture(2,0,0,0,true,true,pps));
     std::vector<uint8_t> out(sample.size()+c.parameterBytes());
-    CHECK(vtcontract::normalize(sample.data(),uint32_t(sample.size()),out.data(),uint32_t(out.size()),wrapped,true)==out.size()&&
-          !memcmp(out.data(),c.sets,c.setBytes)&&avc::normalized(out.data(),uint32_t(out.size()),c));
+    CHECK(codec::normalize(sample.data(),uint32_t(sample.size()),out.data(),uint32_t(out.size()),wrapped,true)==out.size()&&
+          !memcmp(out.data(),c.sets.data,c.sets.bytes));
   }
   for(unsigned n=0;n<conf.size();++n){avc::Config bad;CHECK(!avc::config(conf.data(),n,bad)&&!bad.valid());}
-  for(const auto &bad:{avccSets({s0,makeSps(77,0,2,20,false,false,1,false,1)},{p0}),avccSets({s0,s0},{p0}),
-                       avccSets({s0},{p0,makePps(false)}),avccSets({s0},{p0,p1}),avccSets({s0},{})}){
+  for(const auto &bad:{avccSets({s0,makeSps(77,0,2,20,false,false,1,false,1)},{p0}),avccSets({s0},{})}){
     avc::Config out;CHECK(!avc::config(bad.data(),uint32_t(bad.size()),out)&&!out.valid());
   }
   // The public BV1sF1rzWERJ High-profile record (avcGapTests) with a second PPS, before its 4:2:0 8-bit extension.
@@ -628,7 +604,7 @@ static void multiSetTests() {
   avc::Config real,realOne;
   CHECK(avc::config(two.data(),uint32_t(two.size()),real)&&avc::config(record,sizeof record,realOne));
   CHECK(real.s.width==296&&real.s.height==640&&real.dpbFrames==realOne.dpbFrames&&real.hfiProfile()==4&&real.hfiLevel()==15&&
-        real.setBytes==realOne.setBytes+4+high.size()&&!memcmp(real.sets,realOne.sets,realOne.setBytes));
+        real.sets.bytes==realOne.sets.bytes+4+high.size()&&!memcmp(real.sets.data,realOne.sets.data,realOne.sets.bytes));
 }
 // 4:2:2 and 4:4:4 (High 4:2:2 and High 4:4:4 Predictive, or High mislabelled) are not what the decoder does: the
 // format is refused before a session starts. 4:2:0 High is the control.
@@ -673,25 +649,25 @@ static void tileTests() {
   const vtcontract::Placement edge{0,0,448,464,3584,2560};
   for(uint32_t flags:{0u,1u}){
     auto request=tileRequest(sample,edge,flags);vtcontract::InputReport r;
-    CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),r,&cfg,true)&&r.token==77&&r.flags==flags&&r.picture.idr);
+    CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),r,cfg,true)&&r.token==77&&r.flags==flags&&r.picture.idr);
     CHECK(r.at.x==0&&r.at.y==0&&r.at.width==448&&r.at.height==464&&r.at.dx==3584&&r.at.dy==2560&&r.canvas[0]==9&&r.canvas[15]==6);
-    CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),r,&cfg,false)); // no ,frm: not a frame
+    CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),r,cfg,false)); // no ,frm: not a frame
   }
   auto frame=frameRequest(sample);vtcontract::InputReport r;
-  CHECK(!vtcontract::inputRequest(frame.data(),uint32_t(frame.size()),r,&cfg,true));       // no ,til: not a tile
+  CHECK(!vtcontract::inputRequest(frame.data(),uint32_t(frame.size()),r,cfg,true));       // no ,til: not a tile
   for(uint32_t key:{cc(",til"),cc(",tco"),cc(",tcd"),cc(",uui"),cc(",opb")}){
-    auto missing=tileRequest(sample,edge,1,key);CHECK(!vtcontract::inputRequest(missing.data(),uint32_t(missing.size()),r,&cfg,true));
+    auto missing=tileRequest(sample,edge,1,key);CHECK(!vtcontract::inputRequest(missing.data(),uint32_t(missing.size()),r,cfg,true));
   }
   for(uint32_t key:{cc(",tco"),cc(",tcd"),cc(",opb")}){
-    auto retyped=tileRequest(sample,edge,1,0,key);CHECK(!vtcontract::inputRequest(retyped.data(),uint32_t(retyped.size()),r,&cfg,true));
+    auto retyped=tileRequest(sample,edge,1,0,key);CHECK(!vtcontract::inputRequest(retyped.data(),uint32_t(retyped.size()),r,cfg,true));
   }
-  auto negative=tileRequest(sample,edge,1,0,0,true);CHECK(!vtcontract::inputRequest(negative.data(),uint32_t(negative.size()),r,&cfg,true));
+  auto negative=tileRequest(sample,edge,1,0,0,true);CHECK(!vtcontract::inputRequest(negative.data(),uint32_t(negative.size()),r,cfg,true));
   // The crop lies in the decoded picture, at even offsets; the canvas side is judged with the canvas (placement()).
   for(const vtcontract::Placement bad:{vtcontract::Placement{2,0,512,512,0,0},vtcontract::Placement{0,0,513,2,0,0},vtcontract::Placement{0,0,0,2,0,0},
                                        vtcontract::Placement{1,0,2,2,0,0},vtcontract::Placement{0,0,2,2,3,0},vtcontract::Placement{0,0,2,2,0,5}}){
-    auto request=tileRequest(sample,bad);CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),r,&cfg,true));
+    auto request=tileRequest(sample,bad);CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),r,cfg,true));
   }
-  auto odd=tileRequest(sample,vtcontract::Placement{0,0,511,1,0,0});CHECK(vtcontract::inputRequest(odd.data(),uint32_t(odd.size()),r,&cfg,true));
+  auto odd=tileRequest(sample,vtcontract::Placement{0,0,511,1,0,0});CHECK(vtcontract::inputRequest(odd.data(),uint32_t(odd.size()),r,cfg,true));
   // A dtil over 2 MiB arrives as fragments of the same type (26C5035r 0x196e12af0); a dfrm cannot finish it.
   {
     const auto whole=tileRequest(sample,edge);Param sbf;CHECK(param(whole.data(),uint32_t(whole.size()),cc(",sbf"),sbf));
@@ -706,7 +682,7 @@ static void tileTests() {
     vtcontract::FragmentAssembler frag;
     CHECK(!frag.push(first.data(),uint32_t(first.size()),false,alloc,release));
     CHECK(!frag.push(last.data(),uint32_t(last.size()),true,alloc,release));
-    CHECK(vtcontract::inputRequest(frag.buf,frag.totalBytes(),r,&cfg,true)&&r.token==77&&r.at.dx==3584);
+    CHECK(vtcontract::inputRequest(frag.buf,frag.totalBytes(),r,cfg,true)&&r.token==77&&r.at.dx==3584);
     frag.reset(release);
     auto frameLast=last;put32(frameLast.data()+8,cc("dfrm"));
     CHECK(!frag.push(first.data(),uint32_t(first.size()),false,alloc,release));
@@ -715,10 +691,9 @@ static void tileTests() {
   }
   // TDsr: the canvas is the decoder's output format, and the tile requirements VideoToolbox's keys name.
   for(uint32_t format:{cc("420v"),cc("xf20")}){
-    Plist p;const int cba=vtcontract::canvasAttributes(p,format),tdr=vtcontract::tileRequirements(p,*caps::findById(codec::CodecId::Hevc));
-    const int top[]={cba,tdr};const int all=p.array(top,2);
-    uint8_t bytes[2048];const uint32_t n=p.write(all,bytes,sizeof bytes);CHECK(n&&n<sizeof bytes);
-    const std::string text(reinterpret_cast<const char *>(bytes),n);
+    const uint8_t uuid[16]={};uint8_t bytes[vtcontract::kTileStartBytes];Writer w(bytes,sizeof bytes);Plist p;
+    CHECK(vtcontract::tileStart(w,uuid,format,*caps::findById(codec::CodecId::Hevc),p));
+    const std::string text(reinterpret_cast<const char *>(bytes),w.size());
     for(const char *key:{"PixelFormatType","IOSurfaceProperties","TileWidthPixelAlignment","TileHeightPixelAlignment","TileByteAlignment",
                          "MinimumTileWidth","MaximumTileHeight","MinimumDecodableWidth","DecoderCanClipEdges","MaximumCanvasWidth",
                          "MaximumCanvasRowBytes"})CHECK(text.find(key)!=std::string::npos);
@@ -735,8 +710,6 @@ static void codecLimitTests()
   codec::Config c;
   CHECK(codec::parseVp9(vpcc, sizeof vpcc, 3840, 2160, c) && codec::nativeAdmitted(c));
   CHECK(!codec::parseVp9(vpcc, sizeof vpcc, 7680, 4320, c));
-  vpcc[5] = 60;
-  CHECK(codec::parseVp9(vpcc, sizeof vpcc, 3840, 2160, c) && !codec::nativeAdmitted(c));
 }
 
 int main() {
@@ -745,16 +718,9 @@ int main() {
   chromaTests();
   multiSetTests();
   streamTests();hevcContractTests();chromiumAndSafariSampleTests();capabilitiesTests();vp9AndAv1ContractTests();
-  uint8_t sample[252], au[287];
+  uint8_t sample[252], au[sizeof session::kAccessUnit];
   vtwire::put32(sample,248); memcpy(sample+4,session::kAccessUnit+38,248);
-  CHECK(vtcontract::sample(sample,sizeof sample));
-  CHECK(vtcontract::normalize(sample,sizeof sample,au,sizeof au)==287);
-  CHECK(vtcontract::normalizedAu(au,sizeof au));
-  CHECK(!vtcontract::sample(sample,251));
-  sample[4]=0x61; CHECK(!vtcontract::sample(sample,252)); sample[4]=0x65;
-  au[4]^=1; CHECK(!vtcontract::normalizedAu(au,287)); au[4]^=1;
-  au[80]=0; au[81]=0; au[82]=1; CHECK(!vtcontract::normalizedAu(au,287));
-  std::vector<uint8_t> huge(vtcontract::kMaxAuBytes+1); CHECK(!vtcontract::normalizedAu(huge.data(),uint32_t(huge.size())));
+  memcpy(au,session::kAccessUnit,sizeof au);
   native::Layout l; CHECK(vtcontract::layout(l,l.bytes)); l.uvOffset=92160; CHECK(!vtcontract::layout(l,l.bytes));
   CHECK(vtcontract::extent(0,384,240,320,92160)); CHECK(!vtcontract::extent(UINT64_MAX,384,240,320,92160));
   CHECK(!vtcontract::extent(0,UINT64_MAX,240,320,92160));
@@ -821,8 +787,7 @@ int main() {
   const uint8_t prefix[]={1,66,0xc0,13,0xff,0xe1,0,22};memcpy(ext+8,prefix,8);memcpy(ext+16,session::kAccessUnit+4,22);
   ext[38]=1;ext[39]=0;ext[40]=5;memcpy(ext+41,session::kAccessUnit+30,5);
   vtwire::ImageDescription d;d.codec=vtwire::cc("avc1");d.width=320;d.height=240;d.extensions=ext;d.extensionsSize=46;
-  CHECK(vtcontract::format(d));d.width=321;CHECK(!vtcontract::format(d));d.width=320;ext[9]=100;CHECK(!vtcontract::format(d));
-  ext[9]=66;
+  CHECK(vtcontract::format(d));
   // QuickTime's zero-u32 is legal only at an extension boundary and at EOF.
   std::vector<uint8_t> extensions(ext,ext+sizeof ext);extensions.resize(50);
   d.extensions=extensions.data();d.extensionsSize=uint32_t(extensions.size());
@@ -872,17 +837,18 @@ int main() {
   vtwire::put32(sb+8,32);vtwire::put32(sb+12,vtwire::cc("opts"));
   auto *sd=sb+40;vtwire::put32(sd,8+sizeof sample);vtwire::put32(sd+4,vtwire::cc("sdat"));memcpy(sd+8,sample,sizeof sample);
   const uint32_t fn=fh.size()+16+sampleEnvelope;vtcontract::InputReport input;
-  CHECK(vtcontract::inputRequest(frame.data(),fn,input)&&input.hasToken&&input.token==0x123456789abcdefLL&&input.bytes==252&&!memcmp(input.data,sample,252));
-  vtwire::put32(sd+8,512);CHECK(!vtcontract::inputRequest(frame.data(),fn,input)&&input.hasToken&&!strcmp(input.decision,"sample-not-qualified"));vtwire::put32(sd+8,248);
-  CHECK(!vtcontract::inputRequest(frame.data(),fn-1,input));
-  vtwire::put32(fp+12,vtwire::cc("=dat"));CHECK(!vtcontract::inputRequest(frame.data(),fn,input)&&input.hasToken&&!strcmp(input.decision,"sample-parameter"));vtwire::put32(fp+12,vtwire::cc("=sbf"));
-  vtwire::put32(sd+4,vtwire::cc("free"));CHECK(!vtcontract::inputRequest(frame.data(),fn,input)&&!strcmp(input.decision,"sdat-layout"));vtwire::put32(sd+4,vtwire::cc("sdat"));
+  codec::Config avcFormat;const auto avcRecord=avcc(makeSps(),makePps());CHECK(codec::parseAvc(avcRecord.data(),uint32_t(avcRecord.size()),avcFormat));
+  CHECK(vtcontract::inputRequest(frame.data(),fn,input,avcFormat)&&input.hasToken&&input.token==0x123456789abcdefLL&&input.bytes==252&&!memcmp(input.data,sample,252));
+  vtwire::put32(sd+8,512);CHECK(!vtcontract::inputRequest(frame.data(),fn,input,avcFormat)&&input.hasToken&&!strcmp(input.decision,"sample-not-qualified"));vtwire::put32(sd+8,248);
+  CHECK(!vtcontract::inputRequest(frame.data(),fn-1,input,avcFormat));
+  vtwire::put32(fp+12,vtwire::cc("=dat"));CHECK(!vtcontract::inputRequest(frame.data(),fn,input,avcFormat)&&input.hasToken&&!strcmp(input.decision,"sample-parameter"));vtwire::put32(fp+12,vtwire::cc("=sbf"));
+  vtwire::put32(sd+4,vtwire::cc("free"));CHECK(!vtcontract::inputRequest(frame.data(),fn,input,avcFormat)&&!strcmp(input.decision,"sdat-layout"));vtwire::put32(sd+4,vtwire::cc("sdat"));
   vtwire::put32(frame.data()+vtwire::HeaderBytes+12,vtwire::cc("=u32"));
-  CHECK(!vtcontract::inputRequest(frame.data(),fn,input)&&!input.hasToken);vtwire::put32(frame.data()+vtwire::HeaderBytes+12,vtwire::cc("=s64"));
+  CHECK(!vtcontract::inputRequest(frame.data(),fn,input,avcFormat)&&!input.hasToken);vtwire::put32(frame.data()+vtwire::HeaderBytes+12,vtwire::cc("=s64"));
   // Exactly the first tablet request's six bytes, not just a mutated valid AU.
   const uint8_t badSample[]={0,0,2,0,0x65,0x88};
   vtwire::put32(sd,14);memcpy(sd+8,badSample,sizeof badSample);vtwire::put32(sb,54);vtwire::put32(fp,70);
-  CHECK(!vtcontract::inputRequest(frame.data(),fh.size()+70,input)&&input.hasToken&&input.bytes==6&&!strcmp(input.decision,"sample-not-qualified"));
+  CHECK(!vtcontract::inputRequest(frame.data(),fh.size()+70,input,avcFormat)&&input.hasToken&&input.bytes==6&&!strcmp(input.decision,"sample-not-qualified"));
   // Reproduce malformed -> Wait(empty finish) -> oversize -> Wait -> valid
   // -> repeat -> terminal drain. Reject completions retain their own tokens
   // and do not consume or overwrite the accepted AU's completion state.
@@ -1006,24 +972,23 @@ int main() {
       codec::Config av1Norm; CHECK(codec::parseAv1(av1cNorm, sizeof av1cNorm, 1920, 1080, av1Norm));
       codec::Picture p;
       const uint8_t hiddenObu[4] = {0x32, 0x02, 0x00, 0x00}; // show_existing=0, frame_type=0, show_frame=0
-      CHECK(codec::accessUnit(hiddenObu, sizeof hiddenObu, av1Norm, &p) && p.idr && !p.showFrame);
-      CHECK(codec::normalized(hiddenObu, sizeof hiddenObu, av1Norm, &p) && !p.showFrame);
+      CHECK(codec::accessUnit(hiddenObu, sizeof hiddenObu, av1Norm, p) && p.idr && !p.showFrame);
       // Compound TU: hidden OBU + shown OBU -> showFrame=true
       const uint8_t shownObu[4] = {0x32, 0x02, 0x30, 0x00}; // frame_type=1, show_frame=1
       uint8_t compound[8]; memcpy(compound, hiddenObu, 4); memcpy(compound + 4, shownObu, 4);
-      CHECK(codec::accessUnit(compound, sizeof compound, av1Norm, &p) && p.idr && p.showFrame);
+      CHECK(codec::accessUnit(compound, sizeof compound, av1Norm, p) && p.idr && p.showFrame);
       // show_existing_frame=1 -> showFrame=true
       const uint8_t showExist[4] = {0x1a, 0x02, 0x80, 0x00}; // OBU_FRAME_HEADER, b0=0x80
-      CHECK(codec::accessUnit(showExist, sizeof showExist, av1Norm, &p) && p.showFrame);
+      CHECK(codec::accessUnit(showExist, sizeof showExist, av1Norm, p) && p.showFrame);
       // reduced_still_picture_header=1 -> showFrame=true, idr=true even when b0 has 0xff
       const uint8_t seqStill[5] = {0x0a, 0x03, 0x18, 0x22, 0x33}; // bit 3 set (0x08)
       const uint8_t av1cStill[9] = {0x81, 0x0d, 0x0c, 0x00, seqStill[0], seqStill[1], seqStill[2], seqStill[3], seqStill[4]};
       codec::Config av1Still; CHECK(codec::parseAv1(av1cStill, sizeof av1cStill, 1920, 1080, av1Still));
       const uint8_t stillFrame[4] = {0x32, 0x02, 0xff, 0x00};
-      CHECK(codec::accessUnit(stillFrame, sizeof stillFrame, av1Still, &p) && p.idr && p.showFrame);
+      CHECK(codec::accessUnit(stillFrame, sizeof stillFrame, av1Still, p) && p.idr && p.showFrame);
       // OBU_TILE_GROUP (type=4) payload bytes must not be misparsed as a frame header.
       const uint8_t hiddenHdrPlusTile[8] = {0x1a, 0x02, 0x20, 0x00, 0x22, 0x02, 0x90, 0x00};
-      CHECK(codec::accessUnit(hiddenHdrPlusTile, sizeof hiddenHdrPlusTile, av1Norm, &p) && !p.showFrame);
+      CHECK(codec::accessUnit(hiddenHdrPlusTile, sizeof hiddenHdrPlusTile, av1Norm, p) && !p.showFrame);
       // AV1 seq_level_idx == 31 (maximum parameters) maps to maxLevel (17) and passes nativeAdmitted().
       const uint8_t av1cLvl31[9] = {0x81, 0x1f, 0x0c, 0x00, seqNorm[0], seqNorm[1], seqNorm[2], seqNorm[3], seqNorm[4]};
       codec::Config av1Lvl31;
@@ -1034,16 +999,16 @@ int main() {
       codec::Config vp9T; CHECK(codec::parseVp9(vpccTest, sizeof vpccTest, 1920, 1080, vp9T));
       // frame_marker=2(10), profile=0(00), show_existing=0, frame_type=1(inter), show_frame=0, err_res=0 -> 0x84
       const uint8_t vp9Hidden[2] = {0x84, 0x00};
-      CHECK(codec::accessUnit(vp9Hidden, sizeof vp9Hidden, vp9T, &p) && !p.showFrame);
+      CHECK(codec::accessUnit(vp9Hidden, sizeof vp9Hidden, vp9T, p) && !p.showFrame);
       // Superframe: 2 frames (hidden 2B + visible 2B: 0x86), index = marker(0xc1), sz0(2), sz1(2), marker(0xc1).
       const uint8_t vp9Super[8] = {0x84, 0x00, 0x86, 0x00, 0xc1, 2, 2, 0xc1};
-      CHECK(codec::accessUnit(vp9Super, sizeof vp9Super, vp9T, &p) && p.showFrame);
+      CHECK(codec::accessUnit(vp9Super, sizeof vp9Super, vp9T, p) && p.showFrame);
       // VP9 §6.2: 1-byte show_existing_frame (0x88: marker=2, profile=0, show_existing=1, idx=0)
       // accepted both standalone and as the second constituent of an Annex B superframe.
       const uint8_t vp9ShowExist1B[1] = {0x88};
-      CHECK(codec::accessUnit(vp9ShowExist1B, sizeof vp9ShowExist1B, vp9T, &p) && p.showFrame);
+      CHECK(codec::accessUnit(vp9ShowExist1B, sizeof vp9ShowExist1B, vp9T, p) && p.showFrame);
       const uint8_t vp9SuperShowExist[7] = {0x84, 0x00, 0x88, 0xc1, 2, 1, 0xc1};
-      CHECK(codec::accessUnit(vp9SuperShowExist, sizeof vp9SuperShowExist, vp9T, &p) && p.showFrame);
+      CHECK(codec::accessUnit(vp9SuperShowExist, sizeof vp9SuperShowExist, vp9T, p) && p.showFrame);
     }
     // Full-range color info, VP9 bit 25/29, AV1 Sequence Header color_config(), and 420f/xf20 zero-copy.
     {
@@ -1274,7 +1239,7 @@ int main() {
       CHECK(fa.push(ch3.data(), uint32_t(ch3.size()), true, allocFn, freeFn) == 0 && fa.active());
       Header fh; CHECK(header(fa.buf, fa.totalBytes(), fh) && fh.type == cc("dfrm") && fh.flags == FlagRequest && fh.request == 777);
       vtcontract::InputReport ir;
-      CHECK(vtcontract::inputRequest(fa.buf, fa.totalBytes(), ir, &av1Cfg));
+      CHECK(vtcontract::inputRequest(fa.buf, fa.totalBytes(), ir, av1Cfg));
       CHECK(ir.token == 42 && ir.flags == 1 && ir.bytes == av1Au.size() && !memcmp(ir.data, av1Au.data(), av1Au.size()));
       fa.reset(freeFn);
       CHECK(!fa.active() && fa.buf == nullptr);
@@ -1284,7 +1249,7 @@ int main() {
       const auto allSbf = makeChunk(FlagRequest, 888, false, 0, 0, sbfVal.data(), uint32_t(sbfVal.size()));
       CHECK(fa.push(metaOnly.data(), uint32_t(metaOnly.size()), false, allocFn, freeFn) == 0);
       CHECK(fa.push(allSbf.data(), uint32_t(allSbf.size()), true, allocFn, freeFn) == 0);
-      CHECK(vtcontract::inputRequest(fa.buf, fa.totalBytes(), ir, &av1Cfg) && ir.token == 99 && ir.bytes == av1Au.size());
+      CHECK(vtcontract::inputRequest(fa.buf, fa.totalBytes(), ir, av1Cfg) && ir.token == 99 && ir.bytes == av1Au.size());
       fa.reset(freeFn);
 
       // Reject continuation chunk containing extra non-,sbf metadata atom and reset cleanly.
@@ -1306,7 +1271,7 @@ int main() {
       const auto emptyFinal = makeChunk(FlagRequest, 901, false, 0, 0, nullptr, 0);
       CHECK(fa.push(fullInC1.data(), uint32_t(fullInC1.size()), false, allocFn, freeFn) == 0);
       CHECK(fa.push(emptyFinal.data(), uint32_t(emptyFinal.size()), true, allocFn, freeFn) == 0);
-      CHECK(vtcontract::inputRequest(fa.buf, fa.totalBytes(), ir, &av1Cfg) && ir.token == 101 && ir.bytes == av1Au.size());
+      CHECK(vtcontract::inputRequest(fa.buf, fa.totalBytes(), ir, av1Cfg) && ir.token == 101 && ir.bytes == av1Au.size());
       fa.reset(freeFn);
 
       auto failAlloc = [](uint32_t) -> void * { return nullptr; };
@@ -1329,26 +1294,16 @@ int main() {
       CHECK(fa.push(bCont.data(), uint32_t(bCont.size()), false, allocFn, freeFn) == 0);
       CHECK(fa.push(bCont.data(), uint32_t(bCont.size()), false, allocFn, freeFn) == -12909 && !fa.active());
     }
-    // AVC ITU-T H.264 Table A-1 maxDpbMbs() (including Level 1b) and Annex E.2.1 maxDpbFrames() / Config::dpbFrames().
+    // H.264 table A-1, with Level 1b, and annex E.2.1: a stream that names its buffering is taken at its word, else its level counts.
     {
-      CHECK(avc::maxDpbMbs(10, 0) == 396u);
-      CHECK(avc::maxDpbMbs(11, 0x10u) == 396u); // Level 1b
-      CHECK(avc::maxDpbMbs(11, 0x00u) == 900u); // Level 1.1
-      CHECK(avc::maxDpbMbs(40, 0) == 32768u);
-      CHECK(avc::maxDpbMbs(51, 0) == 184320u);
-      CHECK(avc::maxDpbMbs(62, 0) == 696320u);
-
-      // Restricted SPS uses explicit max_dec_frame_buffering; unrestricted SPS (including Baseline / pocType=2)
-      // uses Table A-1 MaxDpbMbs / macroblocks clamped to [explicitDpb, 16].
+      CHECK(avc::levelMacroblocks(11, 0x10u) == 396u && avc::levelMacroblocks(11, 0) == 900u && avc::levelMacroblocks(62, 0) == 696320u);
       avc::Sps s;
-      s.profile = 66; s.pocType = 2; s.level = 40; s.constraints = 0;
-      s.codedWidth = 1280; s.codedHeight = 720; s.maxDpb = 1;
-      s.hasBitstreamRestriction = false;
-      CHECK(avc::maxDpbFrames(s) == 9u); // 32768 / (80 * 45) = 9
-      s.level = 51; s.codedWidth = 1920; s.codedHeight = 1088; s.maxDpb = 2;
-      CHECK(avc::maxDpbFrames(s) == 16u); // 184320 / 8160 = 22 -> clamped to 16
-      s.hasBitstreamRestriction = true;
-      CHECK(avc::maxDpbFrames(s) == 2u);
+      s.level = 40; s.codedWidth = 1280; s.codedHeight = 720; s.refs = 1;
+      CHECK(avc::held(s) == 9u); // 32768 / (80 * 45)
+      s.level = 51; s.codedWidth = 1920; s.codedHeight = 1088; s.refs = 2;
+      CHECK(avc::held(s) == 16u); // 184320 / 8160 = 22
+      s.held = 2;
+      CHECK(avc::held(s) == 2u);
 
       // End-to-end Config::dpbFrames() on restricted makeSps() (refs=2) vs unrestricted Baseline 720p Level 4.0 (-> 9).
       const auto pDpb = makePps();

@@ -177,8 +177,4 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   return true;
 }
 
-inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
-  return accessUnit(p, n, c, picture);
-}
-
 } }

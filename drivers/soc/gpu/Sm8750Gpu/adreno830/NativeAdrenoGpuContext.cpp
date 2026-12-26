@@ -3,17 +3,23 @@
 #include "A830Regs.h"
 #include <IOKit/IOLib.h>
 
-static const uint64_t kIovas[GpuBufferCount]={GpuSqeIova,GpuAqeIova,GpuRingIova,GpuLowRingIova,GpuMemptrsIova,GpuLowMemptrsIova,
-    GpuPwrupIova,GpuScratchIova,GpuSmmuInfoIova,GpuPostambleIova,GpuRecordIova,GpuLowRecordIova};
-static const size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuAqeBytes,GpuRingBytes,GpuRingBytes,GpuPageSize,GpuPageSize,GpuPageSize,GpuPageSize,
-    GpuPageSize,GpuPageSize,A830_PREEMPT_RECORD_BYTES,A830_PREEMPT_RECORD_BYTES};
 /* ARCHITECTURE 4.6.2/4.6.3: the microcode is read and executed by the CP and readable without privilege (adreno_fw_create_bo maps
  * it MSM_BO_GPU_READONLY without NOEXEC; PTE 0x...EC3); the rings and what the CP only reads for a switch are privileged read-only
  * (0x0060...E83); the rest is privileged read/write (0x0060...E03): CP fetches of the ring, the RPTR shadow and in-ring packets run with APRIV,
  * user IBs without it, so a user IB can reach neither. */
 static constexpr unsigned Code=ArmSmmu4KRead|ArmSmmu4KExecute,ReadOnly=ArmSmmu4KRead|ArmSmmu4KPrivileged,ReadWrite=ReadOnly|ArmSmmu4KWrite;
-static const unsigned kPermissions[GpuBufferCount]={Code,Code,ReadOnly,ReadOnly,ReadWrite,ReadWrite,ReadWrite,ReadWrite,ReadOnly,ReadOnly,
-    ReadWrite,ReadWrite};
+struct Layout {uint64_t iova;size_t bytes;unsigned permissions;};
+static Layout layoutOf(unsigned buffer)
+{
+    static const Layout single[GpuBufferRing]={{GpuSqeIova,GpuSqeBytes,Code},{GpuAqeIova,GpuAqeBytes,Code},{GpuPwrupIova,GpuPageSize,ReadWrite},
+        {GpuScratchIova,GpuPageSize,ReadWrite},{GpuSmmuInfoIova,GpuPageSize,ReadOnly},{GpuPostambleIova,GpuPageSize,ReadOnly}};
+    if(buffer<GpuBufferRing)return single[buffer];
+    const uint64_t ring=(buffer-GpuBufferRing)%GpuRings;
+    if(buffer<GpuBufferMemptrs)return {GpuRingIova+ring*GpuRingBytes,GpuRingBytes,ReadOnly};
+    if(buffer<GpuBufferRecord)return {GpuMemptrsIova+ring*GpuPageSize,GpuPageSize,ReadWrite};
+    return {GpuRecordIova+ring*GpuRecordStride,A830_PREEMPT_RECORD_BYTES,ReadWrite};
+}
+static_assert(A830_PREEMPT_RECORD_BYTES<=GpuRecordStride && GpuRecordIova+uint64_t(GpuRings)*GpuRecordStride<=GpuGmemIova,"the records end before the GMEM");
 /* The input size a stage-1 context can take, from IDR2.UBS (bits 11:8, {32,36,40,42,44,48}): the bound the kit's encoder checks the
  * context's input bits against (ArmSmmu4KEncodeContext). IDR2.IAS (bits 3:0) is the stage-2 input size and bounds nothing here. 0 for
  * an encoding the kit cannot use. SM8750 reports UBS 48 bits, IAS 36 (A830_SMMU_IDR2_SM8750 0x5511). */
@@ -29,7 +35,7 @@ IOReturn NativeAdrenoGpuContext::allocateBuffers()
     /* A zeroed table page translates nothing: zero descriptors are invalid at every level. */
     IOReturn status=zeros_.allocate(GpuPageSize,output_bits_,true);
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
-        status=buffers_[i].allocate(kBytes[i],output_bits_,i<GpuBufferRecord);
+        status=buffers_[i].allocate(layoutOf(i).bytes,output_bits_,i<GpuBufferRecord);
         if(!status)status=buffers_[i].makeWriteCombined();
     }
     return status;
@@ -40,8 +46,9 @@ IOReturn NativeAdrenoGpuContext::mapBuffers()
     if(!status)status=space_.fill(&null_,zeros_,{ArmSmmu4KRead,false});
     if(!status)status=space_.reserveAt(&gmem_,GpuGmemIova,GpuGmemBytes);
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
-        status=space_.reserveAt(&ranges_[i],kIovas[i],kBytes[i]);
-        if(!status)status=space_.map(&ranges_[i],buffers_[i],{kPermissions[i],false});
+        const Layout layout=layoutOf(i);
+        status=space_.reserveAt(&ranges_[i],layout.iova,layout.bytes);
+        if(!status)status=space_.map(&ranges_[i],buffers_[i],{layout.permissions,false});
     }
     return status;
 }
@@ -85,7 +92,7 @@ IOReturn NativeAdrenoGpuContext::buffers(NativeAdrenoGpuBuffer out[GpuBufferCoun
     for(unsigned i=0;i<GpuBufferCount;++i) {
         const GpuMemory &m=buffers_[i];
         if(!ranges_[i].mapped)return kIOReturnNotReady;
-        out[i]={m.spans()[0].physical,m.bytes(),kIovas[i],m.mapping()};
+        out[i]={m.spans()[0].physical,m.bytes(),layoutOf(i).iova,m.mapping()};
     }
     return kIOReturnSuccess;
 }

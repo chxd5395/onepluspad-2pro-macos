@@ -3,15 +3,6 @@
 #import "Heap.h"
 #import "Texture.h"
 
-namespace {
-
-constexpr VkBufferUsageFlags everyUsage =
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-
-}  // namespace
-
 @implementation AdrenoBuffer
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options {
@@ -26,7 +17,8 @@ constexpr VkBufferUsageFlags everyUsage =
                                            device:device];
     if (!memory) return nil;
     self = [self initInHeapOf:device memory:memory length:length options:options];
-    return [self bindAtOffset:0] ? self : nil;
+    [self bindAtOffset:0];
+    return self;
 }
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device
@@ -46,7 +38,8 @@ constexpr VkBufferUsageFlags everyUsage =
                                               device:device];
     if (!memory) return nil;
     self = [self initInHeapOf:device memory:memory length:length options:options];
-    return [self bindAtOffset:0] ? self : nil;
+    [self bindAtOffset:0];
+    return self;
 }
 
 - (instancetype)initWithSurface:(AdrenoMemory *)surface {
@@ -54,7 +47,8 @@ constexpr VkBufferUsageFlags everyUsage =
                        memory:surface
                        length:IOSurfaceGetAllocSize(surface->_surface)
                       options:MTLResourceStorageModeShared];
-    return [self bindAtOffset:0] ? self : nil;
+    [self bindAtOffset:0];
+    return self;
 }
 
 - (instancetype)initInHeapOf:(AdrenoDevice *)device memory:(AdrenoMemory *)memory length:(NSUInteger)length options:(MTLResourceOptions)options {
@@ -62,20 +56,12 @@ constexpr VkBufferUsageFlags everyUsage =
     return self;
 }
 
-- (bool)bindAtOffset:(NSUInteger)offset {
+- (void)bindAtOffset:(NSUInteger)offset {
     _memoryOffset = _memory->_allocation.offset + offset;
     _address = _memory->_allocation.address + offset;
-    const VkBufferCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = _length,
-        .usage = everyUsage,
-    };
-    return vkCreateBuffer(_device->_gpu->handle, &info, nullptr, &_buffer) == VK_SUCCESS &&
-           vkBindBufferMemory(_device->_gpu->handle, _buffer, _memory->_allocation.memory, _memoryOffset) == VK_SUCCESS;
 }
 
 - (void)dealloc {
-    if (_buffer) vkDestroyBuffer(_device->_gpu->handle, _buffer, nullptr);
     [(AdrenoHeap *)_heap vacate:self];
 }
 

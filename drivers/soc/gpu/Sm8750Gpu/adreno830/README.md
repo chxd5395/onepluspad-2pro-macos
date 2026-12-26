@@ -62,7 +62,7 @@ CP_INIT on the 13T: only 0 exists in this build, and any other value stops S0 (s
 - `../core/`: what programs see. `GpuDevice` (clients, handles, queues, events, recovery), `GpuScheduler` (which job goes on the ring
   next, what is done, what runs again after a hang), `GpuSpace` (addresses, page tables, TLB), `GpuMemory`, `GpuResidency` (when pages are the GPU's), `GpuUserClient` (IOKit).
 - Generation-independent: `NativeAdrenoRing` (one ring), `Firmware`, `Sha256`, the SMMU contexts and the GMU's memory.
-- Gen8: `A830Rings` (the two rings and the switch between them), `A830Smmu`, `A830Gmu`, `A830GmuFirmware`, `A830Hfi`, `A830Votes`,
+- Gen8: `A830Rings` (the four rings, whose turn it is and the switch between them), `A830Smmu`, `A830Gmu`, `A830GmuFirmware`, `A830Hfi`, `A830Votes`,
   `A830Cp`, `A830Zap`, `A830Irq`, `A830Fence`, `A830SelfTest`, `A830Dcvs`, `A830PowerState`, `A830Recovery`, `A830HwInit.h` (generated),
   `A830Regs.h`.
 - Orchestration and diagnostics: `Adreno830Start`, `Adreno830Status`, `Adreno830Board.h`, `Adreno830Device.h`.

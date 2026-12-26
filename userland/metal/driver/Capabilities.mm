@@ -11,7 +11,7 @@ namespace {
 // Core Image needs Apple2, QuartzCore batches draws with Apple3, and ANGLE and WebGPU need Mac2, which contains Mac1 and the common ones.
 constexpr MTLGPUFamily families[] = {
     MTLGPUFamilyApple1, MTLGPUFamilyApple2, MTLGPUFamilyApple3, MTLGPUFamily(2001) /* Mac1 */, MTLGPUFamilyMac2,
-    MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3,
+    MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3, MTLGPUFamilyMetal4,
 };
 
 // The Mac family's limits, which the base class has under this number, with the GPU's own in place of a discrete GPU's.
@@ -73,7 +73,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (NSUInteger)maxBufferLength { return _gpu->limits.maxBufferBytes; }
 - (NSUInteger)maxThreadgroupMemoryLength { return threadgroupMemory; }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(shader::mostThreads, shader::mostThreads, shader::mostThreads); }
-- (NSUInteger)gpuCoreCount { return 3; }               // shader processors; MPS has no device without a count
+- (NSUInteger)gpuCoreCount { return 6; }               // shader processors, as Sm8750Gpu.json has them. MPS has no device without a count
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4; }
 - (BOOL)supportsSampleCount:(NSUInteger)count { return [self supportsTextureSampleCount:count]; }
@@ -94,6 +94,16 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)supportsMSAAStencilResolveFilter { return NO; }
 - (BOOL)supportsIndirectStageInRegion { return NO; }
 - (BOOL)supportsMemorylessRenderTargets { return YES; }
+
+// The base class asks an Apple GPU's family for each part of Metal 4. Placement sparse resources, tensors, views in pools and attachments
+// that are mapped late are not here.
+- (BOOL)supportsMTL4CommandQueue { return YES; }
+- (BOOL)supportsMTL4CommandAllocator { return YES; }
+- (BOOL)supportsMTL4RenderCommandEncoder { return YES; }
+- (BOOL)supportsMTL4ComputeCommandEncoder { return YES; }
+- (BOOL)supportsMTL4Compiler { return YES; }
+- (BOOL)supportsMTL4PSOSpecialization { return YES; }
+- (BOOL)supportsMTL4Counters { return YES; }
 
 // Memory is one for the CPU and the GPU.
 - (BOOL)hasUnifiedMemory { return YES; }

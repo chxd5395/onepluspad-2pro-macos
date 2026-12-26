@@ -5,10 +5,12 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class AdrenoBuffer, AdrenoMemory, AdrenoQueue;
+@class AdrenoBuffer, AdrenoMemory, AdrenoTexture;
+class Submissions;
 
 // The one Metal device of a process.
 @interface AdrenoDevice : _MTLDevice <MTLDeviceSPI> {
@@ -28,8 +30,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable AdrenoMemory *)takeMemoryless:(MTLSizeAndAlign)size;
 - (void)giveMemoryless:(AdrenoMemory *)memory;
 
-// What the unfinished command buffers of the device's queues use.
-- (void)add:(AdrenoQueue *)queue;
+// A texture that is a copy or holds codes takes an encoder more than its slot. Its ID says so, and finds it for as long as it lives.
+- (MTLResourceID)resourceIDOfSpecial:(AdrenoTexture *)texture;
+- (nullable AdrenoTexture *)specialTextureAt:(MTLResourceID)resource;   // null for any other
+
+// What the unfinished work of the device's queues uses.
+- (void)add:(const std::shared_ptr<Submissions> &)queue;
 - (bool)isUsing:(AdrenoMemory *)memory;
 - (void)waitForUseOf:(AdrenoMemory *)memory;
 

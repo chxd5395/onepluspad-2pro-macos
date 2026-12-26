@@ -331,10 +331,10 @@ Ubuntu kernel
   linux_rootfs without rewriting boot_a.
 
 ErhaiStatus
-  The menu bar app is ErhaiStatus-1.0.1.zip, a release asset of
-  yzddmr6/ErhaiStatus (BSD-2-Clause-Patent). The build downloads it from the
-  URL and hash in pins/erhaistatus.lock.toml and re-signs the app to add the
-  Accessibility entitlement; the app is otherwise unchanged.
+  The menu bar app is a release of yzddmr6/ErhaiStatus
+  (BSD-2-Clause-Patent). The build downloads it from the URL and hash in
+  pins/erhaistatus.lock.toml and re-signs the app to add the Accessibility
+  entitlement; the app is otherwise unchanged.
 
 WCN7860 Wi-Fi and macOS network services
   lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent:

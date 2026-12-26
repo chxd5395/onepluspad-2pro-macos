@@ -626,3 +626,23 @@ CASE("surface.between-processes", 180) {
     partner.finish();
     races.expectMany();
 }
+
+CASE("surface.shared-texture") {
+    MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatBGRA8Unorm, 64, 64, anyUse);
+    descriptor.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> image = [device newSharedTextureWithDescriptor:descriptor];
+    require(image, @"no shared texture");
+    expect(image.isShareable, @"the shared texture is not shareable");
+    MTLSharedTextureHandle *handle = [image newSharedTextureHandle];
+    require(handle, @"no handle for the shared texture");
+    id<MTLTexture> reopened = [device newSharedTextureWithHandle:handle];
+    require(reopened, @"the shared texture handle did not reopen");
+    expect(reopened.isShareable, @"the reopened texture is not shareable");
+    id<MTLBuffer> out = buffer(256);
+    const uint32_t color = numbered(42);
+    submit(^(id<MTLCommandBuffer> commands) {
+        paint(commands, image, color);
+        take(commands, reopened, 17, 23, out);
+    });
+    expect(*contents<uint32_t>(out) == color, @"reopened shared texture read %#x, not %#x", *contents<uint32_t>(out), color);
+}

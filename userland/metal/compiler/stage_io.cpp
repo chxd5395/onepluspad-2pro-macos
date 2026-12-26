@@ -116,6 +116,7 @@ void Translator::assignArguments() {
         }
     }
     a.codedTextures = key.codedTextures & a.textures[0];
+    a.buffersApart = key.takesCommands;
     std::vector<shader::SamplerState> samplers;
     auto add = [&](const shader::SamplerState &state) { if (!llvm::is_contained(samplers, state)) samplers.push_back(state); };
     for (auto &[sampler, state] : entry.samplers) addSamplers(sampler, state, add);
@@ -128,12 +129,13 @@ void Translator::assignArguments() {
     a.samplers |= ((1u << samplers.size()) - 1) << 16;
 }
 
-static nir_def *recordAddress(nir_builder *b, shader::Stage stage) {
-    return nir_pack_64_2x32(b, nir_load_push_constant(b, 2, 32, nir_imm_int(b, shader::recordAddressOffset(stage)), .base = 0, .range = shader::pushConstantBytes));
+static nir_def *pushConstant(nir_builder *b, uint32_t offset, unsigned words) {
+    return nir_load_push_constant(b, words, 32, nir_imm_int(b, offset), .base = 0, .range = offset + 4 * words);
 }
 
-nir_def *loadRecord(nir_builder *b, shader::Stage stage, uint32_t offset, unsigned words, nir_def *more) {
-    nir_def *address = recordAddress(b, stage);
+static nir_def *recordAddress(nir_builder *b, shader::Stage stage) { return nir_pack_64_2x32(b, pushConstant(b, shader::recordAddressOffset(stage), 2)); }
+
+static nir_def *loadArguments(nir_builder *b, nir_def *address, uint32_t offset, unsigned words, nir_def *more = nullptr) {
     auto *g = vector(GLSL_TYPE_UINT, words);
     auto *record = nir_build_deref_cast_with_alignment(b, address, nir_var_mem_global, glsl_array_type(g, 0, 4), 0, 16, 0);
     nir_def *index = nir_imm_int64(b, offset / 4);
@@ -141,9 +143,15 @@ nir_def *loadRecord(nir_builder *b, shader::Stage stage, uint32_t offset, unsign
     return nir_load_deref_with_access(b, nir_build_deref_array(b, record, index), gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE));
 }
 
-nir_def *loadInstance(nir_builder *b) {
+nir_def *loadRecord(nir_builder *b, shader::Stage stage, uint32_t offset, unsigned words, nir_def *more) {
+    return loadArguments(b, recordAddress(b, stage), offset, words, more);
+}
+
+nir_def *Translator::added(nir_def *base, uint32_t offset) { return key.takesCommands ? nir_iadd(&b, base, pushConstant(&b, offset, 1)) : base; }
+
+nir_def *loadInstance(nir_builder *b, nir_def *base) {
     nir_def *instance = nir_load_instance_id(b);
-    return b->shader->options->instance_id_includes_base_index ? instance : nir_iadd(b, instance, nir_load_base_instance(b));
+    return b->shader->options->instance_id_includes_base_index ? instance : nir_iadd(b, instance, base);
 }
 
 uint32_t Translator::recordOffset(const Input &input, unsigned index) {
@@ -178,9 +186,11 @@ Value Translator::slots(const Input &input, llvm::Type *t, unsigned index) {
     auto &a = stage.arguments;
     const uint32_t offset = recordOffset(input, index);
     const bool isTexture = input.kind() == "texture", isSampler = input.kind() == "sampler";
+    const bool isBuffer = !isTexture && !isSampler && t->getPointerAddressSpace() != Threadgroup;
     if (t->getPointerAddressSpace() == Private) {      // an array, whose elements may be chosen while the function runs
         auto *type = glsl_array_type(glsl_uint64_t_type(), input.count(), 8);
         const Table table{offset, isTexture ? index : 0, !isTexture && !isSampler};
+        if (table.addresses && a.buffersApart) throw Refusal("The array of buffers " + input.name() + " is not supported with indirect command buffers");
         if (onlyLoaded(input.argument)) {
             auto *variable = nir_variable_create(shader, nir_var_uniform, type, "resources");
             tables[variable] = table;
@@ -197,7 +207,8 @@ Value Translator::slots(const Input &input, llvm::Type *t, unsigned index) {
     }
     if (isSampler) return {nir_u2u64(&b, recordWords(offset, 1))};
     if (t->getPointerAddressSpace() == Threadgroup) return {recordWords(offset, 1)};
-    return {nir_pack_64_2x32(&b, recordWords(offset, 2))};
+    nir_def *apart = isBuffer && a.buffersApart ? nir_pack_64_2x32(&b, pushConstant(&b, shader::bufferTableOffset(entry.stage), 2)) : nullptr;
+    return {nir_pack_64_2x32(&b, apart ? loadArguments(&b, apart, offset, 2) : recordWords(offset, 2))};
 }
 
 const Translator::Table *Translator::tableOf(nir_deref_instr *place) {
@@ -304,9 +315,10 @@ nir_def *Translator::systemValue(llvm::StringRef kind) {
         if (is("instance_id")) return patchInput(1);
     } else if (entry.stage == shader::Stage::Vertex) {
         if (is("vertex_id")) return nir_load_vertex_id(&b);
-        if (is("instance_id")) return loadInstance(&b);
-        if (is("base_vertex")) return nir_load_base_vertex(&b);
-        if (is("base_instance")) return nir_load_base_instance(&b);
+        if (is("base_vertex")) return added(nir_load_base_vertex(&b), shader::baseVertexOffset);
+        nir_def *baseInstance = added(nir_load_base_instance(&b), shader::baseInstanceOffset);
+        if (is("base_instance")) return baseInstance;
+        if (is("instance_id")) return loadInstance(&b, baseInstance);
     } else if (entry.stage == shader::Stage::Fragment) {
         if (is("position")) return nir_load_frag_coord(&b);
         if (is("front_facing")) return nir_load_front_face(&b, 1);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
-#import "Arguments.h"
+#import "CommandBuffer.h"
 #import "RenderPass.h"
 
 NS_ASSUME_NONNULL_BEGIN

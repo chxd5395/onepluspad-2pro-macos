@@ -43,7 +43,7 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
     if(!ops.gmuForceOff || !ops.gmuStart || !ops.cpStart || !ops.secureResume || !ops.lastSubmitted || !ops.retired)
         return kIOReturnBadArgument;
     if(!recoveryOps.gate || !recoveryOps.plan)return kIOReturnBadArgument;
-    if(!config.watchdogPeriodMs || config.stuckMs<config.watchdogPeriodMs || config.busyMs<config.stuckMs || !config.gbifTimeoutUs)
+    if(!config.watchdogPeriodMs || config.stuckMs<config.watchdogPeriodMs || !config.gbifTimeoutUs)
         return kIOReturnBadArgument;
     config_=config;io_=io;env_=env;ops_=ops;rops_=recoveryOps;power_=power;
     snapshot_={};stats_={};
@@ -189,6 +189,12 @@ void A830Recovery::capture(uint8_t cause,uint64_t detail,A830HangSnapshot *out)
             A830IbState br{};
             readIbs(A8XX_PIPE_BR,&br);
             s.ib1Base=br.ib1Base;s.ib1Rem=br.ib1Rem;s.ib2Base=br.ib2Base;s.ib2Rem=br.ib2Rem;
+            for(uint8_t pipe=0;pipe<2;++pipe) {
+                rops_.readPipe(rops_.context,uint8_t(pipe+1),A8XX_CP_HW_FAULT_STATUS_PIPE,&s.pipeHwFault[pipe]);
+                rops_.readPipe(rops_.context,uint8_t(pipe+1),A8XX_CP_INTERRUPT_STATUS_PIPE,&s.pipeIntStatus[pipe]);
+                rops_.readPipe(rops_.context,uint8_t(pipe+1),A8XX_CP_PIPE_STATUS_PIPE,&s.pipeStatus[pipe]);
+                rops_.readPipe(rops_.context,uint8_t(pipe+1),A8XX_CP_PROTECT_STATUS_PIPE,&s.pipeProtect[pipe]);
+            }
         }
     }
     *out=s;
@@ -271,7 +277,9 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
         }
     }
     uint32_t replayed=0;
-    stats_.jobsFailed+=rops_.plan(rops_.context,A830FaultBlamesClient(cause),&replayed);
+    const bool blame=A830FaultBlamesClient(cause) &&
+        (cause!=A830FaultWatchdog || snapshot_.rbbmStatus&A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP);
+    stats_.jobsFailed+=rops_.plan(rops_.context,blame,&replayed);
     stats_.jobsReplayed+=replayed;
     /* S4/S5/S6/S7 again (plus S1/S3/S4 restore when CX was off); the GMU starts at the DCVS target. */
     const uint8_t level=power_->targetLevel(),bus=power_->targetBus();
@@ -314,11 +322,11 @@ bool A830Recovery::watchdogTick(uint64_t now)
     power_->accessEnd(true);
     if(!wdArmed_ || fence!=wdFence_ || rptr!=wdRptr_ || ibs.ib1Base!=wdIb1_ || ibs.ib1Rem!=wdIb1Rem_) {
         wdArmed_=true;wdFence_=fence;wdRptr_=rptr;wdIb1_=ibs.ib1Base;wdIb1Rem_=ibs.ib1Rem;
-        wdProgress_=wdBusy_=now;
+        wdBusy_=now;
         return false;
     }
     if(shading)wdBusy_=now;
-    if(now-wdProgress_<config_.busyMs*NsPerMs && now-wdBusy_<config_.stuckMs*NsPerMs)return false;
+    if(now-wdBusy_<config_.stuckMs*NsPerMs)return false;
     wdArmed_=false;
     report(A830FaultWatchdog,uint64_t(rptr)<<32|fence);
     return true;

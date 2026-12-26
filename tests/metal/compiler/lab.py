@@ -15,7 +15,7 @@ class Refused(Exception):
 
 
 class CompileKey(c.Structure):
-    _fields_ = [('stage', c.c_uint8), ('samples', c.c_uint8), ('amplification', c.c_uint8), ('flipsPointCoord', c.c_uint8),
+    _fields_ = [('stage', c.c_uint8), ('samples', c.c_uint8), ('amplification', c.c_uint8), ('flipsPointCoord', c.c_uint8, 4), ('takesCommands', c.c_uint8, 4),
                 ('tessellation', c.c_uint8 * 4), ('threads', c.c_uint16 * 3), ('colorCodes', c.c_uint16), ('codedTextures', c.c_uint64), ('varyings', c.c_uint32 * 32)]
 
 
@@ -27,7 +27,8 @@ class SamplerState(c.Structure):
 
 class Arguments(c.Structure):
     _fields_ = [('buffers', c.c_uint32), ('writtenBuffers', c.c_uint32), ('textures', c.c_uint64 * 2), ('writtenTextures', c.c_uint64 * 2),
-                ('samplers', c.c_uint32), ('threadgroupBuffers', c.c_uint32), ('readsGrid', c.c_uint32), ('tessellated', c.c_uint32), ('codedTextures', c.c_uint64)]
+                ('samplers', c.c_uint32), ('threadgroupBuffers', c.c_uint32), ('readsGrid', c.c_uint32), ('tessellated', c.c_uint32), ('codedTextures', c.c_uint64),
+                ('buffersApart', c.c_uint64)]
 
 
 class CompiledStage(c.Structure):
@@ -37,7 +38,7 @@ class CompiledStage(c.Structure):
 
 
 class Draw(c.Structure):
-    _fields_ = [('records', c.c_uint64 * 2), ('vertices', c.c_uint32), ('instances', c.c_uint32), ('topology', c.c_uint32),
+    _fields_ = [('constants', c.c_uint64 * 6), ('vertices', c.c_uint32), ('instances', c.c_uint32), ('topology', c.c_uint32),
                 ('width', c.c_uint32), ('height', c.c_uint32), ('layers', c.c_uint32), ('samples', c.c_uint32),
                 ('colours', c.c_int32 * 8), ('depth', c.c_int32), ('depthCompare', c.c_uint32), ('attributes', c.c_uint32), ('stride', c.c_uint32),
                 ('formats', c.c_uint32 * 31), ('offsets', c.c_uint32 * 31), ('vertexData', c.c_void_p), ('vertexBytes', c.c_uint64),
@@ -52,10 +53,10 @@ _nir = c.create_string_buffer(64 << 20)
 _gpu = None
 
 
-def compile(bitcode, stage, samples=1, amplification=1, threads=(0, 0, 0), tessellation=(0, 0, 0, 0), color_codes=0, coded_textures=0, varyings=()):
+def compile(bitcode, stage, samples=1, amplification=1, threads=(0, 0, 0), tessellation=(0, 0, 0, 0), color_codes=0, coded_textures=0, varyings=(), takes_commands=False):
     """The NIR of a function and the header that says how to call it."""
     key = CompileKey(stage=stage, samples=samples, amplification=amplification, threads=(c.c_uint16 * 3)(*threads), tessellation=(c.c_uint8 * 4)(*tessellation),
-                     colorCodes=color_codes, codedTextures=coded_textures, varyings=(c.c_uint32 * 32)(*varyings))
+                     colorCodes=color_codes, codedTextures=coded_textures, takesCommands=takes_commands, varyings=(c.c_uint32 * 32)(*varyings))
     header, error = CompiledStage(), c.create_string_buffer(512)
     size = _compiler.translate(bitcode, len(bitcode), key, header, _nir, len(_nir), error)
     if size < 0:
@@ -71,7 +72,7 @@ def gpu():
         _gpu.gpu_texel_buffer.argtypes = [c.c_uint32, c.c_uint32, c.c_char_p, c.c_uint64, c.POINTER(c.c_void_p)]
         _gpu.gpu_sampler.argtypes = [c.c_uint32, c.POINTER(SamplerState)]
         _gpu.gpu_copy.argtypes = [c.c_uint32, c.c_uint32, c.c_uint32, c.c_void_p, c.c_bool]
-        _gpu.gpu_dispatch.argtypes = [c.c_char_p, c.c_size_t, c.c_uint64, c.c_uint32 * 3, c.c_uint32 * 3, c.c_uint32]
+        _gpu.gpu_dispatch.argtypes = [c.c_char_p, c.c_size_t, c.c_uint64, c.c_uint32 * 3, c.c_uint32 * 3, c.c_uint32, c.c_uint32]
         _gpu.gpu_draw.argtypes = [c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t, c.POINTER(Draw)]
         _gpu.gpu_texture(0, 1, 37, 1, 1, 1, 1, 1, 1, 4)                   # what slot zero reads as, a texture nobody bound: zeroes
         _gpu.gpu_copy(0, 0, 0, bytes(4), False)
@@ -127,7 +128,7 @@ def record(header, heap, buffers=None, textures=None, samplers=None, threadgroup
     """The argument record of shader_abi.h. threadgroup: bytes by index; codes: a TextureCodes by index; grid: a Grid. Returns it with
     the threadgroup memory a dispatch needs."""
     a, out, total = header.arguments, b'', header.threadgroupBytes
-    for i in _bits(a.buffers):
+    for i in _bits(0 if a.buffersApart else a.buffers):
         out += (buffers or {}).get(i, 0).to_bytes(8, 'little')
     for i in _bits(a.textures[0] | a.textures[1] << 64):
         out += (textures or {}).get(i, 0).to_bytes(4, 'little')
@@ -146,8 +147,8 @@ def record(header, heap, buffers=None, textures=None, samplers=None, threadgroup
     return Buffer(out or bytes(8)), total
 
 
-def dispatch(nir, header, arguments, groups, threads):
+def dispatch(nir, header, arguments, groups, threads, simdgroup=4):
     memory, threadgroup_bytes = arguments
     three = c.c_uint32 * 3
     size = [header.threads[i] or threads[i] for i in range(3)]
-    gpu().gpu_dispatch(nir, len(nir), memory.address, three(*size), three(*groups), threadgroup_bytes)
+    gpu().gpu_dispatch(nir, len(nir), memory.address, three(*size), three(*groups), threadgroup_bytes, simdgroup)

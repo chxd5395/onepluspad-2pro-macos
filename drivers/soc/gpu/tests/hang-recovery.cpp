@@ -40,6 +40,10 @@ static void testInit()
 static void testMinimalRecovery()
 {
     boot();
+    gPipeRegs[A8XX_CP_HW_FAULT_STATUS_PIPE]=0x11;
+    gPipeRegs[A8XX_CP_INTERRUPT_STATUS_PIPE]=0x22;
+    gPipeRegs[A8XX_CP_PIPE_STATUS_PIPE]=0x33;
+    gPipeRegs[A8XX_CP_PROTECT_STATUS_PIPE]=0x44;
     const size_t before=gHw.log.size();
     CHECK(gRecovery.recover(A830FaultHang,0x800000)==kIOReturnSuccess);
     /* Operation order. */
@@ -65,6 +69,7 @@ static void testMinimalRecovery()
     CHECK(s.cause==A830FaultHang && s.detail==0x800000 && s.cxOn && s.gxOn && s.rbbmStatus==0x00800004u);
     CHECK(s.int0Status==A8XX_RBBM_INT_0_HANG_DETECT && s.cpRptr==0x140 && s.cpWptr==0x1c0 && s.ib1Base==0x20004000 &&
           s.ib1Rem==0x30 && s.fence==117 && s.lastSubmitted==120 && s.smmuFsr[0]==2);
+    CHECK(s.pipeHwFault[0]==0x11 && s.pipeIntStatus[0]==0x22 && s.pipeStatus[0]==0x33 && s.pipeProtect[0]==0x44);
     CHECK(adreno830_status.reg==A830_GPU_REG_PHYS(A8XX_RBBM_STATUS) && adreno830_status.expect==(uint64_t(120)<<32|117));
     /* Status: RECOVER S5/S6/S7, RUN; counters. */
     CHECK(gStatus.lost.empty());
@@ -90,6 +95,7 @@ static void testGxOff()
     gOps.during=[&](const std::string &name) {if(name=="gmuStart")gHw.readHook=nullptr;};
     CHECK(gRecovery.recover(A830FaultGmuWatchdog,0)==kIOReturnSuccess);
     CHECK(!gxTouched && !gRecovery.snapshot().gxOn && gRecovery.snapshot().rbbmStatus==0);
+    CHECK(gOps.count("readPipe")==0 && gRecovery.snapshot().pipeHwFault[0]==0 && gRecovery.snapshot().pipeStatus[0]==0);
     CHECK(gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_GBIF_HALT),A8XX_RBBM_GBIF_HALT_GX,before)<0);
     CHECK(gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK),0,before)<0);
     CHECK(adreno830_status.hangs==0);
@@ -108,7 +114,7 @@ static void testManyHangs()
 
 static void testCauseMatrix()
 {
-    /* Only a hang a client's job can produce (the hang detector, CP_HW_ERROR, the watchdog) costs one its job. */
+    /* Only a hang a client's job can produce (the hang detector, CP_HW_ERROR, the watchdog with shaders at work) costs one its job. */
     struct Case {uint8_t cause;bool hang,blame;};
     const Case cases[]={{A830FaultHang,true,true},{A830FaultCpHwError,false,true},
                         {A830FaultWatchdog,true,true},{A830FaultGmu,false,false},
@@ -118,6 +124,7 @@ static void testCauseMatrix()
     static_assert(sizeof cases/sizeof cases[0]==A830FaultCount-1,"every cause");
     for(const Case &c:cases) {
         boot();
+        gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP;
         CHECK(gRecovery.recover(c.cause,7)==kIOReturnSuccess && !gRecovery.lost());
         CHECK(adreno830_status.hangs==(c.hang?1u:0u) && adreno830_status.recoveries==1 && gStatus.running==1);
         CHECK(gOps.gates.front()==A830GateRecovering && gOps.gates.back()==A830GateOpen);
@@ -208,18 +215,14 @@ static void testWatchdog()
     gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_CP_BUSY;
     CHECK(ticksUntilHang(100)<=3 && gRecovery.pending());
     CHECK(gRecovery.runPending()==kIOReturnSuccess && gRecovery.stats().watchdogHangs==1 && adreno830_status.hangs==1);
-    /* The CP stands still because a dispatch runs (the status of a long computation on the tablet): seconds of it are no hang. */
+    CHECK(!gOps.blamed);                               /* it may be the driver's fault */
+    /* The CP stands still because a dispatch runs (the status of a long computation on the tablet): that is no hang, however long. */
     gOps.retired=110;
     gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0x00fe1507;
-    CHECK(ticksUntilHang(36)==36 && !gRecovery.pending());
+    CHECK(ticksUntilHang(400)==400 && !gRecovery.pending());
     /* A pause between two dispatches of it, seen by chance, neither. */
     gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_CP_BUSY;
     CHECK(!gRecovery.watchdogTick(gEnv.now));
-    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0x00fe1507;
-    /* A shader that never ends is one, in the end. */
-    const unsigned rest=ticksUntilHang(100);
-    CHECK(rest>0 && rest<100 && gRecovery.pending());
-    CHECK(gRecovery.runPending()==kIOReturnSuccess);
     /* Not active (slumber or recovering): no register is read. */
     A830PowerConfig full;full.slumber=A830SlumberFull;
     boot(A830RecoveryConfig{},full);

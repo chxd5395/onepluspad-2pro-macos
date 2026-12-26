@@ -123,7 +123,8 @@ struct Range {
     const MTLSizeAndAlign size = [_device heapBufferSizeAndAlignWithLength:length options:options];
     const NSUInteger place = [self place:buffer size:size at:offset];
     if (place == nowhere) return nil;
-    return [buffer bindAtOffset:place] ? buffer : nil;
+    [buffer bindAtOffset:place];
+    return buffer;
 }
 
 - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)descriptor at:(NSUInteger)offset {

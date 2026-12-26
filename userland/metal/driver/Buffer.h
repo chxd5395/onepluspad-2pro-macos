@@ -8,7 +8,6 @@ constexpr NSUInteger bufferAlignment = 256;            // any texel buffer or li
 
 @interface AdrenoBuffer : AdrenoResource <MTLBufferSPI> {
 @public
-    VkBuffer _buffer;
     uint64_t _address;
     NSUInteger _length;
     VkDeviceSize _memoryOffset;                        // of its first byte in the VkDeviceMemory
@@ -23,7 +22,7 @@ constexpr NSUInteger bufferAlignment = 256;            // any texel buffer or li
 
 // A buffer that gets its place in a heap from bindAtOffset:.
 - (instancetype)initInHeapOf:(AdrenoDevice *)device memory:(AdrenoMemory *)memory length:(NSUInteger)length options:(MTLResourceOptions)options;
-- (bool)bindAtOffset:(NSUInteger)offset;
+- (void)bindAtOffset:(NSUInteger)offset;
 @end
 
 NS_ASSUME_NONNULL_END

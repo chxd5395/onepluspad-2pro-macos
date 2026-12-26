@@ -380,7 +380,7 @@ static void smmuAndLifecycleTests()
   bool owned = false;
   CHECK(b.importExternalBuffer(lease, &badMd, 0, kBufBytes, badAlign, kPages, &pins[4], &outIova, &outSlot,
                                releaseCheck, &owned) == kErrArgument);
-  CHECK(!owned && !b.quarantineReason && hw.bankSyncs == 0 && lease.extSlots.activeCount() == 0);
+  CHECK(!owned && !b.failure && hw.bankSyncs == 0 && lease.extSlots.activeCount() == 0);
   CHECK(vsmmu::walk(b.tables, vsmmu::kZeroCopyBase) == 0);
 
   uint64_t badRange[kPages];
@@ -388,7 +388,7 @@ static void smmuAndLifecycleTests()
   badRange[5] = 0x80000000ull; // below dramBase() (kDramBase = 0x880000000)
   CHECK(b.importExternalBuffer(lease, &badMd, 0, kBufBytes, badRange, kPages, &pins[4], &outIova, &outSlot,
                                releaseCheck, &owned) == kErrArgument);
-  CHECK(!owned && !b.quarantineReason && hw.bankSyncs == 0);
+  CHECK(!owned && !b.failure && hw.bankSyncs == 0);
 
   // 2. Valid import -> maps all pages into L1[1], verified by vsmmu::walk().
   int mdA = 10, mdB = 20, mdC = 30, mdD = 40;
@@ -425,7 +425,7 @@ static void smmuAndLifecycleTests()
   // 5. TLB sync timeout during unbindAllExternalBuffers quarantines core and keeps handles pinned.
   hw.tlbStuck = true;
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kErrSmmu);
-  CHECK(b.quarantineReason == kErrSmmu && lease.extSlots.tlbFailures == 1 && lease.extSlots.leaked == 3);
+  CHECK(b.failure == kErrSmmu && lease.extSlots.tlbFailures == 1 && lease.extSlots.leaked == 3);
   CHECK(!pins[1].released && !pins[2].released && !pins[3].released);
 
   // Subsequent import under quarantine returns kErrSmmu without unbinding pinned handles.
@@ -435,7 +435,7 @@ static void smmuAndLifecycleTests()
 
   // Clear quarantine in host mock and verify clean close restores all remaining handles and unmaps all L1[1] pages.
   hw.tlbStuck = false;
-  b.quarantineReason = kOk;
+  b.failure = kOk;
   inspectIova = ioB;
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk);
   CHECK(pins[1].released && pins[2].released && pins[3].released && pins[1].walkAtRelease == 0);
@@ -452,9 +452,9 @@ static void smmuAndLifecycleTests()
   hw.tlbStuck = true;
   CHECK(b.importExternalBuffer(lease, &mdA, 0, kBufBytes, pagesA, kPages, &qPin, &outIova, &outSlot,
                                releaseCheck, &owned) == kErrSmmu);
-  CHECK(owned && b.quarantineReason == kErrSmmu && lease.extSlots.tlbFailures == tlbFailures + 1 && !qPin.released);
+  CHECK(owned && b.failure == kErrSmmu && lease.extSlots.tlbFailures == tlbFailures + 1 && !qPin.released);
   hw.tlbStuck = false;
-  b.quarantineReason = kOk;
+  b.failure = kOk;
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk);
   CHECK(qPin.released);
 
@@ -467,13 +467,13 @@ static void smmuAndLifecycleTests()
   CHECK(b.suspendResident(releaseCheck) == kErrPc && !b.residentCollapsed && !sPin.released);
   CHECK(b.releaseExternalBufferInFlight(lease, outSlot));
   hw.tlbStuck = true;
-  CHECK(b.suspendResident(releaseCheck) == kErrSmmu && b.quarantineReason == kErrSmmu && !b.residentCollapsed && !sPin.released);
+  CHECK(b.suspendResident(releaseCheck) == kErrSmmu && b.failure == kErrSmmu && !b.residentCollapsed && !sPin.released);
   hw.tlbStuck = false;
-  b.quarantineReason = kOk;
+  b.failure = kOk;
   b.residentCollapsed = true;
-  CHECK(b.resumeResident() == kErrSmmu && b.quarantineReason == kErrSmmu);
+  CHECK(b.resumeResident() == kErrSmmu && b.failure == kErrSmmu);
   b.residentCollapsed = false;
-  b.quarantineReason = kOk;
+  b.failure = kOk;
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk && sPin.released);
 }
 

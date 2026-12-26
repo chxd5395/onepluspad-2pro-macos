@@ -56,6 +56,11 @@ CASE("event.shared-with-the-cpu") {
     // A value already reached is reported at once.
     [event notifyListener:listener atValue:3 block:^(id<MTLSharedEvent>, uint64_t) { dispatch_semaphore_signal(called); }];
     expect(!dispatch_semaphore_wait(called, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), @"a value in the past is not reported");
+    // The listener of QuartzCore, which presents what a Metal 4 queue drew when the drawable's event gets there.
+    MTLSharedEventListener *surfaces = [[NSClassFromString(@"IOSurfaceSharedEventListener") alloc] initWithDispatchQueue:dispatch_get_global_queue(0, 0)];
+    require(surfaces, @"IOSurface has no listener");
+    [event notifyListener:surfaces atValue:6 block:^(id<MTLSharedEvent>, uint64_t) { dispatch_semaphore_signal(called); }];
+    expect(!dispatch_semaphore_wait(called, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), @"IOSurface's listener is not told");
 }
 
 CASE("event.many-listeners") {

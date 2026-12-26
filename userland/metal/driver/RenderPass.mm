@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "RenderPass.h"
-#import "Buffer.h"
-#import "Events.h"
 
 #include <algorithm>
 
@@ -157,6 +155,19 @@ VkCommandBuffer RenderPass::beginPart(adreno::Device *gpu) const {
 
 void RenderPass::setStoreAction(MTLStoreAction action, unsigned color) { _color[color].store = action; }
 
+void RenderPass::storeAs(const RenderPass &last) {
+    const auto take = [](Attachment &one, const Attachment &from) {
+        one.store = from.store;
+        one.resolveTexture = from.resolveTexture;
+        one.resolveLevel = from.resolveLevel;
+        one.resolveSlice = from.resolveSlice;
+        one.resolveMode = from.resolveMode;
+    };
+    for (uint32_t i = 0; i < _colors; i++) take(_color[i], last._color[i]);
+    take(_depth, last._depth);
+    take(_stencil, last._stencil);
+}
+
 bool RenderPass::onlyLoads() {
     bool only = true;
     forEachAttachment([&](const Attachment &one) {
@@ -197,10 +208,11 @@ VkRect2D RenderPass::inWholeBlocks(VkRect2D area, const adreno::Device *gpu) con
              std::min(_height, (bottom + block.height - 1) / block.height * block.height) - y}};
 }
 
-void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *const> parts) {
-    if (NSString *problem = problemWithResolves()) return [commandBuffer fail:[@"render pass: " stringByAppendingString:problem]];
-    Hazards &hazards = commandBuffer->_hazards;
-    VkCommandBuffer commands = commandBuffer.commands;
+void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) {
+    if (recording.failure()) return;
+    if (NSString *problem = problemWithResolves()) return recording.fail([@"render pass: " stringByAppendingString:problem]);
+    Hazards &hazards = recording.hazards;
+    VkCommandBuffer commands = recording.commands();
 
     bool matters = false;
     VkRect2D drawn = {};
@@ -210,7 +222,7 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
         matters |= part->commandsMatter();
         drawn = join(drawn, part->drawn);
         usedColors |= part->usedColors;
-        part->copies.refresh(commands, hazards);
+        part->copies.refresh(recording);
     }
     leaveOutUnused(usedColors);
     Copies targets;
@@ -218,14 +230,12 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
         if (one.texture && one.texture->_copied) targets.add(one.texture, stores(one.store));
         if (one.resolveTexture && one.resolveTexture->_copied) targets.add(one.resolveTexture, resolves(one.store));
     });
-    targets.refresh(commands, hazards);
+    targets.refresh(recording);
 
     hazards.beginScope();
     for (PassPart *part : parts) {
-        for (const PassPart::FenceUse &wait : part->waits) {
-            if (wait.fence) [commandBuffer waitForFence:wait.fence before:wait.units];
-            else hazards.wait(everyUnit, wait.units);
-        }
+        for (const PassPart::FenceUse &wait : part->waits) recording.waitForFence(wait.fence, wait.units);
+        hazards.wait(part->before);
         hazards.access(part->accesses);
         for (const PassPart::Query &query : part->queries) vkCmdResetQueryPool(commands, query.pool, query.index, 1);
     }
@@ -233,17 +243,17 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
     if (matters || !partial) {
         bool found = true;
         forEachAttachment([&](const Attachment &one) { found &= !one.texture || [one.texture findMemory]; });
-        if (!found) return [commandBuffer failWithoutMemoryFor:@"a memoryless texture"];
+        if (!found) return recording.failWithoutMemoryFor(@"a memoryless texture");
         forEachAttachment([&](const Attachment &one) {
             if (!one.texture) return;
             // A memoryless one is of no use to anyone after its pass, and the commands do not refer to it: its memory is free for the next.
-            if (!one.texture.isMemoryless) commandBuffer->_upkeep.retain(one.texture);
+            if (!one.texture.isMemoryless) recording.upkeep.retain(one.texture);
             hazards.access(one.texture->_memory, one.load == MTLLoadActionLoad ? bit(UnitAttachment) : 0, bit(UnitAttachment));
             if (!resolves(one.store) || !one.resolveTexture) return;
-            commandBuffer->_upkeep.retain(one.resolveTexture);
+            recording.upkeep.retain(one.resolveTexture);
             hazards.access(one.resolveTexture->_memory, 0, bit(UnitAttachment));
         });
-        ::record(commands, hazards.take());
+        recording.recordBarrier();
 
         VkRenderingAttachmentInfo colors[8];
         for (uint32_t i = 0; i < _colors; i++) colors[i] = renderingInfo(_color[i], _layers);
@@ -252,7 +262,7 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
             .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
             // What is not drawn to need not be loaded and stored again, if the pass does nothing else to it.
-            .renderArea = partial && drawn.extent.width && drawn.extent.height ? inWholeBlocks(drawn, commandBuffer->_device->_gpu)
+            .renderArea = partial && drawn.extent.width && drawn.extent.height ? inWholeBlocks(drawn, recording.device->_gpu)
                                                                                : VkRect2D{{0, 0}, {_width, _height}},
             .layerCount = _layers,
             .colorAttachmentCount = _colors,
@@ -264,8 +274,8 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
         for (PassPart *part : parts)
             if (part->commandsMatter()) vkCmdExecuteCommands(commands, 1, &part->commands);
         vkCmdEndRendering(commands);
-        targets.writeBack(commands, hazards);
-        for (PassPart *part : parts) part->copies.writeBack(commands, hazards);
+        targets.writeBack(recording);
+        for (PassPart *part : parts) part->copies.writeBack(recording);
     }
 
     bool counted = false;
@@ -273,14 +283,14 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
     if (counted) {
         hazards.beginScope();
         hazards.access(_visibility->_memory, 0, bit(UnitTransfer));
-        ::record(commands, hazards.take());
-        commandBuffer->_upkeep.retain(_visibility);
+        recording.recordBarrier();
+        recording.upkeep.retain(_visibility);
     }
     for (PassPart *part : parts) {
         for (const PassPart::Query &query : part->queries)
-            vkCmdCopyQueryPoolResults(commands, query.pool, query.index, 1, _visibility->_buffer, query.offset, sizeof(uint64_t),
-                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        for (const PassPart::FenceUse &update : part->updates) [commandBuffer updateFence:update.fence after:update.units];
-        commandBuffer->_upkeep.absorb(std::move(part->upkeep));
+            adreno::copyResult(commands, query.pool, query.index, _visibility->_address + query.offset);
+        for (const PassPart::FenceUse &update : part->updates) recording.updateFence(update.fence, update.units);
+        hazards.wait(part->after);
+        recording.upkeep.absorb(std::move(part->upkeep));
     }
 }

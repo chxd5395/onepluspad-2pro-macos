@@ -40,6 +40,7 @@ struct GpuPage {
 };
 /* The GPU's counter runs at 19.2 MHz and mach_absolute_time at its own rate, 24 MHz here: mach_timebase_info. */
 static inline uint64_t GpuTicksToNs(uint64_t ticks) { return ticks * 625 / 12; }
+static inline uint64_t GpuNsToTicks(uint64_t ns) { return ns * 12 / 625; }
 struct GpuInfo {
     uint32_t chip_id, flags;                         /* GpuInfoCached */
     uint64_t page;                                   /* GpuPage in the caller's address space */
@@ -73,8 +74,8 @@ struct GpuBoCreated { uint64_t handle, iova, cpu, bytes; };
 enum GpuBoStateValue { GpuBoKeep, GpuBoVolatile, GpuBoEmpty };   /* MTLPurgeableState; leaving Empty backs the object again */
 struct GpuBoState { uint64_t handle; uint32_t state, zero; };
 
-/* value_slot: the newest job done. fault_slot: the newest job skipped, because it hung or faulted the GPU, because an unfinished job of its
- * connection did, or because there was no memory for its surfaces; stored before value_slot passes it. A skipped job still signals. */
+/* value_slot: the newest job done. fault_slot: the newest job skipped, because it hung or faulted the GPU, because an earlier job of its
+ * queue did, or because there was no memory for its surfaces; stored before value_slot passes it. A skipped job still signals. */
 struct GpuQueueCreated { uint64_t handle; uint32_t value_slot, fault_slot; };
 
 struct GpuEventCreate { uint64_t initial; uint32_t port, zero; };    /* port: an event exported by another task, and initial zero; or zero */

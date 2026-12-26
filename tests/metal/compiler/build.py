@@ -44,7 +44,7 @@ class Lab:
         """SOURCES compiled as Mesa's file LIKE and linked with what its library LINKED_LIKE has."""
         flags = without(self.commands[like], ('-Werror', '-Wall', '-Wextra', '-std=', '-fno-exceptions', '-fno-rtti', '-D_GLIBCXX'), ('-o', '-MF', '-MQ'))
         flags = [f for f in flags if not f.endswith(('.cc', '.c'))]
-        flags += ['-std=gnu++20', '-g', '-fvisibility=hidden', f'-I{self.tree}/src', f'-I{self.tree}/include', *(f'-isystem{i}' for i in includes)]
+        flags += ['-std=gnu++20', '-g', '-fno-rtti', '-fvisibility=hidden', f'-I{self.tree}/src', f'-I{self.tree}/include', *(f'-isystem{i}' for i in includes)]
         objects = [target.with_suffix('') / (source.stem + '.o') for source in sources]
         objects[0].parent.mkdir(exist_ok=True)
         running = [subprocess.Popen(['c++', *flags, '-c', source, '-o', object], cwd=self.build) for source, object in zip(sources, objects)]

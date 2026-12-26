@@ -9,9 +9,10 @@
 # MTU of 517 bluetoothd hands HID only the first 516 bytes, while at 512 it reads the whole map. Screen Sharing's High
 # Performance mode needs an HEVC 4:4:4 encoder and the video encoder does Main and Main 10 only; with
 # preventHighPerformanceConnections set, screensharingd leaves High Performance out of what it offers viewers, which then
-# connect in Standard mode. AirDrop's pairing codes are off unless the user turned them on: with them on, macOS 27 lists a device
-# of the same Apple Account only through Apple's device registration, which this tablet cannot have, and drops the way that
-# recognizes it by the account's certificate.
+# connect in Standard mode. AirPlay sends 4:4:4 to receivers that take it unless senderSupports4k60444 is 0.
+# AirDrop's pairing codes are off unless the user turned them on: with them on, macOS 27 lists a device of the same Apple
+# Account only through Apple's device registration, which this tablet cannot have, and drops the way that recognizes it by the
+# account's certificate.
 set -u
 list=${1:-/opt/erhai/share/relocated}
 root=${2:-}
@@ -162,6 +163,9 @@ ss=/Library/Preferences/com.apple.ScreenSharingServer
 /usr/bin/defaults read "$ss" hostSettings 2>/dev/null | /usr/bin/grep -q 'preventHighPerformanceConnections = 1;' ||
     { /usr/bin/defaults write "$ss" hostSettings -dict-add preventHighPerformanceConnections -bool true &&
         printf 'project-links: %s preventHighPerformanceConnections\n' "$ss"; }
+airplay=/Library/Preferences/com.apple.airplay
+[ "$(/usr/bin/defaults read "$airplay" senderSupports4k60444 2>/dev/null)" = 0 ] ||
+    { /usr/bin/defaults write "$airplay" senderSupports4k60444 -int 0 && printf 'project-links: %s senderSupports4k60444\n' "$airplay"; }
 # BlueTool takes a UART controller for one with a serial flash to update: it does not know this one, fails, and bluetoothd starts
 # over. This is Apple's own switch for that step; the controller's firmware is the driver's to load.
 skip=/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate

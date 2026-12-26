@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:07:46 +0800
+Subject: [PATCH] tu: Draw with packets from memory
+
+Metal's indirect command buffers are written by the CPU and by shaders, which
+may do so in the pass that then draws. If what they write is the packets of a
+draw, the CP can just run them where they lie.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 49 +++++++++++++++++++++++++++
+ src/freedreno/vulkan/tu_cmd_buffer.h  |  4 +++
+ 2 files changed, 53 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -9686,6 +9686,55 @@ tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+ }
+ TU_GENX(tu_CmdDrawIndexed);
+ 
++/* Runs draws that lie in memory as packets. They may set push constants,
++ * vertex buffers, PC_CNTL, PC_RESTART_INDEX, VFD_INDEX_OFFSET and
++ * VFD_INSTANCE_START_OFFSET, and start from what is bound. The shaders are
++ * told that the first vertex and instance are zero.
++ */
++template <chip CHIP>
++void
++tu_draw_memory(struct tu_cmd_buffer *cmd, uint64_t packets, uint32_t bytes,
++               uint32_t draw_count)
++{
++   struct tu_cs *cs = &cmd->draw_cs;
++
++   if (vs_params_offset(cmd))
++      tu6_emit_vs_params(cmd, NULL, 0, 0, 0, 0, true);
++   else
++      tu6_emit_empty_vs_params<CHIP>(cmd);
++
++   tu6_draw_common<CHIP>(cmd, cs, true, draw_count);
++   cmd->state.rp.drawcall_count += draw_count - 1;
++
++   /* The CP applies draw states at the next draw, which is after what the
++    * packets in front of it set. So these two are not to be draw states.
++    */
++   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * 2);
++   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, {});
++   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, {});
++
++   const struct tu_push_constant_range *consts =
++      &cmd->state.program->shared_consts;
++   if (consts->type == IR3_PUSH_CONSTS_SHARED_PREAMBLE)
++      tu7_emit_shared_preamble_consts<CHIP>(cs, consts, cmd->push_constants);
++   for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
++      tu_cs_emit_regs(cs,
++                      A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
++                      A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
++   }
++
++   /* From here and not from the primary, which has the CP fetch the start of
++    * one buffer while it runs the one before, with barriers yet to come.
++    */
++   tu_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
++   tu_cs_emit_qw(cs, packets);
++   tu_cs_emit(cs, bytes / sizeof(uint32_t));
++
++   cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
++   trace_end_draw(&cmd->rp_trace, cs);
++}
++TU_GENX(tu_draw_memory);
++
+ template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -930,6 +930,10 @@ struct tu_dispatch_info
+ template <chip CHIP>
+ void tu_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info);
+ 
++template <chip CHIP>
++void tu_draw_memory(struct tu_cmd_buffer *cmd, uint64_t packets, uint32_t bytes,
++                    uint32_t draw_count);
++
+ void tu_dispatch_unaligned(VkCommandBuffer commandBuffer,
+                            uint32_t x, uint32_t y, uint32_t z);
+ 

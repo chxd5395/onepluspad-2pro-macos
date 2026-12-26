@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
-#import "Barriers.h"
+#import "Recording.h"
 
 #include <memory>
 #include <vector>
@@ -63,9 +63,9 @@ TextureShape shapeOf(MTLTextureDescriptor *);
 
 // A texture over rows that the GPU cannot reach where they are is a copy, and so is one to draw an extended range to, see
 // adreno::CodedRows. Each encoder that uses it brings it up to date first, and one that writes it writes it back afterwards, in scopes of
-// their own. Both may leave another compute pipeline and other push constants behind.
-- (void)refreshIn:(VkCommandBuffer)commands after:(Hazards &)hazards;
-- (void)writeBackIn:(VkCommandBuffer)commands after:(Hazards &)hazards;
+// their own.
+- (void)refreshIn:(Recording &)recording;
+- (void)writeBackIn:(Recording &)recording;
 @end
 
 // The copies that an encoder uses, and whether it writes them.
@@ -81,12 +81,12 @@ public:
         _uses.push_back({texture, written});
         return true;
     }
-    void refresh(VkCommandBuffer commands, Hazards &hazards) const {
-        for (const Use &one : _uses) [one.texture refreshIn:commands after:hazards];
+    void refresh(Recording &recording) const {
+        for (const Use &one : _uses) [one.texture refreshIn:recording];
     }
-    void writeBack(VkCommandBuffer commands, Hazards &hazards) const {
+    void writeBack(Recording &recording) const {
         for (const Use &one : _uses)
-            if (one.written) [one.texture writeBackIn:commands after:hazards];
+            if (one.written) [one.texture writeBackIn:recording];
     }
 
 private:

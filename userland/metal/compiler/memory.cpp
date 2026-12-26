@@ -3,6 +3,7 @@
 // through different types.
 #include "translator.h"
 
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/GetElementPtrTypeIterator.h>
 
 #include "compiler/nir/nir_deref.h"
@@ -24,17 +25,10 @@ nir_deref_instr *asDeref(nir_def *def) {
     return instruction->type == nir_instr_type_deref ? nir_instr_as_deref(instruction) : nullptr;
 }
 
-bool nonNegative(const llvm::Value *index) {
-    if (auto *c = dyn_cast<llvm::ConstantInt>(index)) return !c->isNegative();
-    return isa<llvm::ZExtInst>(index);
-}
-
-// Whether the pointer is into a buffer the entry point was given, by offsets from where that starts.
-bool fromBufferStart(const llvm::Value *pointer, const llvm::Function *entry) {
-    auto *base = pointer->stripPointerCasts();
-    while (auto *gep = dyn_cast<llvm::GEPOperator>(base)) base = gep->getPointerOperand()->stripPointerCasts();
-    auto *argument = dyn_cast<llvm::Argument>(base);
-    return argument && argument->getParent() == entry;
+// The same lanes of the same width: one register is the other.
+bool sameBits(const glsl_type *a, const glsl_type *b) {
+    return glsl_type_is_vector_or_scalar(a) && glsl_type_is_vector_or_scalar(b) && !glsl_type_is_boolean(a) && !glsl_type_is_boolean(b) &&
+        glsl_get_vector_elements(a) == glsl_get_vector_elements(b) && glsl_get_bit_size(a) == glsl_get_bit_size(b);
 }
 
 constexpr auto shaderMemory = nir_variable_mode(nir_var_function_temp | nir_var_shader_temp), named = nir_variable_mode(shaderMemory | nir_var_uniform);
@@ -43,7 +37,6 @@ constexpr auto shaderMemory = nir_variable_mode(nir_var_function_temp | nir_var_
 
 const glsl_type *Translator::type(llvm::Type *t) {
     if (auto it = types.find(t); it != types.end()) return it->second;
-    auto member = [&](llvm::Type *m) { return m->isIntegerTy(1) ? glsl_uint8_t_type() : type(m); };
     auto text = [&] {
         std::string name;
         llvm::raw_string_ostream(name) << *t;
@@ -51,16 +44,16 @@ const glsl_type *Translator::type(llvm::Type *t) {
     };
     const glsl_type *g;
     if (auto *v = dyn_cast<llvm::FixedVectorType>(t)) {
-        unsigned lanes = v->getNumElements();
+        unsigned lanes = isMatrix(t) ? 2 : v->getNumElements();
         if (!nir_num_components_valid(lanes) || v->getElementType()->isPointerTy()) throw Refusal("The type " + text() + " is not supported");
         g = glsl_vector_type(glsl_get_base_type(type(v->getElementType())), lanes);
     } else if (auto *a = dyn_cast<llvm::ArrayType>(t)) {
-        g = glsl_array_type(member(a->getElementType()), a->getNumElements(), layout.getTypeAllocSize(a->getElementType()));
+        g = glsl_array_type(stored(a->getElementType()), a->getNumElements(), layout.getTypeAllocSize(a->getElementType()));
     } else if (auto *s = dyn_cast<llvm::StructType>(t)) {
         std::vector<glsl_struct_field> fields;
         auto *offsets = layout.getStructLayout(s);
         for (unsigned i = 0; i < s->getNumElements(); ++i) {
-            fields.push_back(glsl_struct_field(member(s->getElementType(i)), "member"));
+            fields.push_back(glsl_struct_field(stored(s->getElementType(i)), "member"));
             fields.back().offset = offsets->getElementOffset(i);
         }
         g = glsl_struct_type(fields.data(), fields.size(), "structure", s->isPacked());
@@ -75,6 +68,12 @@ const glsl_type *Translator::type(llvm::Type *t) {
     else if (t->isFloatTy()) g = glsl_float_type();
     else throw Refusal("The type " + text() + " is not supported");
     return types[t] = g;
+}
+
+// A matrix has room for all its lanes, two to an element of an array.
+const glsl_type *Translator::stored(llvm::Type *t) {
+    if (isMatrix(t)) return glsl_array_type(type(t), 32, layout.getTypeAllocSize(t) / 32);
+    return t->isIntegerTy(1) ? glsl_uint8_t_type() : type(t);
 }
 
 // ---- pointers
@@ -92,6 +91,9 @@ bool Translator::inShader(const llvm::Value *p) {
         if (auto *gep = dyn_cast<llvm::GEPOperator>(v)) open.push_back(gep->getPointerOperand());
         else if (auto *phi = dyn_cast<llvm::PHINode>(v)) open.append(phi->value_op_begin(), phi->value_op_end());
         else if (auto *choice = dyn_cast<llvm::SelectInst>(v)) open.append({choice->getTrueValue(), choice->getFalseValue()});
+        else if (auto *member = dyn_cast<llvm::ExtractValueInst>(v)) open.push_back(member->getAggregateOperand());
+        // A constant table has addresses of nothing but others.
+        else if (auto *load = dyn_cast<llvm::LoadInst>(v); load && load->getPointerAddressSpace() == Constant) open.push_back(load->getPointerOperand());
     }
     return false;
 }
@@ -108,15 +110,16 @@ nir_variable_mode Translator::mode(const llvm::Value *p) {
 }
 
 nir_deref_instr *Translator::deref(const llvm::Value *p, llvm::Type *pointee, unsigned align) {
-    const glsl_type *g = pointee->isIntegerTy(1) ? glsl_uint8_t_type() : type(pointee);
+    const glsl_type *g = stored(pointee);
     nir_def *address = def(p);
     const unsigned stride = layout.getTypeAllocSize(pointee);
     const auto modes = mode(p);
     if (align && !(modes & named)) return nir_build_deref_cast_with_alignment(&b, address, modes, g, stride, align, 0);
     auto *d = asDeref(address);
-    // The first member of an aggregate has its address: naming it keeps private variables out of memory.
+    // The first member of an aggregate has its address, and floats may be written as integers (Metal's service does for bfloat): naming the
+    // member keeps private variables out of memory.
     for (auto *inner = d; inner; ) {
-        if (inner->type == g) return inner;
+        if (inner->type == g || ((inner->modes & shaderMemory) && sameBits(inner->type, g))) return inner;
         if (glsl_type_is_struct(inner->type) && glsl_get_length(inner->type)) inner = nir_build_deref_struct(&b, inner, 0);
         else if (glsl_type_is_array(inner->type) || (glsl_type_is_vector(inner->type) && glsl_get_scalar_type(inner->type) == g))
             inner = nir_build_deref_array_imm(&b, inner, 0);
@@ -125,46 +128,65 @@ nir_deref_instr *Translator::deref(const llvm::Value *p, llvm::Type *pointee, un
     return nir_build_deref_cast(&b, address, modes, g, stride);
 }
 
+// INDEX times STRIDE in 64 bits with a sign, from 32 where it is no wider: a product of halves costs a third of a general one.
+nir_def *Translator::bytes(const llvm::Value *index, uint64_t stride) {
+    auto *extended = dyn_cast<llvm::SExtInst>(index);
+    nir_def *i = def(extended ? extended->getOperand(0) : index);
+    if (i->bit_size == 64) return nir_imul_imm(&b, i, stride);
+    i = nir_i2i32(&b, i);
+    if (util_is_power_of_two_nonzero64(stride) && stride < 1ull << 31) {
+        const int shift = util_logbase2_64(stride);
+        return nir_pack_64_2x32_split(&b, nir_ishl_imm(&b, i, shift), nir_ishr_imm(&b, i, shift ? 32 - shift : 31));
+    }
+    if (stride >= 1 << 15) return nir_imul_imm(&b, nir_i2i64(&b, i), stride);
+    nir_def *scale = nir_imm_int(&b, stride), *high = nir_imul24(&b, nir_ishr_imm(&b, i, 16), scale), *low = nir_imul24(&b, nir_iand_imm(&b, i, 0xffff), scale);
+    return nir_pack_64_2x32_split(&b, nir_iadd(&b, nir_ishl_imm(&b, high, 16), low), nir_ishr_imm(&b, nir_iadd(&b, high, nir_ushr_imm(&b, low, 16)), 16));
+}
+
 nir_def *Translator::address(const llvm::GEPOperator &gep) {
     const llvm::Value *base = gep.getPointerOperand();
     llvm::Type *source = gep.getSourceElementType();
     if (gep.hasAllZeroIndices()) return def(base);
-    auto *d = asDeref(def(base));
-    const bool buffer = mode(base) == nir_var_mem_global;
-    // Offsets into a buffer are added without a sign, in 32 bits; they are exact from its start but not from its middle.
-    if (buffer && !fromBufferStart(base, entry.function) && !llvm::all_of(gep.indices(), [](const llvm::Use &i) { return nonNegative(i); })) {
-        nir_def *sum = def(base);
-        for (auto it = llvm::gep_type_begin(gep), end = llvm::gep_type_end(gep); it != end; ++it) {
-            uint64_t scale = 1;
-            nir_def *index;
-            if (it.isStruct()) index = nir_imm_int64(&b, layout.getStructLayout(it.getStructType())->getElementOffset(cast<llvm::ConstantInt>(it.getOperand())->getZExtValue()));
-            else {
-                index = nir_i2i64(&b, def(it.getOperand()));
-                scale = it.getSequentialElementStride(layout);
-            }
-            sum = nir_iadd(&b, sum, nir_imul_imm(&b, index, scale));
-        }
-        return sum;
-    }
+    // A buffer may be bound at an offset, and reach back from it. The offsets of a dereference are added up in 32 bits and without a sign,
+    // so an index that may be negative moves the pointer itself.
+    auto movesPointer = [&](const llvm::Value *index) { return mode(base) == nir_var_mem_global && !llvm::isKnownNonNegative(index, layout); };
+    nir_def *start = def(base);
+    for (auto it = llvm::gep_type_begin(gep), end = llvm::gep_type_end(gep); it != end; ++it)
+        if (!it.isStruct() && movesPointer(it.getOperand())) start = nir_iadd(&b, start, bytes(it.getOperand(), it.getSequentialElementStride(layout)));
+    const bool moved = start != def(base);
     auto it = llvm::gep_type_begin(gep);
-    auto index = [&](const llvm::Value *i) { return nir_i2iN(&b, def(i), def(base)->bit_size); };
+    auto index = [&](const llvm::Value *i) { return movesPointer(i) ? nir_imm_intN_t(&b, 0, start->bit_size) : nir_i2iN(&b, def(i), start->bit_size); };
     auto *first = dyn_cast<llvm::ConstantInt>(it.getOperand());
-    if (first && first->isZero()) d = deref(base, source);
+    auto *d = moved ? nir_build_deref_cast(&b, start, mode(base), stored(source), layout.getTypeAllocSize(source)) : asDeref(start);
+    if (first && first->isZero()) d = moved ? d : deref(base, source);
     else {
         // Arithmetic on a pointer to an array's element moves within the array.
-        auto *g = type(source);
+        auto *g = stored(source);
         const bool element = d && d->type == g &&
-            (d->deref_type == nir_deref_type_ptr_as_array || (d->deref_type == nir_deref_type_array && glsl_type_is_array(nir_deref_instr_parent(d)->type)));
+            (moved || d->deref_type == nir_deref_type_ptr_as_array || (d->deref_type == nir_deref_type_array && glsl_type_is_array(nir_deref_instr_parent(d)->type)));
         if (!element && d && glsl_type_is_array(d->type) && glsl_get_array_element(d->type) == g) d = nir_build_deref_array_imm(&b, d, 0);
-        else if (!element) d = nir_build_deref_cast(&b, def(base), mode(base), g, layout.getTypeAllocSize(source));
+        else if (!element) d = nir_build_deref_cast(&b, start, mode(base), g, layout.getTypeAllocSize(source));
         d = nir_build_deref_ptr_as_array(&b, d, index(it.getOperand()));
     }
     ++it;
     for (auto end = llvm::gep_type_end(gep); it != end; ++it) {
         auto *k = dyn_cast<llvm::ConstantInt>(it.getOperand());
         const bool vector = glsl_type_is_vector(d->type), counted = vector || glsl_type_is_array(d->type);
+        const bool element = vector && (d->modes & shaderMemory) && (d->deref_type == nir_deref_type_array || d->deref_type == nir_deref_type_ptr_as_array);
         if (it.isStruct()) d = nir_build_deref_struct(&b, d, k->getZExtValue());
-        else if (k ? counted && k->getZExtValue() >= (vector ? glsl_get_vector_elements(d->type) : glsl_get_length(d->type)) : vector && !(d->modes & named)) {
+        else if (element && llvm::computeKnownBits(it.getOperand(), layout).getMaxValue().uge(glsl_get_vector_elements(d->type))) {
+            // MLX counts the lanes of an array of vectors through.
+            auto *array = nir_deref_instr_parent(d);
+            const auto place = d->deref_type == nir_deref_type_array ? nir_build_deref_array : nir_build_deref_ptr_as_array;
+            const int lanes = util_next_power_of_two(glsl_get_vector_elements(d->type));
+            nir_def *lane = index(it.getOperand());
+            d = place(&b, array, nir_iadd(&b, d->arr.index.ssa, nir_ishr_imm(&b, lane, util_logbase2(lanes))));
+            d = nir_build_deref_array(&b, d, nir_iand_imm(&b, lane, lanes - 1));
+        }
+        else if (it.isVector() && !vector) {           // a matrix
+            nir_def *lane = index(it.getOperand());
+            d = nir_build_deref_array(&b, nir_build_deref_array(&b, d, nir_ushr_imm(&b, lane, 1)), nir_iand_imm(&b, lane, 1));
+        } else if (k ? counted && k->getZExtValue() >= (vector ? glsl_get_vector_elements(d->type) : glsl_get_length(d->type)) : vector && !(d->modes & named)) {
             // Past the end, which NIR does not follow: only an address. OpenGL names each float of a block as an element of its first vector.
             auto *g = glsl_get_array_element(d->type);
             d = nir_build_deref_ptr_as_array(&b, nir_build_deref_cast(&b, &d->def, d->modes, g, it.getSequentialElementStride(layout)), index(it.getOperand()));
@@ -176,20 +198,32 @@ nir_def *Translator::address(const llvm::GEPOperator &gep) {
 nir_constant *Translator::initializer(const llvm::Constant *c) {
     auto *r = rzalloc(shader, nir_constant);
     auto *t = c->getType();
-    auto scalar = [](const llvm::Constant *lane) {
+    auto scalar = [&](const llvm::Constant *lane) {
         if (auto *i = dyn_cast<llvm::ConstantInt>(lane)) return nir_const_value_for_raw_uint(i->getZExtValue(), std::max(8u, heldBits(i->getBitWidth())));
         if (auto *f = dyn_cast<llvm::ConstantFP>(lane)) {
             auto bits = f->getValueAPF().bitcastToAPInt();
             return nir_const_value_for_raw_uint(bits.getZExtValue(), bits.getBitWidth());
         }
-        if (!isa<llvm::UndefValue>(lane) && !lane->isNullValue()) throw Refusal("A constant table holds an address");
-        return nir_const_value{};
+        if (isa<llvm::UndefValue>(lane) || lane->isNullValue()) return nir_const_value{};
+        llvm::APInt offset(64, 0);
+        auto *table = lane->getType()->isPointerTy() ? dyn_cast<llvm::GlobalVariable>(lane->stripAndAccumulateConstantOffsets(layout, offset, true)) : nullptr;
+        if (!table || table->getAddressSpace() != Constant || !table->isConstant() || entry.samplers.contains(table))
+            throw Refusal("A constant table holds the address of " + lane->stripPointerCasts()->getName().str());
+        addressesInTables = true;
+        return nir_const_value_for_raw_uint(variableOf(table)->data.driver_location + offset.getZExtValue(), 64);
     };
     r->is_null_constant = c->isNullValue() || isa<llvm::UndefValue>(c);
     if (t->isAggregateType()) {
         r->num_elements = t->isStructTy() ? t->getStructNumElements() : t->getArrayNumElements();
         r->elements = ralloc_array(shader, nir_constant *, r->num_elements);
         for (unsigned i = 0; i < r->num_elements; ++i) r->elements[i] = initializer(c->getAggregateElement(i));
+    } else if (isMatrix(t)) {
+        r->num_elements = 32;
+        r->elements = ralloc_array(shader, nir_constant *, r->num_elements);
+        for (unsigned i = 0; i < 64; ++i) {
+            if (i % 2 == 0) r->elements[i / 2] = rzalloc(shader, nir_constant);
+            r->elements[i / 2]->values[i % 2] = scalar(c->getAggregateElement(i));
+        }
     } else if (auto *vector = dyn_cast<llvm::FixedVectorType>(t))
         for (unsigned i = 0; i < vector->getNumElements(); ++i) r->values[i] = scalar(c->getAggregateElement(i));
     else r->values[0] = scalar(c);
@@ -198,19 +232,29 @@ nir_constant *Translator::initializer(const llvm::Constant *c) {
 
 nir_def *Translator::global(const llvm::GlobalVariable *g) {
     if (auto found = entry.samplers.find(g); found != entry.samplers.end()) return nir_u2u64(&b, constantSampler(found->second));
+    return &nir_build_deref_var(&b, variableOf(g))->def;
+}
+
+nir_variable *Translator::variableOf(const llvm::GlobalVariable *g) {
     auto &variable = globals[g];
     if (!variable) {
         const bool threadgroup = g->getAddressSpace() == Threadgroup, own = g->getAddressSpace() == Private && g->isThreadLocal();
         const bool computed = !threadgroup && !g->isConstant() && !entry.constructors.empty();
         if (!threadgroup && !g->hasInitializer()) throw Refusal("The global " + g->getName().str() + " has no value");
         if (!threadgroup && !own && !g->isConstant() && g->getAddressSpace() != Constant) throw Refusal("The variable " + g->getName().str() + " outlives a thread");
-        auto *t = g->getValueType();
-        auto *stored = t->isIntegerTy(1) ? glsl_uint8_t_type() : type(t);
+        auto *held = stored(g->getValueType());
         auto name = g->getName().str();
-        variable = own || computed ? nir_local_variable_create(impl, stored, name.c_str()) : nir_variable_create(shader, threadgroup ? nir_var_mem_shared : nir_var_mem_constant, stored, name.c_str());
+        variable = own || computed ? nir_local_variable_create(impl, held, name.c_str()) : nir_variable_create(shader, threadgroup ? nir_var_mem_shared : nir_var_mem_constant, held, name.c_str());
+        if (variable->data.mode == nir_var_mem_constant) {
+            // Its place, as nir_lower_vars_to_explicit_types will find it: another table may have its address.
+            unsigned bytes, alignment;
+            glsl_get_explicit_type_for_size_align(held, layoutOf, &bytes, &alignment);
+            variable->data.driver_location = align(tableBytes, alignment);
+            tableBytes = variable->data.driver_location + bytes;
+        }
         if (!threadgroup) variable->constant_initializer = initializer(g->getInitializer());
     }
-    return &nir_build_deref_var(&b, variable)->def;
+    return variable;
 }
 
 // ---- loads and stores
@@ -232,8 +276,9 @@ Value Translator::load(nir_deref_instr *d, llvm::Type *t, unsigned access) {
                                                 : load(nir_build_deref_array_imm(&b, d, i), t->getArrayElementType(), access));
         return v;
     }
+    if (isMatrix(t)) d = nir_build_deref_array_imm(&b, d, 0);
     nir_def *x = nir_load_deref_with_access(&b, d, gl_access_qualifier(access));
-    if (t->isPointerTy()) x = nir_u2uN(&b, x, pointerBits(t));
+    if (t->isPointerTy()) x = nir_u2uN(&b, x, t->getPointerAddressSpace() == Constant && nir_deref_mode_is(d, nir_var_mem_constant) ? 32 : pointerBits(t));
     if (t->isIntegerTy(1)) x = nir_ine_imm(&b, nir_iand_imm(&b, x, 1), 0);
     return {x};
 }
@@ -246,6 +291,7 @@ void Translator::store(nir_deref_instr *d, llvm::Type *t, const Value &v, unsign
         return;
     }
     if (t->isPointerTy() && t->getPointerAddressSpace() == Constant && v.def->bit_size == 32) throw Refusal("A pointer to a constant table that is kept in memory is not supported");
+    if (isMatrix(t)) d = nir_build_deref_array_imm(&b, d, 0);
     nir_def *x = t->isPointerTy() ? nir_u2u64(&b, kept(v.def, t)) : t->isIntegerTy(1) ? nir_b2i8(&b, v.def) : v.def;
     nir_store_deref_with_access(&b, d, x, nir_component_mask(x->num_components), gl_access_qualifier(access));
 }
@@ -283,6 +329,7 @@ static llvm::ArrayType *piecesOf(llvm::LLVMContext &context, uint64_t bytes, uns
 static nir_deref_instr *element(nir_builder *b, nir_deref_instr *array, nir_def *n) { return nir_build_deref_array(b, array, nir_u2uN(b, n, array->def.bit_size)); }
 
 void Translator::copy(const llvm::Value *to, const llvm::Value *from, uint64_t bytes, unsigned toAlign, unsigned fromAlign, bool overlapping) {
+    if (addressesInTables && mode(from) == nir_var_mem_constant) throw Refusal("A copy of a constant table with addresses is not supported");
     const auto reads = gl_access_qualifier(access(from, bytes));
     overlapping &= to->getType() == from->getType();   // else in different memory
     auto *pieces = piecesOf(module.getContext(), bytes, std::min(toAlign, fromAlign));
@@ -493,6 +540,7 @@ void Translator::lowerMemory() {
     const auto constant = nir_var_mem_constant;
     shader->constant_data_size = firstOffset(shader, constant);
     NIR_PASS(_, shader, nir_lower_vars_to_explicit_types, constant, layoutOf);
+    assert(!shader->constant_data_size || shader->constant_data_size == tableBytes);
     if (shader->constant_data_size) {
         shader->constant_data = rzalloc_size(shader, shader->constant_data_size);
         nir_gather_explicit_io_initializers(shader, shader->constant_data, shader->constant_data_size, constant);

@@ -72,7 +72,8 @@ Notifications<NotificationKernel> &notifications(adreno::Device *gpu) {
 }
 
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
-    dispatch_queue_t queue = listener.dispatchQueue;
+    // QuartzCore passes IOSurface's listener, which has the queue without an accessor.
+    dispatch_queue_t queue = [(NSObject *)listener valueForKey:@"dispatchQueue"];
     if (!notifications(_device->_gpu).add(self, value, [=] { dispatch_async(queue, ^{ block(self, self.signaledValue); }); }))
         logRefusal(@"a notification of a shared event: out of memory");
 }

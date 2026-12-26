@@ -20,7 +20,7 @@ Only the `bundle` target accepts `--prebuilt` and `--from-source`; every other t
 
 ## Preparing the computer route
 
-The computer route runs the same flow code as the installer on the tablet: `tools/build` on the computer assembles a bundle, and `tools/install` drives `installer.img`, booted temporarily on the tablet, over the USB serial port, writing the same partitions as an installation on the tablet. It also does what the tablet's installer does not: custom partition sizes, extra files in the system, changing the macOS version while keeping the data, and versions built from source.
+The computer route runs the same flow code as the installer on the tablet: `tools/build` on the computer assembles a bundle, and `tools/install` drives `installer.img`, booted temporarily on the tablet, over the USB serial port, writing the same partitions as an installation on the tablet. It also does what the tablet's installer does not: put extra files in the system, and install versions built from source.
 
 ### Build computer
 

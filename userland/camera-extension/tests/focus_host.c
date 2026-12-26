@@ -187,6 +187,17 @@ static void test_search(void)
     run(&r, &s, 1000);
     assert(!r.moves);
   }
+  {   // a neighbour of the peak without any sharpness
+    const float cases[][3] = {{0.f, 10.f, 0.f}, {0.f, 10.f, 1.f}, {1.f, 10.f, 0.f}};
+    for (size_t k = 0; k < sizeof cases / sizeof *cases; ++k) {
+      ErhaiFocus f = {.state = kErhaiFocusCoarse, .first = 300, .step = 40, .coarse = 40, .count = 3, .infinity = 300};
+      for (uint32_t i = 0; i < 3; ++i) {
+        const ErhaiFocusSample m = {cases[k][i], 1.f, 80.f, 0.f};
+        erhaiFocusNext(&f, &m);
+      }
+      assert(f.state == kErhaiFocusCheck && f.want == f.first + f.step);
+    }
+  }
 }
 
 int main(void)

@@ -86,8 +86,8 @@
     const VkBufferImageCopy part = {.imageSubresource = layers, .imageOffset = offset, .imageExtent = extent};
     const VkImage image = _image;
     [_device run:[&](VkCommandBuffer commands) {
-        if (toTexture) vkCmdCopyBufferToImage(commands, staging->_buffer, image, VK_IMAGE_LAYOUT_GENERAL, 1, &part);
-        else vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_GENERAL, staging->_buffer, 1, &part);
+        if (toTexture) adreno::copy(commands, staging->_address, image, part);
+        else adreno::copy(commands, image, staging->_address, part);
     } on:_memory];
     if (!toTexture) forEachRow([&](const char *texel, char *line) { memcpy(line, texel, rowBytes); });
 }

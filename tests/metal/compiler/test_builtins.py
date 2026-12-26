@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Every family of AIR's arithmetic, conversion and simdgroup functions, run and compared with values worked out here."""
 import math
+import random
 import struct
 import unittest
 
@@ -196,6 +197,31 @@ CASES |= {
 }
 
 
+def spread(low, high):
+    """Numbers of all sizes between these, and of both signs."""
+    return [single(random.choice((-1, 1)) * math.exp(random.uniform(math.log(low), math.log(high)))) for _ in range(2000)]
+
+
+def between(low, high):
+    return [single(random.uniform(low, high)) for _ in range(2000)]
+
+
+random = random.Random(1)
+ANGLES = between(-4, 4) + spread(1e-10, 1e5) + spread(1e5, 3e38) + [0.0, single(math.pi), single(math.pi / 2), 16367173 * 2.0 ** 72, 13176795.0]
+# expression or function: (operands, expected value, how many units of the last place it may be off)
+PRECISE = {
+    'fdiv': (list(zip(spread(1e-15, 1e15), spread(1e-15, 1e15))) + [(float(x * y), float(y)) for x in range(1, 60) for y in range(1, 60)], lambda x, y: x / y, 0.501),
+    'sqrt': ([(abs(x),) for x in spread(1e-15, 1e15)] + [(float(x * x),) for x in range(1000)], math.sqrt, 0.501),
+    'fmod': (list(zip(spread(0.1, 1e3), spread(0.01, 1e3))) + [(5.5, -5.5), (-1.0, 3.0)], math.fmod, 0),
+    'sin': ([(x,) for x in ANGLES], math.sin, 2.5), 'cos': ([(x,) for x in ANGLES], math.cos, 2.5), 'tan': ([(x,) for x in ANGLES], math.tan, 6),
+    'exp': ([(x,) for x in between(-87, 88)], math.exp, 4), 'exp10': ([(x,) for x in between(-37, 38)], lambda x: 10 ** x, 4),
+    'asin': ([(x,) for x in between(-1, 1)], math.asin, 4), 'asinh': ([(x,) for x in between(-3, 3) + spread(1e-8, 1e30)], math.asinh, 4),
+    'acosh': ([(abs(x),) for x in between(1, 3) + spread(1.0000002, 1e30)], math.acosh, 4),
+    'sinh': ([(x,) for x in between(-10, 10)], math.sinh, 4), 'cosh': ([(x,) for x in between(-10, 10)], math.cosh, 4),
+    'pow': ([(abs(x), y) for x, y in zip(spread(0.01, 100), between(-19, 19))] + [(1 + x / 1000, 2000.0) for x in range(1, 40)] + [(3.0, 2.0), (-2.0, 3.0), (1.0, 7.0)], math.pow, 16),
+}
+
+
 class Builtins(unittest.TestCase):
     def evaluate(self, body, inputs, outputs, columns, declarations='', threads=1, extra=()):
         bitcode = air.assemble(air.kernel(body, inputs, outputs, declarations, extra=extra))
@@ -227,6 +253,35 @@ class Builtins(unittest.TestCase):
     def test_arithmetic(self):
         self.check(CASES)
 
+    def test_as_exact_as_metal_promises(self):
+        for name, (rows, expected, limit) in PRECISE.items():
+            with self.subTest(name):
+                columns = [list(c) for c in zip(*rows)]
+                operands, types = ', '.join(f'{F} %x{n}' for n in range(len(columns))), [F] * len(columns)
+                body = '%r0 = fdiv float %x0, %x1' if name == 'fdiv' else f'%r0 = call float @air.{name}.f32({operands})'
+                got, = self.evaluate(body, types, [F], columns, f'declare float @air.{name}.f32({", ".join(types)})')
+                worst = max((abs(g - expected(*row)) / 2.0 ** (max(math.frexp(expected(*row))[1], -125) - 24), row, g) for row, g in zip(zip(*(air.unpack(F, air.pack(F, c)) for c in columns)), got))
+                self.assertLessEqual(worst[0], limit, worst)
+
+    def test_powers_of_whole_numbers_are_whole(self):
+        rows = [(float(x), float(y)) for y in range(1, 4) for x in range(1, 101)]
+        got, = self.evaluate('%r0 = call float @air.pow.f32(float %x0, float %x1)', [F, F], [F], [list(c) for c in zip(*rows)], 'declare float @air.pow.f32(float, float)')
+        self.assertEqual(got, [x ** y for x, y in rows])
+
+    def test_of_infinity(self):
+        for name, pairs in {'sin': {inf: nan}, 'cos': {-inf: nan}, 'exp': {inf: inf, -inf: 0.0, nan: nan, 100.0: inf, -200.0: 0.0}, 'exp10': {39.0: inf, inf: inf}, 'sinpi': {inf: nan, 3.0: 0.0}, 'sqrt': {inf: inf, -1.0: nan, 0.0: 0.0}}.items():
+            got, = self.evaluate(f'%r0 = call float @air.{name}.f32(float %x0)', [F], [F], [list(pairs)], f'declare float @air.{name}.f32(float)')
+            for g, w in zip(got, pairs.values()):
+                self.assertClose(g, w, 0, name)
+        rows = {(0.0, 0.5): 0.0, (0.0, -1.0): inf, (inf, 0.5): inf, (inf, -0.5): 0.0, (2.0, inf): inf, (0.5, inf): 0.0, (1.0, inf): 1.0, (nan, 0.0): 1.0, (2.0, 1000.0): inf, (2.0, -1000.0): 0.0, (2.0, nan): nan, (10.0, 1e30): inf, (-2.0, 0.5): nan}
+        got, = self.evaluate('%r0 = call float @air.pow.f32(float %x0, float %x1)', [F, F], [F], [list(c) for c in zip(*rows)], 'declare float @air.pow.f32(float, float)')
+        for g, (row, w) in zip(got, rows.items()):
+            self.assertClose(g, w, 0, f'pow{row}')
+        rows = {(1.0, 0.0): inf, (-1.0, 0.0): -inf, (0.0, 0.0): nan, (1.0, inf): 0.0, (inf, 2.0): inf, (3e38, 2.0): single(1.5e38), (1e-37, 1e-37): 1.0}
+        got, = self.evaluate('%r0 = fdiv float %x0, %x1', [F, F], [F], [list(c) for c in zip(*rows)])
+        for g, (row, w) in zip(got, rows.items()):
+            self.assertClose(g, w, 1e-6, f'{row}')
+
     def test_fast_math_chooses_the_number_beside_nan(self):
         self.check({name: CASES[name] for name in ('fmin.f32', 'fmax.f32', 'saturate.f32')}, flags='fast')
 
@@ -256,8 +311,23 @@ after:
 %small = phi i2 [ -1, %start ], [ 0, %one ], [ 1, %minus ]
 %r0 = zext i2 %small to i32""", ['i32'], ['i32', 'i32'], [values])
         self.assertEqual([[{1: 0, 2: 1}.get(v & 3, 3) for v in values], [(~v & 31) >> 2 for v in values]], got)
-        with self.assertRaisesRegex(lab.Refused, 'The instruction add .* widths'):
-            self.evaluate('%a = trunc i32 %x0 to i5\n%b = add i5 %a, 1\n%r0 = zext i5 %b to i32', ['i32'], ['i32'], [[1]])
+        with self.assertRaisesRegex(lab.Refused, 'The instruction bitcast .* widths'):
+            self.evaluate('%a = trunc i32 %x0 to i24\n%b = bitcast i24 %a to <3 x i8>\n%c = extractelement <3 x i8> %b, i32 0\n%r0 = zext i8 %c to i32', ['i32'], ['i32'], [[1]])
+
+    def test_arithmetic_of_other_widths(self):
+        pairs = [(a, b) for a in (0, 1, 7, 100, 0x7fffff, 0x800000, 0xfffffe, 0x123456) for b in (1, 3, 8, 17, 0x7ffffe, 0x800001, 0xffffff)]
+        signed = lambda v: v - (v >> 23 << 24)
+        quotient = lambda a, b: abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+        cases = {'add': lambda a, b: a + b, 'sub': lambda a, b: a - b, 'mul': lambda a, b: a * b, 'udiv': lambda a, b: a // b, 'urem': lambda a, b: a % b,
+                 'sdiv': lambda a, b: quotient(signed(a), signed(b)), 'srem': lambda a, b: signed(a) - quotient(signed(a), signed(b)) * signed(b),
+                 'shl': lambda a, b: a << b % 24, 'ashr': lambda a, b: signed(a) >> b % 24}
+        for name, result in cases.items():
+            with self.subTest(name):
+                amount = '%n = urem i24 %q, 24' if name in ('shl', 'ashr') else '%n = or i24 %q, 0'
+                got = self.evaluate(f'%p = trunc i32 %x0 to i24\n%q = trunc i32 %x1 to i24\n{amount}\n%v = {name} i24 %p, %n\n%r0 = zext i24 %v to i32\n%r1 = sext i24 %v to i32\n%less = icmp slt i24 %v, %q\n%r2 = zext i1 %less to i32',
+                                    ['i32', 'i32'], ['i32'] * 3, list(zip(*pairs)))
+                want = [result(a, b) & 0xffffff for a, b in pairs]
+                self.assertEqual([want, [signed(w) for w in want], [int(signed(w) < signed(b)) for w, (_, b) in zip(want, pairs)]], got)
 
     def test_types_without_a_register(self):
         """Those that LLVM's own passes make of others, each cast from one that there is and back."""
@@ -324,8 +394,8 @@ after:
             'simd_broadcast.s.i32': ('i32', ', i16 2', lambda v, lane: v[2]), 'simd_broadcast_first.s.i32': ('i32', '', lambda v, lane: v[0]),
             'simd_shuffle_xor.s.i32': ('i32', ', i16 1', lambda v, lane: v[lane ^ 1]), 'simd_shuffle_rotate_down.s.i32': ('i32', ', i16 3', lambda v, lane: v[(lane + 3) % len(v)]),
             'simd_shuffle_rotate_up.s.i32': ('i32', ', i16 3', lambda v, lane: v[(lane - 3) % len(v)]),
-            'simd_shuffle_down.s.i32': ('i32', ', i16 1', lambda v, lane: v[lane + 1] if lane + 1 < len(v) else None),
-            'simd_shuffle_up.s.i32': ('i32', ', i16 1', lambda v, lane: v[lane - 1] if lane else None),
+            'simd_shuffle_down.s.i32': ('i32', ', i16 1', lambda v, lane: v[min(lane + 1, len(v) - 1)]),
+            'simd_shuffle_up.s.i32': ('i32', ', i16 1', lambda v, lane: v[max(lane - 1, 0)]),
             'quad_sum.s.i32': ('i32', '', lambda v, lane: sum(v[lane & ~3:(lane & ~3) + 4])), 'quad_broadcast.s.i32': ('i32', ', i16 3', lambda v, lane: v[lane | 3]),
             'quad_shuffle.s.i32': ('i32', ', i16 1', lambda v, lane: v[lane & ~3 | 1]), 'quad_shuffle_xor.s.i32': ('i32', ', i16 2', lambda v, lane: v[lane ^ 2]),
             'quad_shuffle_rotate_down.s.i32': ('i32', ', i16 1', lambda v, lane: v[lane & ~3 | (lane + 1) & 3]),

@@ -28,7 +28,7 @@ import main  # noqa: E402
 import setup_server as setup  # noqa: E402
 import tablet  # noqa: E402
 import test_install as host  # noqa: E402
-from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, parse  # noqa: E402
+from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, parse, shares  # noqa: E402
 from sparse import BLOCK, MAGIC, write as sparse_write  # noqa: E402
 from transport import LocalFastboot, LocalSerial  # noqa: E402
 sys.path.insert(0, str(REPO / 'image'))
@@ -502,13 +502,13 @@ class TabletFlows(unittest.TestCase):
         t.assembly = FakeAssembly(self.dir / (name + '-assembly'), self.fx, t)
         return t
 
-    def installer(self, t, mode, layout=None, region='zh_CN', events=None, run=0, account=None):
+    def installer(self, t, mode, layout=None, region='zh_CN', events=None, run=0, account=None, sizes=None):
         shell = FakeShell(t)
         app = tablet.TabletInstaller(mode, layout=layout, region=region, shell=shell,
                                      fastboot=RecordingFastboot(shell, CFG['disk']),
                                      work=self.dir / f'work-{t.root.name}-{mode}-{run}', events=events,
                                      assembly=t.assembly, board_toml=self.fx.board_toml,
-                                     gop_toml=self.fx.gop_toml, account=account)
+                                     gop_toml=self.fx.gop_toml, account=account, sizes=sizes)
         return app
 
     def run_installer(self, app, change=None):
@@ -523,7 +523,7 @@ class TabletFlows(unittest.TestCase):
     def boot_a(self, t):
         return (t.root / 'dev/disk/by-partlabel/boot_a').read_bytes()
 
-    def check_installed(self, t, layout):
+    def check_installed(self, t, layout, **sizes):
         files = self.esp_files(t)
         for rel in ('EFI/DARWIN/BOOT.BIN', 'EFI/DARWIN/VERSION', 'EFI/UniXNU/UniXNU.efi', main.identity.FILE,
                     'EFI/DARWIN/erhai-sensors.pack', main.MENU, tablet.BACKUP + '/backup.json',
@@ -547,6 +547,7 @@ class TabletFlows(unittest.TestCase):
             self.assertEqual(props[key], value)
         self.assertEqual(t.table, parse(host.captured(t.table)))
         self.assertEqual(main.validate(t.table), 'linux-macos' if 'linux' in layout else 'macos')
+        self.assertLessEqual(sizes.items(), shares(t.table, layout).items())
 
     def host_writes(self, layout):
         """The partitions the host route writes for a fresh installation, in order (test_install's fakes)."""
@@ -821,6 +822,15 @@ class TabletFlows(unittest.TestCase):
                 self.assertIn(f'locale = "{region}"', t.assembly.recipes[-1])
                 self.assertEqual(t.events.count(('table', 'gpt')), table_writes)
 
+    def test_a_stopped_installation_goes_on_with_its_sizes_or_starts_over_with_others(self):
+        for index, (again, table_writes) in enumerate([(dict(android=64), 1), (dict(android=96), 2), (None, 1)]):
+            with self.subTest(sizes=again):
+                t = self.tablet(name=f'sizes-{index}')
+                self.stop_after(self.installer(t, 'install', 'android-macos', sizes=dict(android=64)), 'flash:macos_nvram')
+                self.run_installer(self.installer(t, 'install', 'android-macos', run=1, sizes=again))
+                self.check_installed(t, 'android-macos', **(again or dict(android=64)))
+                self.assertEqual(t.events.count(('table', 'gpt')), table_writes)
+
     def test_another_layout_stopped_before_its_esp_can_still_go_back(self):
         # android-macos and macos have the ESP at the same place: the first installation's state is still read there.
         t = self.tablet()
@@ -889,7 +899,7 @@ class TabletFlows(unittest.TestCase):
         self.assertNotIn('EFI/DARWIN/stale', files)
         self.assertEqual(self.backup(t), backup_before)
         # Android data and Linux are not written, the ESP is not formatted (only the installer's directory is written
-        # before the assembly); boot_a already carries this release's Stage 0 and UEFI.
+        # before the assembly); this release does not change boot_a.
         self.assertEqual(self.tablet_writes(t), ['macos_nvram', MACOS_NAME, 'macos_esp'])
         self.assertEqual(t.events[-2:], [('mark-boot', 'macos_esp'), ('reboot',)])
         self.assertNotIn('format', [e[0] for e in t.events])
@@ -1277,7 +1287,8 @@ class Protocol(unittest.TestCase):
         elif screen == 'layouts':
             self.assertEqual([o['id'] for o in message['options']], list(LAYOUT_SYSTEMS))
             for option in message['options']:
-                self.assertTrue(all(isinstance(n, str) and isinstance(g, int) for n, g in option['parts']))
+                self.assertEqual({name for name, _, _ in option['parts']}, set(LAYOUT_SYSTEMS[option['id']]))
+                self.assertTrue(all(isinstance(gib, int) and least <= gib for _, gib, least in option['parts']))
             self.assertEqual(message['regions'], ['zh_CN', 'zh_TW', 'en_US', 'en_GB', 'ja_JP', 'ko_KR'])
         elif screen == 'wifi':
             self.assertIn(message['error'], self.IDS['error'])
@@ -1306,8 +1317,7 @@ class Protocol(unittest.TestCase):
         if not samples.is_file():
             self.skipTest('the interface is not in this tree')
         for line in samples.read_text().splitlines():
-            if json.loads(line)['screen'] != 'layouts':
-                self.check(line)
+            self.check(line)
 
     def test_a_fresh_installation_message_by_message(self):
         flows = TabletFlows('test_low_battery_without_charger_stops_before_any_write')
@@ -1339,7 +1349,7 @@ class Protocol(unittest.TestCase):
         server.start()
         secret = 'quoted"\\value'
         actions = [dict(action='lang', value='en'), dict(action='mode', value='install'),
-                   dict(action='layout', id='android-linux-macos', region='ja_JP'),
+                   dict(action='layout', id='android-linux-macos', region='ja_JP', sizes=dict(android=100, linux=128)),
                    dict(action='account', user='Bad', password=secret, confirm=secret),
                    dict(action='account', user='local_1', password=secret, confirm='wrong'),
                    dict(action='account', user='local_1', password=secret, confirm=secret), dict(action='wifi_scan'),
@@ -1366,6 +1376,15 @@ class Protocol(unittest.TestCase):
         self.assertEqual([m['reserved'] for m in messages if m['screen'] in ('confirm', 'done')], [['linux']] * 3)
         self.assertEqual(progress[-1]['percent'], 100)
         self.assertEqual({m['mode'] for m in messages if 'mode' in m}, {'install'})
+        self.assertEqual([m['sizes'][1:] for m in messages if m['screen'] == 'confirm'], [[['linux', 128], ['android', 100]]] * 2)
+        self.assertEqual({key: gib for key, gib in shares(t.table, 'android-linux-macos').items() if key != 'macos'},
+                         dict(android=100, linux=128))
+        # Installed again, the same layout starts from the sizes the tablet has.
+        again = setup.Server(lambda line: None, installer=make, installer_options=options, mark=lambda: None)
+        again.start()
+        again.handle(dict(action='mode', value='install'))
+        self.assertEqual({o['id']: o['parts'][0][:2] for o in again.current()['options'] if 'android' in o['id']},
+                         {'android-macos': ['android', 16], 'android-linux-macos': ['android', 100]})
         # The assembly downloads first: the download step shows active, and the share done is the bytes'.
         downloading = [m for m in progress if dict((s['id'], s['state']) for s in m['steps'])['download'] == 'active']
         self.assertTrue(downloading)

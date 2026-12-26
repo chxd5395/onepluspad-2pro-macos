@@ -470,9 +470,8 @@ static void nativeTests()
   // the descriptor does not STOP/CLOSE or change any DMA ownership flags.
   for (uint64_t token : {0x1020304050607080ull, 0x55ull}) {
     Peer p; p.n = 9;
-    uint8_t sample[252], normalized[287];
-    vtwire::put32(sample, 248); memcpy(sample + 4, kAccessUnit + 38, 248);
-    CHECK(vtcontract::normalize(sample, sizeof sample, normalized, sizeof normalized) == sizeof normalized);
+    uint8_t normalized[sizeof kAccessUnit];
+    memcpy(normalized, kAccessUnit, sizeof normalized);
     p.expectedInput.assign(normalized, normalized + sizeof normalized); p.expectedToken = token;
     Layout l; CHECK(l.init()); l.cpu=p.arena.data();SelfTest<Peer> tx(p,l);
     CHECK(tx.nativeInput(0x56351234, normalized, sizeof normalized, token));

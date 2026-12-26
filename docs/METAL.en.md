@@ -3,11 +3,13 @@
 
 [中文](METAL.md)
 
-Everything macOS draws, and everything it computes on the GPU, goes through Metal. The tablet's GPU is a Qualcomm Adreno 830, for which Apple has no driver, so this project supplies that layer. Since 0.15.0 it is TurnipMetal, named after what it does: it implements Metal on Mesa's Turnip. Shaders are compiled from Metal's intermediate code straight to Adreno machine code, and the driver records draws and computations by calling Mesa's Turnip directly. The translation layer that used to sit in between is gone.
+Everything macOS draws, and everything it computes on the GPU, goes through Metal. The tablet's GPU is a Qualcomm Adreno 830, for which Apple has no driver, so this project supplies that layer. Since 0.15.0 it is TurnipMetal, named after what it does: it implements Metal on Mesa's Turnip. Shaders are compiled from Metal's intermediate code straight to Adreno machine code, and the driver records draws and computations by calling Mesa's Turnip directly. The translation layer that used to sit in between is gone. Since 0.17.0 the same code also provides Metal 4, and PyTorch, MLX and llama.cpp run on the GPU.
 
 This page explains why it is designed as it is, how it works, how it differs from the other approaches in the community, and what we measured. For where the code is and how it is built, see [Architecture: graphics](ARCHITECTURE.en.md#graphics) and [Building](BUILD.en.md).
 
 ## Results
+
+### 0.15.0: the rewrite
 
 The same tablet (OPD2413, macOS 27.3), the same scripts, default settings, each desktop scene twice:
 
@@ -25,6 +27,17 @@ The same tablet (OPD2413, macOS 27.3), the same scripts, default settings, each 
 | Changes to Mesa's Turnip | 55 patches, 6,688 lines | 19 patches, 1,654 lines | −75% |
 
 Lines include blank lines and comments. The 0.14.1 column includes metal2vulkan, the translator it depended on; neither column includes Mesa or LLVM.
+
+### 0.17.0: compute and Metal 4
+
+The same tablet, macOS 27.3.1:
+
+| Measure | 0.16.0 | 0.17.0 | Change |
+| --- | ---: | ---: | --- |
+| Qwen3 0.6B in 4 bits with MLX | its shaders do not compile | 75 tokens/s | |
+| 2048×2048 matrix product in single precision with MLX | its shaders do not compile | 286 GFLOPS | |
+| How long a job of 0.16 ms waits while another program computes without a break (median) | 2.0 s | 4.4 ms | −99.8% |
+| Functions of the system's shaders that compile (27,578 in all) | 24,749 | 26,522 | +1,773 |
 
 ## How it came about
 
@@ -76,18 +89,18 @@ flowchart TB
 
 | Module | Responsible only for | Does not know | Size |
 | --- | --- | --- | ---: |
-| Driver `userland/metal/driver/` | Metal's semantics: resources, encoders, read and write conflicts | registers, kernel calls, shader intermediate code | about 7,500 lines |
-| Back end `userland/metal/backend/` | turning what is to be drawn into Adreno commands | Metal's objects | about 1,500 lines |
-| Compiler `userland/metal/compiler/` | translating shaders | devices, processes, caches | about 3,400 lines |
-| Kernel `drivers/soc/gpu/` | Memory, timelines, order, power and frequency | Shaders, render passes | Memory, timelines and order (`Sm8750Gpu/core/`) about 3,200 lines; the rest is the hardware layer |
+| Driver `userland/metal/driver/` | Metal's semantics: resources, encoders, read and write conflicts | registers, kernel calls, shader intermediate code | about 9,400 lines, about 1,100 of them for Metal 4 |
+| Back end `userland/metal/backend/` | turning what is to be drawn into Adreno commands | Metal's objects | about 1,800 lines |
+| Compiler `userland/metal/compiler/` | translating shaders | devices, processes, caches | about 4,200 lines |
+| Kernel `drivers/soc/gpu/` | Memory, timelines, order, power and frequency | Shaders, render passes | Memory, timelines and order (`Sm8750Gpu/core/`) about 2,900 lines; the rest is the hardware layer |
 
-Only three headers lie between the modules, about 400 lines together. Whoever changes a module has one or two headers beside it to read, and no other outside contract.
+Only three headers lie between the modules, about 520 lines together. Whoever changes a module has one or two headers beside it to read, and no other outside contract.
 
 ## Key designs
 
 ### Inheriting the system's base classes
 
-Metal.framework has a set of base classes for GPU drivers (`_MTLDevice`, `_MTLCommandBuffer`, `_MTLRenderPipelineState` and others), from which Apple's own drivers inherit too. With them, the system handles a command buffer's states, completion callbacks, labels, function libraries and function constants, and the driver has about 390 methods to implement instead of more than a thousand.
+Metal.framework has a set of base classes for GPU drivers (`_MTLDevice`, `_MTLCommandBuffer`, `_MTLRenderPipelineState` and others), from which Apple's own drivers inherit too. With them, the system handles a command buffer's states, completion callbacks, labels, function libraries and function constants. Of the protocols' 1,500 or so methods the driver implements about 680 itself, about 140 of them for Metal 4.
 
 The host test `tests/metal/driver_contract.py` checks the built driver one by one against the system's protocols: each required method is either implemented or registered as refused; an optional one may also be left unanswered on purpose, but then has to be listed in the test's `UNANSWERED`. None may be missing, and the argument types have to agree.
 
@@ -99,7 +112,7 @@ When an application creates a pipeline, Metal.framework first looks in the syste
 - a compiler error affects that one compilation and does not take the application with it;
 - there is no compiler in the application's process, so the driver itself is less than half the size and has nothing of it to initialize at launch.
 
-In the plug-in, upstream LLVM reads Metal's intermediate code, AIR, whose function constants the system has already specialized; a layer of about three thousand lines translates it to Mesa's NIR; and Mesa's ir3 compiler generates machine code. Parsing, optimization, the reconstruction of control flow and register allocation are all mature upstream code.
+In the plug-in, upstream LLVM reads Metal's intermediate code, AIR, whose function constants the system has already specialized; a layer of about four thousand lines translates it to Mesa's NIR; and Mesa's ir3 compiler generates machine code. Parsing, optimization, the reconstruction of control flow and register allocation are all mature upstream code.
 
 The compiler's identity is the digest of the built plug-in and `shader_abi.h`, and is part of the cache's identity. When the source, Mesa, its patches or LLVM change, the plug-in changes with them and old machine code is no longer found. There is no version number to maintain by hand, and no way to use the wrong code.
 
@@ -119,6 +132,36 @@ Before deciding whether to write the command stream ourselves as well, we worked
 
 Metal lets applications leave out barriers and has the driver guarantee order. `Hazards.h` (about 200 lines) is the only place in the repository that decides when the GPU has to wait for itself. It records which memory each scope reads and writes, adds a barrier only where two really conflict, waits only for the hardware units that conflict, and never waits twice for the same thing.
 
+### Two Metal interfaces, one recording layer
+
+Shaders and the rules of drawing are the same in Metal 4. Four things are not: resources are given by GPU address, the application states the order, command buffers can be used again, and a compiler object makes pipelines. So Metal 4 is not a second driver here but a second way into the same recording layer:
+
+```text
+encoders and queue of Metal 3 ─┐
+                               ├→ Draws · Dispatches · Transfers → Recording → Submissions → back end
+encoders and queue of Metal 4 ─┘
+```
+
+- The recording layer is five C++ classes. `Draws`, `Dispatches` and `Transfers` record drawing, compute and copies as commands; a `Recording` holds the commands, waits and signals of one command buffer; `Submissions` submits them in order and tells when they are done. None of them knows which interface it is called from: the encoders of both only pass calls on;
+- commands take all memory by GPU address, which is how Metal 4 names it. An argument table is read when a draw needs it, so what an application changes between two draws takes effect;
+- the application's barriers and fences are carried out by the same `Hazards.h`, and wait only for the hardware units concerned;
+- a render pass recorded in parts (suspend and resume) runs as one pass, so what is in tile memory need not be written out and read back;
+- if anything in a commit could not be recorded, none of that commit runs, and the feedback gives the application the error.
+
+### Draws that the GPU writes
+
+A shader may write the commands of an indirect command buffer, and the same pass may then execute them. A command is therefore stored as the hardware packets of one draw. The CPU and shaders write them by the one definition in `shader_abi.h`, and the GPU jumps to them and runs them; nothing translates in between. That makes the buffer ordinary memory: copies, resets and conflicts follow the rules that exist already. Safari's WebGPU uses it for render bundles.
+
+### Compute: right, then fast
+
+- **8×8 matrices.** The matrix products of MLX, PyTorch and Metal Performance Shaders rest on `simdgroup_float8x8`. Each of a simdgroup's 32 threads holds two of the elements, and a product uses the GPU's instruction for exchange between threads, without going through memory. Which thread holds what is not free to choose: the shaders of these frameworks work out row and column from the thread's number, and another layout gives wrong products;
+- **Unrolled loops.** Metal's front end leaves loops marked for the driver to unroll. Once they are, temporary arrays fit in registers. The compiler builds such functions twice and keeps the one that uses less memory;
+- **Precise maths.** Outside fast math, Metal says how many units in the last place each function may be off, and the hardware's own instructions miss that. Division, `sqrt`, `sin`, `exp`, `pow` and others correct the hardware's result, and all of them meet it. Fast math and half precision still use the hardware's instructions.
+
+### Several programs share the GPU
+
+The GPU has four hardware queues. The desktop's compositor has the first and always goes ahead. Each of the other three holds the jobs of one program, and the GPU goes to the program that has used the least time, never more than 4 ms ahead. A program that has just got work interrupts a running computation at once, and that one later continues where it stopped. So the desktop and other applications stay smooth while a model trains in the background, and when the desktop is busy all the time, other programs still have a guaranteed share.
+
 ### Memory and order belong to the kernel
 
 The kernel's interface has twelve methods and three kinds of object: memory, timelines and queues. Two of the methods are for OpenGL's windows only.
@@ -126,7 +169,7 @@ The kernel's interface has twelve methods and three kinds of object: memory, tim
 - A process may free memory at any time; the kernel reclaims it once the GPU is done with it. User space has no deferred freeing and no cache keyed by address, so the structure leaves no room for stale pictures and leaked memory;
 - a submission names the IOSurfaces it uses and whether it reads or writes them. The kernel runs a reader after the writer, across processes too, and the display driver waits for a picture to be finished by the same rule;
 - when a job is done, the kernel writes the progress to a page of memory; each process has a page of its own, mapped read-only. A waiting thread sees it directly, without a system call;
-- when a program hangs the GPU, only its own jobs end. The GPU is back in about 7 ms, and other applications' unfinished jobs are run again. A job whose shader never ends counts as hung only after 10 seconds, and other applications wait until then. A program that hangs the GPU three times, each within a minute of the last, gets no more of it; the compositor is exempt.
+- when a program hangs the GPU, only the unfinished jobs of that queue are skipped. The GPU is back in about 7 ms, and other applications and the program's other queues go on. A computation may take as long as it likes: every second the kernel asks it to make room for others for a moment, and only a job that has not done so within five seconds counts as hung. A program that hangs the GPU three times, each within a minute of the last, gets no more of it; the compositor is exempt.
 
 ### How a picture reaches the screen
 
@@ -138,7 +181,7 @@ On Macs with Apple silicon, macOS's OpenGL and OpenCL are applications of Metal:
 
 The kernel brings the two sides of a window together. The window server's library, in the application's process, says how big the window is; the driver leaves the image it drew under that window; and when the application flushes, the library takes the image to show it. Several OpenGL contexts may draw in one window, and all draw in the same image.
 
-### Fast, and sparing with power
+### A smooth desktop, and sparing with power
 
 - Whether a render pass uses tile memory or writes to memory directly is decided by Turnip from the memory traffic it estimates for each kind of pass, corrected by the number of samples earlier runs really drew; a multisampled attachment that is not stored always uses tile memory;
 - the GPU's clock follows the time each frame really takes. The first frame of an animation starts at a clock that is high enough, and content with a fixed frame rate, such as video, may use its whole refresh interval instead of raising the clock;
@@ -150,13 +193,13 @@ There are roughly three ways in the community to give macOS the use of an Adreno
 
 | | Translation | Own command stream | This project |
 | --- | --- | --- | --- |
-| Examples | this project 0.6–0.14, [UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) | [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) and its Adreno 830 ports | 0.15.0 |
+| Examples | this project 0.6–0.14, [UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) | [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) and its Adreno 830 ports | since 0.15.0 |
 | Shaders | AIR → SPIR-V → NIR | AIR → NIR, with its own parser and optimizer | AIR → NIR, parsed by upstream LLVM |
 | Where they are compiled | the application's process | the application's process | the system's compiler service |
 | Recording | calls into Turnip through a translation layer and a Rust bridge | its own planning layer and PM4 emitter | the driver calls Turnip directly |
 | Command buffers, reflection, cache | its own | its own | the system's |
 | Runtime switches | 38 | about 330 | none |
-| Code in user space | about 54,000 lines | about 179,000 lines | about 12,000 lines |
+| Code in user space | about 54,000 lines | about 179,000 lines | about 14,000 lines |
 
 Snapintosh's [SnapMetal](https://github.com/Snapintosh/SnapMetal) lies between the last two: the way it reads shaders and inherits the system's base classes is closest to this project's, while it writes its own command stream and its kernel part uses Apple's IOGPU framework. It targets the Adreno X2-90 and was not measured on this tablet.
 
@@ -180,18 +223,21 @@ Each route has its strengths. An own command stream uses less CPU when recording
 
 ## Verification
 
-- **Conformance**: 212 cases run on the tablet and cover resources, blending, multisampling, tessellation, indirect commands, argument buffers, events and recovery from faults. Their results are compared with references computed independently from the specification, in `tests/metal/conformance/`;
-- **Shaders**: of the 27,578 vertex, fragment and compute functions in the 186 shader libraries on the system volume of macOS 27.3, 24,749 compile (89.7%); without those that use instructions of newer Apple GPUs or ray tracing it is 98.2%. Every function that is refused says why;
+- **Conformance**: 236 cases run on the tablet and cover resources, blending, multisampling, tessellation, indirect commands, argument buffers, events, Metal 4 and recovery from faults. Their results are compared with references computed independently from the specification, in `tests/metal/conformance/`;
+- **Shaders**: of the 27,578 vertex, fragment and compute functions in the 186 shader libraries on the system volume of macOS 27.3, 26,522 compile (96.2%); without those for ray tracing it is 98.3%. Every function that is refused says why;
+- **Compute frameworks**: MLX's own tests, one by one; 17 operations and a training run of PyTorch, with the same results as on the CPU;
 - **The system's compute libraries**: about 480 operations of MPSGraph, Metal Performance Shaders, Core Image, Vision and Core ML, each compared with a reference on the CPU and with the previous version;
 - **Host tests**: conflicts, the return of memory, the command streams the back end records and the kernel's scheduling each have tests that need no tablet; `tools/pr-check` runs them when a file they cover changes;
 - **The desktop**: scrolling, dragging, Mission Control, video playback, sleep and wake, and ten rounds of long running, checked for frame rates, memory growth, GPU errors and crash reports.
 
 ## Not supported
 
-- Tile shaders, imageblocks beyond programmable blending, function pointers, dynamic libraries, ray tracing and sparse textures. The queries for them answer no, and the system's own components take other paths;
-- Mesh shaders, vertex amplification, rasterization rate maps, GPU counter sampling, and tessellation whose arguments the GPU writes. The GPU families reported are Apple 1–3, Mac 1–2 and Common 1–3 only; the queries for the Metal 3 and Metal 4 families answer no;
-- raster order groups outside the framebuffer;
-- WebGPU in Safari.
+- Ray tracing, mesh shaders, tile shaders, sparse resources, function pointers, dynamic libraries, rasterization rate maps, vertex amplification and GPU counter sampling, and the tensors and texture view pools of Metal 4. The queries for them answer no, and applications and the system's own components take other paths;
+- imageblocks beyond programmable blending, raster order groups outside the framebuffer, and tessellation whose arguments the GPU writes;
+- an `fma()` that rounds once: this GPU rounds a multiplication and its addition separately, also in `a * b + c` of halves, so the last place may differ from an Apple GPU's;
+- draws in an indirect command buffer that are tessellated or set a stride, and compute commands that a shader writes.
+
+The GPU families reported are Apple 1–3, Mac 1–2, Common 1–3 and Metal 4.
 
 ## Sources and thanks
 

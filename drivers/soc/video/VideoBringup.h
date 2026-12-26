@@ -161,7 +161,7 @@ class Bringup {
   unsigned fwLineCount = 0;
   uint32_t watchdogSeen = 0;
   int teardownRc = kOk;
-  int quarantineReason = kOk; // native safety latch; dependencies live until boot reset
+  int failure = kOk;   // level 6: no session until teardown() has turned the core off
   bool firstHfi = false;
   bool residentCollapsed = false;
   session::Result v4;
@@ -484,8 +484,9 @@ class Bringup {
   }
 
   // ----------------------------------------------------------------------------------------------------------------- V3
-  // Domain lifetime: resume a collapsed firmware for PAS shutdown, stop DMA, detach with the c5 dependencies still held,
-  // synchronize, then drop power and free memory. A failure retains DMA (and any available dependencies), never reports unloaded.
+  // Domain lifetime: resume a collapsed firmware for PAS shutdown, stop DMA, detach with the c5 dependencies still held, synchronize, then
+  // drop power. A failure retains DMA (and any available dependencies), never reports unloaded. At level 6 this is also the way out of a
+  // failure, as Linux's iris_sys_error_handler: the memory stays for the next run(), which starts the core from cold.
   template<class F, class T>
   T withSmmuLock(F operation, T busy)
   {
@@ -500,17 +501,6 @@ class Bringup {
 
   int teardown(bool smmuLockHeld = false)
   {
-    // A native firmware/session failure is not an ordinary idle transition.
-    // Do not touch failed hardware again (including diagnostic MMIO), collapse
-    // a NoC with unconfirmed work, or free its DMA on this path.
-    if (opt.level == 6 && (quarantineReason || watchdogSeen || rep.fsr)) {
-      teardownRc = quarantineReason ? quarantineReason : watchdogSeen ? kErrWatchdog : kErrFault;
-      quarantineReason = teardownRc;
-      hw.note("V9c quarantine reason %d watchdog %u fault %08x dma-held %u power-held %u no-cleanup-MMIO 1 reboot-required 1",
-              teardownRc,unsigned(watchdogSeen != 0),rep.fsr,unsigned(dmaHeld),unsigned(pst.on));
-      phase("native-quarantine",teardownRc);
-      return teardownRc;
-    }
     phase("release-begin", kOk);
     int un = kOk, faultRc = kOk, offRc = kOk;
     const bool hadPas = fst.loaded || fst.initDone;
@@ -520,18 +510,12 @@ class Bringup {
       if (!un) un = hw.scmRemoteState(kRemoteStateResume) ? kErrScm : kOk;
       phase("release-resume", un);
     }
-    coreTrace("before-teardown");
-    if (opt.level == 6 && watchdogSeen) {
-      quarantineReason = kErrWatchdog;
-      return teardown(smmuLockHeld);
+    if (opt.level != 6) {
+      coreTrace("before-teardown");
+      queueTrace("before-teardown");
     }
-    if (opt.level != 6) queueTrace("before-teardown");
     sfrTrace("before-teardown");
     if (routed.bank) faultRc = checkFault();
-    if (opt.level == 6 && faultRc) {
-      quarantineReason = faultRc;
-      return teardown(smmuLockHeld); // the guard above logs without further hardware access
-    }
     if (!un && hadPas) {
       if (domainPowerReady()) {
         un = firmware.unload();
@@ -555,11 +539,10 @@ class Bringup {
     if (!un && detached) {
       offRc = off();
       if (!offRc) residentCollapsed = false;
-      if (opt.level == 6 && !offRc && pst.offWarnings) offRc = kErrOffCheck;
       phase("power-off", offRc);
       hw.note("V3 teardown power result %d warnings %u rails %u bus %u controller %u codec %u", offRc, pst.offWarnings,
               unsigned(pst.railsUp), unsigned(pst.busOn), unsigned(pst.ctrlGdsc), unsigned(pst.codecGdsc));
-      if (!offRc && dmaHeld) {
+      if (!offRc && dmaHeld && opt.level != 6) {
         (void)unmapArena(ladder, false);   // the bank is detached and the core off
         hw.dmaFree(dma);
         dmaHeld = false;
@@ -571,6 +554,16 @@ class Bringup {
     hw.note("V3 teardown result %d PAS %d power %d smmu %u dma-held %u watchdog %u samples %u", teardownRc, un, offRc,
             unsigned(detached), unsigned(dmaHeld), unsigned(watchdogSeen != 0), watchdogSamples);
     phase("release-end", teardownRc);
+    if (opt.level == 6) {
+      failure = un ? un : !detached ? int(kErrSmmu) : offRc;
+      if (!failure) {
+        firstHfi = false;
+        watchdogSeen = 0;
+        rep.fsr = 0;
+        rep.error = kOk;
+      }
+      return failure;
+    }
     return teardownRc;
   }
   int v3fail(int stepNo, int rc, bool smmuLockHeld = false)
@@ -586,7 +579,7 @@ class Bringup {
     hw.note("V3 evidence: first-HFI %s version %u teardown pending; error %d step %d", firstHfi ? "passed" : "not passed",
             unsigned(rep.version), rc, stepNo);
     hw.note("V3 version error %d stage %d received %u (see CTRL/RX/SFR evidence)", rc, stepNo, unsigned(rep.version));
-    if (opt.level == 6) quarantineReason = rc;
+    if (opt.level == 6) failure = rc;
     teardown(smmuLockHeld);
     hw.note("V3 outcome first-HFI %s first-error %d stage %d teardown %d dma-held %u", firstHfi ? "PASS" : "FAIL", rc, stepNo,
             teardownRc, unsigned(dmaHeld));
@@ -630,8 +623,8 @@ class Bringup {
     if (!l.arena.cpu) return kOk;
     session::clearArena(tables, l.layout, l.arena.bytes);
     hw.barrier();
-    if (synchronize && !vsmmu::tlbSync(ops, plan.cb())) {
-      quarantineReason = kErrSmmu;
+    if (synchronize && routed.bank && !vsmmu::tlbSync(ops, plan.cb())) {
+      failure = kErrSmmu;
       return kErrSmmu;
     }
     arenaIova.give(l.layout.iovaBase, l.arena.bytes);
@@ -665,7 +658,7 @@ class Bringup {
   }
   int tryExternalBufferHit(Lease &l, const void *md, uint64_t offset, uint32_t bytes, uint32_t *outIova, int *outSlot)
   {
-    if (quarantineReason) return quarantineReason;
+    if (failure) return failure;
     if (!outIova || !outSlot || opt.level != 6 || !firstHfi || !dmaHeld)
       return kErrArgument;
     uint32_t iova = 0;
@@ -683,7 +676,7 @@ class Bringup {
   {
     zerocopy::Slots &extSlots = l.extSlots;
     if (handleOwned) *handleOwned = false;
-    if (quarantineReason) return quarantineReason;
+    if (failure) return failure;
     if (opt.level != 6 || !firstHfi || !dmaHeld || !domainPowerReady() ||
         !md || !bytes || (bytes & 4095u) || !pages || !pageCount ||
         uint64_t(pageCount) * 4096ull != bytes || !outIova || !outSlot)
@@ -701,7 +694,7 @@ class Bringup {
       hw.barrier();
       if (!vsmmu::tlbSync(ops, plan.cb())) {
         ++extSlots.tlbFailures;
-        quarantineReason = kErrSmmu;
+        failure = kErrSmmu;
         return kErrSmmu;
       }
       extSlots.clearSlot(unsigned(res.slot));
@@ -724,11 +717,11 @@ class Bringup {
       if (vsmmu::walk(tables, slotIova + 4096u * i) != pages[i]) walkOk = false;
     hw.barrier();
     if (!mappedOk || !walkOk || !vsmmu::tlbSync(ops, plan.cb())) {
-      // PTEs were written before map/walk/TLB sync failed; keep descriptor pinned under quarantine.
+      // PTEs were written before map/walk/TLB sync failed; the descriptor stays pinned until the core is off.
       if (mappedOk && walkOk) ++extSlots.tlbFailures;
       extSlots.commit(unsigned(res.slot), md, offset, bytes, mappedCount, handle);
       if (handleOwned) *handleOwned = true;
-      quarantineReason = kErrSmmu;
+      failure = kErrSmmu;
       return kErrSmmu;
     }
     extSlots.commit(unsigned(res.slot), md, offset, bytes, pageCount, handle);
@@ -751,7 +744,7 @@ class Bringup {
     hw.barrier();
     if (domainPowerReady() && !vsmmu::tlbSync(ops, plan.cb())) {
       ++extSlots.tlbFailures;
-      quarantineReason = kErrSmmu;
+      failure = kErrSmmu;
       return kErrSmmu;
     }
     extSlots.clearSlot(unsigned(slot));
@@ -766,9 +759,9 @@ class Bringup {
     zerocopy::Slots &extSlots = l.extSlots;
     const unsigned active = extSlots.activeCount();
     if (!active) return kOk;
-    if (quarantineReason && pst.on) {
+    if (failure && pst.on) {
       extSlots.leaked += active;
-      return quarantineReason;
+      return failure;
     }
     if (!firmwareQuiesced && extSlots.anyInFlight()) return kErrArgument;
     if (firmwareQuiesced) extSlots.markAllIdle();
@@ -780,7 +773,7 @@ class Bringup {
     if (domainPowerReady() && !vsmmu::tlbSync(ops, plan.cb())) {
       ++extSlots.tlbFailures;
       extSlots.leaked += active;
-      quarantineReason = kErrSmmu;
+      failure = kErrSmmu;
       return kErrSmmu;
     }
     for (unsigned i = 0; i < extSlots.window.count && i < zerocopy::kMaxSlots; ++i) {
@@ -839,7 +832,7 @@ class Bringup {
   }
   int setOpp(unsigned opp)
   {
-    if (quarantineReason) return quarantineReason;
+    if (failure) return failure;
     if (!domainPowerReady()) return kErrArgument;
     return power.setOpp(opp);
   }
@@ -1168,7 +1161,7 @@ class Bringup {
   template <class ReleaseFn>
   int suspendResident(ReleaseFn &&releaseHandle)
   {
-    if (opt.level != 6 || !firstHfi || !fst.loaded || residentCollapsed || quarantineReason) return kOk;
+    if (opt.level != 6 || !firstHfi || !fst.loaded || residentCollapsed || failure) return kOk;
     // Never unmap L1[1] or power off VPU while firmware still holds an external buffer.
     for (Lease *l : leases)
       if (l && l->extSlots.anyInFlight()) return kErrPc;
@@ -1182,17 +1175,17 @@ class Bringup {
     }
     // Busy (!WFI / !IDLE -> kErrPc) before SET_REMOTE_STATE/off leaves power untouched (Linux -EAGAIN).
     if (rc == kErrPc) return rc;
-    quarantineReason = rc;
+    failure = rc;
     return rc;
   }
   int suspendResident() { return suspendResident([](void *) {}); }
   int resumeResident()
   {
     if (!residentCollapsed) return kOk;
-    if (quarantineReason) return quarantineReason;
+    if (failure) return failure;
     for (const Lease *l : leases)
       if (l && l->extSlots.activeCount()) {
-        quarantineReason = kErrSmmu;
+        failure = kErrSmmu;
         return kErrSmmu;
       }
     const int rc = resume(false);
@@ -1200,13 +1193,13 @@ class Bringup {
       // Invalidate context-bank TLB on wake so no stale L1[1] mappings survive power collapse.
       hw.barrier();
       if (!vsmmu::tlbSync(ops, plan.cb())) {
-        quarantineReason = kErrSmmu;
+        failure = kErrSmmu;
         return kErrSmmu;
       }
       residentCollapsed = false;
       return retune();
     }
-    quarantineReason = rc;
+    failure = rc;
     return rc;
   }
   void waitIdle()

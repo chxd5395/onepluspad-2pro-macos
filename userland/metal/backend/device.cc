@@ -42,7 +42,7 @@ static bool makeLayout(Device *d) {
     VkDescriptorSetLayout set;
     if (vkCreateDescriptorSetLayout(d->handle, &setInfo, nullptr, &set) != VK_SUCCESS)
         return false;
-    const VkPushConstantRange constants = {VK_SHADER_STAGE_ALL, 0, shader::pushConstantBytes};
+    const VkPushConstantRange constants = {VK_SHADER_STAGE_ALL, 0, shader::mostPushConstantBytes};
     const VkPipelineLayoutCreateInfo info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &set,
                                              .pushConstantRangeCount = 1, .pPushConstantRanges = &constants};
     const bool made = vkCreatePipelineLayout(d->handle, &info, nullptr, &d->layout) == VK_SUCCESS;
@@ -79,6 +79,12 @@ uint64_t hostTime(const Device *, uint64_t timestamp) {
     mach_timebase_info_data_t host;
     mach_timebase_info(&host);
     return kernel::page()->clock_zero + GpuTicksToNs(timestamp) * host.denom / host.numer;
+}
+
+uint64_t gpuTime(const Device *, uint64_t hostTime) {
+    mach_timebase_info_data_t host;
+    mach_timebase_info(&host);
+    return GpuNsToTicks((hostTime - kernel::page()->clock_zero) * host.numer / host.denom);
 }
 
 bool lost(const Device *) { return kernel::lost(); }

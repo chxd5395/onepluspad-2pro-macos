@@ -47,11 +47,22 @@ void aLackOfMemoryPasses() {
     expect("and from then on", maker.find(1, std::nullopt) == &one && maker.made == 3);
 }
 
+void twoMakeOneAtOnce() {
+    Maker maker;
+    Pipeline first, second;
+    const auto late = maker.variants.find(1, [&]() -> std::optional<const Pipeline *> {
+        maker.find(1, &first);
+        return &second;
+    });
+    expect("the one that was there first", late == &first && maker.find(1, &second) == &first);
+}
+
 }  // namespace
 
 int main() {
     eachSetIsMadeOnce();
     aRefusalStays();
     aLackOfMemoryPasses();
+    twoMakeOneAtOnce();
     return failures != 0;
 }

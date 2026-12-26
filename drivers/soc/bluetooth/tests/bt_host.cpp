@@ -254,7 +254,7 @@ static void testH4()
   const uint8_t b[] = {0x01, 0x03, 0x0c};
   const uint8_t c[] = {0x00, 0xfe, 0x77, 0x02, 0x2a, 0x20, 0x02, 0x00, 0xaa, 0xbb, 0x04, 0xff, 0x00, 0xfd};
   dec.feed(a, sizeof a, sinkFor(seen));
-  CHECK(seen.packets.empty() && !dec.idle());
+  CHECK(seen.packets.empty() && !dec.idle() && !dec.lost());
   dec.feed(b, sizeof b, sinkFor(seen));
   dec.feed(c, sizeof c, sinkFor(seen));
   CHECK(seen.packets.size() == 3 && dec.idle());
@@ -264,14 +264,18 @@ static void testH4()
   CHECK(seen.packets[1].first == kH4Acl && seen.packets[1].second.size() == 6);
   CHECK(seen.packets[2].first == kH4Event && seen.packets[2].second.size() == 2);
   CHECK(seen.ibs.size() == 2 && seen.ibs[0] == kIbsSleepInd && seen.ibs[1] == kIbsWakeInd);
-  CHECK(dec.stats().resyncs == 1 && dec.stats().packets == 3 && dec.stats().ibs == 2);
+  CHECK(dec.stats().resyncs == 1 && dec.stats().packets == 3 && dec.stats().ibs == 2 && dec.lost());
+  dec.reset();
   // An ACL packet longer than the buffer is skipped whole; the next packet decodes.
   std::vector<uint8_t> big = {0x02, 0x01, 0x00, 0x00, 0x0c};   // 3072 bytes (> kMax)
   big.resize(big.size() + 3072, 0x55);
   big.insert(big.end(), {0x04, 0x10, 0x01, 0x42});
   seen = {};
   dec.feed(big.data(), big.size(), sinkFor(seen));
-  CHECK(dec.stats().oversized == 1 && seen.packets.size() == 1 && seen.packets[0].second[0] == kEvHardwareError);
+  CHECK(dec.stats().oversized == 1 && dec.lost() && seen.packets.size() == 1 && seen.packets[0].second[0] == kEvHardwareError);
+  CHECK(controllerFailed(seen.packets[0].second.data(), 3) && !controllerFailed(seen.packets[0].second.data() + 1, 2));
+  const uint8_t crash[] = {0xff, 0x04, 0x01, 0x09, 0xab, 0x7f}, version[] = {0xff, 0x04, 0x00, 0x08, 0x00, 0x00};
+  CHECK(controllerFailed(crash, sizeof crash) && !controllerFailed(version, sizeof version));
   CommandStatus cs;
   const uint8_t st[6] = {0x0f, 0x04, 0x0c, 0x01, 0x48, 0xfc};
   CHECK(parseCommandStatus(st, 6, cs) && cs.status == 0x0c && cs.opcode == 0xfc48);

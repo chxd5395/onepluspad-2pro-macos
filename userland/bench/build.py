@@ -52,7 +52,7 @@ sources=sorted({source for used in programs.values() for source in used})
 with ThreadPoolExecutor(int(os.environ.get('JOBS','4'))) as pool:
     objects=dict(zip(sources,pool.map(compile_metal,sources)))
 for name,used in programs.items():
-    link(name,[objects[source] for source in used],*(v for f in ('CoreVideo','Foundation','IOKit','IOSurface','Metal') for v in ('-framework',f)),
+    link(name,[objects[source] for source in used],*(v for f in ('CoreVideo','Foundation','IOKit','IOSurface','Metal','QuartzCore') for v in ('-framework',f)),
          '-lobjc','-lc++',oldest='26.0')
 # Reuse the project's CodeDirectory reader; one line per macOS binary for trust_bundle.
 import runpy

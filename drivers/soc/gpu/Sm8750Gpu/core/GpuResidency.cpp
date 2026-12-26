@@ -11,12 +11,19 @@ constexpr uint64_t pageUp(uint64_t bytes) {return (bytes+GpuPageSize-1)&~uint64_
 
 /* ---- buffers */
 
+/* Not its surfaces: any program can make those. */
+uint64_t GpuDevice::keptLocked() const
+{
+    uint64_t has=0;
+    for(const GpuConnection *c=connections_;c;c=c->next)if(c->render_server)has+=c->bytes;
+    return has<config_.render_reserve?config_.render_reserve-has:0;
+}
 IOReturn GpuDevice::charge(uint64_t bytes,bool render_server)
 {
     for(bool swept=false;;swept=true) {
         {
             GpuHeld held(lock_);
-            if(wired_+bytes+keptFrom(render_server)<=config_.info.budget_bytes) {wired_+=bytes;return kIOReturnSuccess;}
+            if(wired_+bytes+(render_server?0:keptLocked())<=config_.info.budget_bytes) {wired_+=bytes;return kIOReturnSuccess;}
         }
         if(swept)return kIOReturnNoResources;
         sweep();                                       /* what was closed a moment ago may be all that is missing */
@@ -337,5 +344,21 @@ void GpuDevice::sweepCall(void *self,void *)
 {
     auto *device=static_cast<GpuDevice *>(self);
     if(device->scheduler_.complete())device->retired();
+    device->probe();
     device->sweep();
+}
+void GpuDevice::probe()
+{
+    const uint32_t tick=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+    if(tick==probed_)return;
+    probed_=tick;
+    const GpuServices &services=config_.services;
+    if(!scheduler_.running() || services.acquire(services.context))return;
+    bool well;
+    {
+        GpuHeld held(lock_);
+        well=scheduler_.tick();
+    }
+    services.release(services.context);
+    if(!well)services.ring_failed(services.context);
 }

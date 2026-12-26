@@ -439,43 +439,41 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 
 - (VkBufferImageCopy)wholeCopy {
     return {
-        .bufferOffset = _bufferOffset,
         .bufferRowLength = uint32_t(_bytesPerRow / _texelBytes),
         .imageSubresource = [self layersOfLevel:0 slice:0 count:1],
         .imageExtent = {uint32_t(_shape.width), uint32_t(_shape.height), 1},
     };
 }
 
-- (void)convert:(adreno::Conversion)conversion in:(VkCommandBuffer)commands after:(Hazards &)hazards __attribute__((objc_direct)) {
+- (void)convert:(adreno::Conversion)conversion in:(Recording &)recording __attribute__((objc_direct)) {
     const bool decodes = conversion == adreno::Conversion::Decode;
-    hazards.beginScope();
-    hazards.access(decodes ? _source->_memory : _memory, bit(UnitCompute), 0);
-    hazards.access(decodes ? _memory : _source->_memory, 0, bit(UnitCompute));
-    record(commands, hazards.take());
-    adreno::convert(_device->_gpu, commands, conversion, _codedRows->_address, uint32_t(_shape.width), uint32_t(_shape.height));
+    recording.hazards.beginScope();
+    recording.hazards.access(decodes ? _source->_memory : _memory, bit(UnitCompute), 0);
+    recording.hazards.access(decodes ? _memory : _source->_memory, 0, bit(UnitCompute));
+    recording.recordBarrier();
+    recording.conversions++;
+    adreno::convert(_device->_gpu, recording.commands(), conversion, _codedRows->_address, uint32_t(_shape.width), uint32_t(_shape.height));
 }
 
-- (void)refreshIn:(VkCommandBuffer)commands after:(Hazards &)hazards {
-    [_second refreshIn:commands after:hazards];
+- (void)refreshIn:(Recording &)recording {
+    if (_second) [_second refreshIn:recording];
     if (!_source) return;
-    if (_codedRows) return [self convert:adreno::Conversion::Decode in:commands after:hazards];
-    hazards.beginScope();
-    hazards.access(_source->_memory, bit(UnitTransfer), 0);
-    hazards.access(_memory, 0, bit(UnitTransfer));
-    record(commands, hazards.take());
-    const VkBufferImageCopy whole = self.wholeCopy;
-    vkCmdCopyBufferToImage(commands, _source->_buffer, _image, VK_IMAGE_LAYOUT_GENERAL, 1, &whole);
+    if (_codedRows) return [self convert:adreno::Conversion::Decode in:recording];
+    recording.hazards.beginScope();
+    recording.hazards.access(_source->_memory, bit(UnitTransfer), 0);
+    recording.hazards.access(_memory, 0, bit(UnitTransfer));
+    recording.recordBarrier();
+    adreno::copy(recording.commands(), _source->_address + _bufferOffset, _image, self.wholeCopy);
 }
 
-- (void)writeBackIn:(VkCommandBuffer)commands after:(Hazards &)hazards {
+- (void)writeBackIn:(Recording &)recording {
     if (!_source) return;
-    if (_codedRows) return [self convert:adreno::Conversion::Encode in:commands after:hazards];
-    hazards.beginScope();
-    hazards.access(_memory, bit(UnitTransfer), 0);
-    hazards.access(_source->_memory, 0, bit(UnitTransfer));
-    record(commands, hazards.take());
-    const VkBufferImageCopy whole = self.wholeCopy;
-    vkCmdCopyImageToBuffer(commands, _image, VK_IMAGE_LAYOUT_GENERAL, _source->_buffer, 1, &whole);
+    if (_codedRows) return [self convert:adreno::Conversion::Encode in:recording];
+    recording.hazards.beginScope();
+    recording.hazards.access(_memory, bit(UnitTransfer), 0);
+    recording.hazards.access(_source->_memory, 0, bit(UnitTransfer));
+    recording.recordBarrier();
+    adreno::copy(recording.commands(), _image, _source->_address + _bufferOffset, self.wholeCopy);
 }
 
 // ---- showing it to shaders and render passes
@@ -499,12 +497,12 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     return view;
 }
 
-// Puts the texture in the heap, if a shader may use it.
+// Puts the texture in the heap. Shaders sample textures which were made without MTLTextureUsageShaderRead as well: the usage tells
+// Metal what to optimize for, and Vulkan drivers over it depend on that.
 - (bool)describe {
     const format::Coded *coded = format::coded(_shape.pixelFormat);
     if (coded && coded->format == _format && !_codes) _codes = std::make_unique<shader::TextureCodes>(format::decoding(*coded, {}, false));
-    const MTLTextureUsage forShaders = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    if (self.storageMode == MTLStorageModeMemoryless || !may(_shape.usage, forShaders)) return true;
+    if (self.storageMode == MTLStorageModeMemoryless) return true;
     VkImageSubresourceRange range = {
         _aspects, uint32_t(_firstLevel), uint32_t(_shape.levels), uint32_t(_firstSlice), uint32_t(_shape.slices()),
     };
@@ -728,11 +726,10 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 - (BOOL)isDrawable { return self.iosurface != nil; }
 - (BOOL)isFramebufferOnly { return _shape.usage == MTLTextureUsageRenderTarget; }
 
-- (MTLResourceID)gpuResourceID {
-    if (_codes) logRefusal([NSString stringWithFormat:@"pixel format %lu in an argument buffer", _shape.pixelFormat]);
-    return {_slot};
-}
+- (MTLResourceID)gpuResourceID { return _codes || _copied ? [_device resourceIDOfSpecial:self] : MTLResourceID{_slot}; }
 - (NSUInteger)gpuHandle { return self.gpuResourceID._impl; }
+// MetalSerializer and MetalTools send this without asking; IOGPUMetalTexture and MTLIOAccelTexture return self.
+- (uint64_t)uniqueIdentifier { return uintptr_t((__bridge void *)self); }
 - (uint32_t)swizzleKey {
     return uint32_t(_shape.swizzle.red) | _shape.swizzle.green << 8 | _shape.swizzle.blue << 16 | uint32_t(_shape.swizzle.alpha) << 24;
 }

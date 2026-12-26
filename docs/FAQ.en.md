@@ -44,7 +44,7 @@ The Release's prebuilt archives contain no Apple files and were never linked wit
 
 Yes. Installation happens on the tablet: the computer runs `fastboot boot installer.img` once, with Google's platform-tools on Windows, macOS or Linux, and the tablet downloads, assembles and writes by itself; see [Installation](INSTALL.en.md#installation). The tablet needs Wi‑Fi with internet access.
 
-Only the computer route (custom partition sizes, changing the macOS version while keeping the data, building from source) needs x86_64 Linux; see [Building](BUILD.en.md).
+Only the computer route (preset files, building from source) needs x86_64 Linux; see [Building](BUILD.en.md).
 
 ## What if the tablet cannot reach GitHub or downloads slowly
 
@@ -110,6 +110,8 @@ Known limitations:
 
 - The system does not update data in the background during sleep (Power Nap on a Mac): the tablet wakes only when you press the power key, open the keyboard cover or plug in a charger, or at a time scheduled by an app or `pmset`.
 - An external display runs at up to 4K at 60 Hz, not 4K at 120 Hz. The tablet has a single USB-C port: a display, peripherals and charging at once take a powered dock.
+- When you connect from the tablet to another Mac with Screen Sharing, choose Standard: High Performance uses 4:4:4 video, this chip decodes 4:2:0 only, and the picture stays black.
+- Applications that ask for low-latency rate control cannot create an H.264 encoder, so their screen sharing shows no picture: macOS offers this to Apple's own encoders only.
 - The 8 GB RAM version is not supported.
 - On multi-boot layouts without Ubuntu, the boot menu's default system and countdown cannot be changed after installation; see [Boot menu](INSTALL.en.md#boot-menu).
 - Apps cannot create `SecureEnclave` keys that ask for the password or biometrics at every use; creating one fails with an error. Keys without such a condition can be created and are protected by software, see [security](../SECURITY.en.md).
@@ -125,6 +127,12 @@ sudo defaults write /Library/Preferences/com.apple.Sharing PINPairingAirDrop -bo
 ```
 
 Handoff, Universal Clipboard and iMessage still do not work: they accept only devices in the account's list, and no setting on the tablet changes that.
+
+## Can I run PyTorch and language models on the GPU?
+
+Yes. PyTorch from `pip` (with the device `mps`), MLX and the Metal build of llama.cpp train and run models on this GPU as they are. The desktop and other applications stay smooth while they compute.
+
+A model has to fit in the memory the GPU may use, about 8.2 GiB on a tablet with 16 GB. With very small ones the CPU can be faster: Qwen3 0.6B in 4 bits makes about 75 tokens a second on the GPU with MLX; with llama.cpp it makes about 150 on four CPU threads and about 33 on the GPU.
 
 ## Which settings differ from native macOS
 

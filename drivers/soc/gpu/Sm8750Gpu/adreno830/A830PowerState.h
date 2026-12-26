@@ -137,7 +137,7 @@ enum A830FaultCause : uint8_t {
     A830FaultNone,
     A830FaultHang,          /* RBBM_INT_0_STATUS HANG_DETECT (bit 23) */
     A830FaultCpHwError,     /* RBBM_INT_0_STATUS CP_HW_ERROR (bit 9) */
-    A830FaultWatchdog,      /* software watchdog: 2 s without progress with work in flight */
+    A830FaultWatchdog,      /* the CP stands still with work in flight, or does not make room for another ring */
     A830FaultGmu,           /* GMU2HOST CM3 fault (bit 15), NMI, F2H error */
     A830FaultGmuWatchdog,   /* GMU AO WDOG_BITE (bit 0) */
     A830FaultWptrFence,     /* WPTR fenced write dropped 200 times (4.13.2) */

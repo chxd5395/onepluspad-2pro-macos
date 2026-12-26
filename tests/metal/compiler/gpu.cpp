@@ -156,11 +156,39 @@ bool widenOutput(nir_builder *b, nir_intrinsic_instr *store, void *) {
     return true;
 }
 
-nir_shader *loadOne(const void *bytes, size_t size) {
+// The driver's waves are shorter than Metal's simdgroups of 32. For those, what threads exchange goes through threadgroup memory from BASE
+// on, between barriers. That does where every thread runs: in matrices, which exchange within quads and at constant distances, and in reductions.
+bool exchangeInMemory(nir_builder *b, nir_intrinsic_instr *op, void *base) {
+    b->cursor = nir_before_instr(&op->instr);
+    nir_def *thread = nir_load_local_invocation_index(b), *other;
+    switch (op->intrinsic) {
+    case nir_intrinsic_load_subgroup_invocation: return nir_def_replace(&op->def, nir_iand_imm(b, thread, 31)), true;
+    case nir_intrinsic_load_subgroup_size: return nir_def_replace(&op->def, nir_imm_int(b, 32)), true;
+    case nir_intrinsic_quad_swap_horizontal: other = nir_ixor(b, thread, nir_imm_int(b, 1)); break;
+    case nir_intrinsic_shuffle_xor: other = nir_ixor(b, thread, op->src[1].ssa); break;
+    case nir_intrinsic_shuffle_down: other = nir_iand_imm(b, nir_iadd(b, thread, op->src[1].ssa), 31); break;
+    case nir_intrinsic_shuffle_up: other = nir_iand_imm(b, nir_isub(b, thread, op->src[1].ssa), 31); break;
+    default: return false;
+    }
+    if (op->intrinsic == nir_intrinsic_shuffle_down || op->intrinsic == nir_intrinsic_shuffle_up) other = nir_ior(b, nir_iand_imm(b, thread, ~31ull), other);
+    auto place = [&](nir_def *n) { return nir_iadd_imm(b, nir_ishl_imm(b, n, 4), *static_cast<unsigned *>(base)); };
+    auto wait = [&] { nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared); };
+    nir_store_shared(b, op->src[0].ssa, place(thread), .align_mul = 16);
+    wait();
+    nir_def *received = nir_load_shared(b, op->def.num_components, op->def.bit_size, place(other), .align_mul = 16);
+    wait();
+    nir_def_replace(&op->def, received);
+    return true;
+}
+
+nir_shader *loadOne(const void *bytes, size_t size, unsigned simdgroup) {
     static const nir_shader_compiler_options options{};
     blob_reader reader;
     blob_reader_init(&reader, bytes, size);
     nir_shader *nir = nir_deserialize(nullptr, &options, &reader);
+    // Turnip's arithmetic on addresses.
+    nir_convert_address_format(nir, nir_var_mem_global, nir_address_format_64bit_global, nir_address_format_64bit_global_32bit_offset);
+    nir_lower_explicit_io(nir, nir_var_mem_global, nir_address_format_64bit_global_32bit_offset);
     Heap heap;
     nir_shader_instructions_pass(nir, useSets, nir_metadata_control_flow, &heap);
     nir_shader_alu_pass(nir, useCommonOperations, nir_metadata_control_flow, nullptr);
@@ -169,19 +197,18 @@ nir_shader *loadOne(const void *bytes, size_t size) {
         if (glsl_type_is_image(v->type)) v->data.descriptor_set = 1, v->data.binding = v->data.index;      // an attachment
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     nir_validate_shader(nir, "after the heap became descriptor sets");
-    compiler::splitWaves(nir, wave, 4);                // as the GPU's are, into simdgroups that fit
-    nir->options = nullptr;                            // the driver sets its own
+    if (simdgroup <= wave) compiler::splitWaves(nir, wave, simdgroup);         // as the GPU's are
     return nir;
 }
 
 // The stages translate() wrote, each behind its size.
-std::vector<nir_shader *> load(const void *bytes, size_t size) {
+std::vector<nir_shader *> load(const void *bytes, size_t size, unsigned simdgroup = 4) {
     std::vector<nir_shader *> stages;
     auto *at = static_cast<const uint8_t *>(bytes), *end = at + size;
     for (uint64_t length; at < end; at += length) {
         memcpy(&length, at, sizeof length);
         at += sizeof length;
-        stages.push_back(loadOne(at, length));
+        stages.push_back(loadOne(at, length, simdgroup));
     }
     return stages;
 }
@@ -221,16 +248,17 @@ void describe(uint32_t set, uint32_t binding, uint32_t element, VkDescriptorType
 }
 
 VkPipelineShaderStageCreateInfo stageInfo(nir_shader *nir, VkShaderStageFlagBits stage, VkPipelineShaderStageNirCreateInfoMESA *chain) {
+    nir->options = nullptr;                            // the driver sets its own
     *chain = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA, .nir = nir};
     return {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = chain, .stage = stage, .pName = "main"};
 }
 
-void begin(VkPipelineBindPoint point, VkPipeline pipeline, const uint64_t records[2]) {
+void begin(VkPipelineBindPoint point, VkPipeline pipeline, const uint64_t constants[6]) {
     VkCommandBufferBeginInfo info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(BeginCommandBuffer(commands, &info));
     vk.CmdBindPipeline(commands, point, pipeline);
     vk.CmdBindDescriptorSets(commands, point, layout, 0, 2, sets, 0, nullptr);
-    vk.CmdPushConstants(commands, layout, VK_SHADER_STAGE_ALL, 0, shader::pushConstantBytes, records);
+    vk.CmdPushConstants(commands, layout, VK_SHADER_STAGE_ALL, 0, shader::mostPushConstantBytes, constants);
 }
 
 void finish() {
@@ -294,7 +322,7 @@ EXPORT void gpu_open() {
     for (uint32_t i = 0; i < attachments; ++i) bindings.push_back({i, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
     li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = attachments, .pBindings = bindings.data()};
     CHECK(CreateDescriptorSetLayout(device, &li, nullptr, &setLayouts[1]));
-    VkPushConstantRange range{VK_SHADER_STAGE_ALL, 0, shader::pushConstantBytes};
+    VkPushConstantRange range{VK_SHADER_STAGE_ALL, 0, shader::mostPushConstantBytes};
     VkPipelineLayoutCreateInfo pli{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = setLayouts, .pushConstantRangeCount = 1, .pPushConstantRanges = &range};
     CHECK(CreatePipelineLayout(device, &pli, nullptr, &layout));
     VkDescriptorPool pool;
@@ -385,18 +413,23 @@ EXPORT void gpu_sampler(uint32_t slot, const shader::SamplerState *s) {
     describe(0, Sampler, slot, kinds[Sampler], &image);
 }
 
-EXPORT void gpu_dispatch(const void *nir, size_t size, uint64_t record, const uint32_t threads[3], const uint32_t groups[3], uint32_t threadgroupBytes) {
-    nir_shader *s = load(nir, size).at(0);
+EXPORT void gpu_dispatch(const void *nir, size_t size, uint64_t record, const uint32_t threads[3], const uint32_t groups[3], uint32_t threadgroupBytes, uint32_t simdgroup) {
+    nir_shader *s = load(nir, size, simdgroup).at(0);
     if (s->info.workgroup_size_variable)
         for (int i = 0; i < 3; ++i) s->info.workgroup_size[i] = threads[i];
     s->info.workgroup_size_variable = false;
     s->info.shared_size = std::max(s->info.shared_size, threadgroupBytes);
+    if (simdgroup > wave) {
+        unsigned base = align(s->info.shared_size, 16);
+        s->info.shared_size = base + 16 * s->info.workgroup_size[0] * s->info.workgroup_size[1] * s->info.workgroup_size[2];
+        nir_shader_intrinsics_pass(s, exchangeInMemory, nir_metadata_control_flow, &base);
+    }
     VkPipelineShaderStageNirCreateInfoMESA chain;
     VkComputePipelineCreateInfo info{.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = stageInfo(s, VK_SHADER_STAGE_COMPUTE_BIT, &chain), .layout = layout};
     VkPipeline pipeline;
     CHECK(CreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline));
-    const uint64_t records[2] = {record, 0};
-    begin(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline, records);
+    const uint64_t constants[6] = {record};
+    begin(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline, constants);
     vk.CmdDispatch(commands, groups[0], groups[1], groups[2]);
     finish();
     vk.DestroyPipeline(device, pipeline, nullptr);
@@ -405,7 +438,7 @@ EXPORT void gpu_dispatch(const void *nir, size_t size, uint64_t record, const ui
 
 // What a draw needs beyond its shaders. Attachments keep what they hold; attribute n is read at offsets[n] of each vertex's data.
 struct Draw {
-    uint64_t records[2];                               // vertex, fragment
+    uint64_t constants[6];                             // the push constants
     uint32_t vertices, instances, topology;            // VkPrimitiveTopology
     uint32_t width, height, layers, samples;
     int32_t colours[attachments], depth;               // texture slots, or -1
@@ -464,7 +497,7 @@ EXPORT void gpu_draw(const void *vertex, size_t vertexSize, const void *fragment
     void *mapped;
     VkBuffer vertices = d->vertexBytes ? bufferOf(d->vertexData, d->vertexBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &mapped) : VK_NULL_HANDLE;
     VkBuffer indices = d->indices ? bufferOf(d->indices, d->vertices * sizeof *d->indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &mapped) : VK_NULL_HANDLE;
-    begin(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, d->records);
+    begin(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, d->constants);
     VkRenderingAttachmentInfo depth{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
     if (d->depth >= 0) depth.imageView = textures.at(d->depth).view;
     VkRenderingInfo pass{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {d->width, d->height}}, .layerCount = d->layers, .colorAttachmentCount = attachments, .pColorAttachments = colours.data(),

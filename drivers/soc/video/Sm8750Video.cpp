@@ -918,7 +918,7 @@ void irisIrqDisable(const Bringup<KernelHw> &core)
     armcpu_spi_set_enabled(kIrisIntid, false);
     dsb();
   }
-  if (q.maskVa && core.power.controllerReadable() && !core.watchdogSeen && !core.quarantineReason) {
+  if (q.maskVa && core.power.controllerReadable() && !core.watchdogSeen && !core.failure) {
     wr32(q.maskVa, rd32(q.maskVa) | kWrapperIntrA2hCpu | kWrapperIntrA2hWd);
     dsb();
   }
@@ -937,6 +937,7 @@ struct NativeOwner {
   int error = 0;
   uint64_t openedUs = 0;   // prepare()'s entry: the close line reports the session's duration from it
   bool prepared = false, attempted = false, residentCleanReject = false;
+  bool gone = false;   // the core went off beneath the session
   NativeOwner() : tx(gBringup, lease.layout) {}
 };
 struct NativeEncOwner {
@@ -944,6 +945,7 @@ struct NativeEncOwner {
   session::EncSession<Bringup<KernelHw>> tx;
   int error = 0;
   bool prepared = false, attempted = false, residentCleanReject = false;
+  bool gone = false;   // the core went off beneath the session
   NativeEncOwner() : tx(gBringup, lease.layout) {}
 };
 IOLock *gCoreLock;
@@ -1020,7 +1022,7 @@ int nativeStatus(int rc) { return rc == kErrBusy ? -16 : rc; }
 int bringUp(Lease &lease, uint32_t sid)
 {
   auto &core = gBringup;
-  if (core.quarantineReason) return core.quarantineReason;
+  if (core.failure) return core.failure;
   int rc = core.admit(lease);
   const bool resident = core.firstHfi;
   if (!rc && !resident) {
@@ -1032,10 +1034,37 @@ int bringUp(Lease &lease, uint32_t sid)
   nativeStartTrace(core, sid, resident, rc);
   return rc;
 }
+int coreError()
+{
+  const auto &core = gBringup;
+  return core.rep.error ? core.rep.error : core.watchdogSeen ? kErrWatchdog : core.rep.fsr ? kErrFault : core.failure;
+}
+// The core failed (firmware, watchdog, SMMU): as in Linux's iris_sys_error_handler every session ends and the core goes off, and the next
+// session starts it from cold. False when it did not go off: then what it may still write to stays, and no session opens.
+bool restartCore(int rc)
+{
+  auto &core = gBringup;
+  irisIrqDisable(core);
+  for (auto *o : gDecoders)
+    if (o && !o->gone) {
+      if (!o->error) o->error = rc;
+      o->tx.fail(rc);
+    }
+  for (auto *o : gEncoders)
+    if (o && !o->gone) o->tx.fail(rc);
+  if (core.teardown()) return false;
+  for (auto *o : gDecoders) if (o) o->gone = true;
+  for (auto *o : gEncoders) if (o) o->gone = true;
+  __atomic_store_n(&gIrisIrq.watchdog, 0u, __ATOMIC_RELEASE);
+  core.router.fatal = 0;
+  irisWake();
+  note("the video core failed (%d) and is off; sessions %u", rc, core.leaseCount());
+  return true;
+}
 bool cleanReject(int rc)
 {
   const auto &core = gBringup;
-  return (rc == kErrBusy || rc == kErrNoMemory) && !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason;
+  return (rc == kErrBusy || rc == kErrNoMemory) && !core.watchdogSeen && !core.rep.fsr && !core.failure;
 }
 
 }  // namespace
@@ -1052,7 +1081,7 @@ extern "C" int sm8750_video_native_open(uint32_t *sessionId)
   unsigned open;
   {
     CoreHold hold;
-    rc = gBringup.quarantineReason ? -45 : gSessions.acquire(sessionId);
+    rc = gBringup.failure && !restartCore(gBringup.failure) ? -45 : gSessions.acquire(sessionId);
     open = gBringup.leaseCount();
   }
   if (rc) note("V5 native reserve result %d session %08x sessions %u", rc, rc ? 0 : *sessionId, open);
@@ -1129,24 +1158,19 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
   return nativeStatus(rc);
 }
 
-extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
-                                         const codec::Config *format)
+extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token, bool shown)
 {
-  codec::Picture pic;
-  if (!sm8750_video_native_ready() || !format || !codec::nativeAdmitted(*format) ||
-      !codec::normalized(bytes, size, *format, &pic)) return -22;
-  const bool expectNoShow = (format->isAv1() || format->isVp9()) && !pic.showFrame;
+  if (!sm8750_video_native_ready() || !bytes || !size) return -22;
   CoreHold hold;
   NativeOwner *owner = decoder(sid);
-  if (!owner || !owner->prepared || owner->error || !owner->config.same(*format) ||
-      size > owner->lease.layout.inputBytes()) return -22;
+  if (!owner || !owner->prepared || owner->error || size > owner->lease.layout.inputBytes()) return -22;
   auto &d = owner->lease.demand;
   const uint64_t cycles = d.cycles();
   d.queued(nowUs(), size);
   if (d.cycles() != cycles) (void)gBringup.retune();
   int rc = 0;
   if (!owner->tx.r.etb) {
-    if (!owner->tx.nativeInput(sid, bytes, size, token, expectNoShow)) return -22;
+    if (!owner->tx.nativeInput(sid, bytes, size, token, !shown)) return -22;
     const uint64_t inputUs = nowUs();
     rc = owner->tx.transaction();
     if (rc)
@@ -1155,7 +1179,7 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
     if (!rc) gSessions.start(sid);
     if (rc) { owner->error = rc; nativeSnapshot(*owner, false); }
   } else {
-    rc = owner->tx.streamSubmit(bytes, size, token, expectNoShow);
+    rc = owner->tx.streamSubmit(bytes, size, token, !shown);
   }
   return rc;
 }
@@ -1166,6 +1190,7 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
   NativeOwner *owner = decoder(sid);
   if (!owner) return -22;
   NativeOwner &o = *owner;
+  if (o.gone) return o.error;
   const uint32_t wd = __atomic_load_n(&gIrisIrq.watchdog, __ATOMIC_ACQUIRE);
   if (wd) gBringup.watchdogSeen |= wd;
   if (__atomic_load_n(&gIrisIrq.stormed, __ATOMIC_ACQUIRE) &&
@@ -1417,22 +1442,6 @@ extern "C" int sm8750_video_native_drain_status(uint32_t sid,uint64_t *noOutputT
   return 0;
 }
 
-namespace {
-// A core failure (firmware, watchdog, SMMU) ends every session and quarantines the core; anything else ends this session only.
-int coreError()
-{
-  const auto &core = gBringup;
-  return core.rep.error ? core.rep.error : core.watchdogSeen ? kErrWatchdog : core.rep.fsr ? kErrFault : core.quarantineReason;
-}
-void quarantine(int rc)
-{
-  auto &core = gBringup;
-  if (!core.quarantineReason) core.quarantineReason = rc;
-  irisIrqDisable(core);
-  if (!core.teardownRc) (void)core.teardown();
-}
-}  // namespace
-
 extern "C" int sm8750_video_native_close(uint32_t sid)
 {
   if (!gCoreLock) return -45;
@@ -1445,82 +1454,55 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
   if (start) return start; // never free while worker or descriptor consumer owns it
   auto &core = gBringup;
   int rc = 0;
-  bool held = false;
   if (owner) {
-    const int coreRc = coreError();
     const int sessionRc = owner->error ? owner->error : owner->tx.r.error;
-    bool recovered = false;
-    if (!coreRc && owner->residentCleanReject && !owner->attempted) {
-      rc = 0;
-      recovered = true;
-      note("V9c cycle end reason resident-layout-rejected session %08x error %d close 0", sid, sessionRc);
-    } else if (!coreRc && !sessionRc && owner->attempted) {
-      owner->tx.ledger.cancel();
-      rc = owner->tx.shutdown(true);
-      if (rc) note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u zc-hits %llu zc-misses %llu zc-evictions %llu",sid,
-           owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans),
-           (unsigned long long)owner->lease.extSlots.hits,(unsigned long long)owner->lease.extSlots.misses,(unsigned long long)owner->lease.extSlots.evictions);
-    } else if (!coreRc && sessionRc && owner->prepared && owner->attempted && owner->tx.sessionRecoverable()) {
-      // Session-scoped failure on a healthy resident core (e.g. rejected PSC or
-      // firmware HFI_ERROR_*): run bounded STOP/CLOSE to fence arena DMA so only
-      // this session fails while keeping the VPU resident (Linux iris_common.c).
-      owner->tx.ledger.cancel();
-      const int closeRc = owner->tx.shutdown(true, true);
-      if (!closeRc && (!owner->tx.openSent || owner->tx.r.closed) && !owner->tx.coreFatal &&
-          !core.watchdogSeen && !core.rep.fsr) {
-        rc = 0;
-        recovered = true;
-        note("V9c cycle end reason session-error-recovered session %08x error %d close 0", sid, sessionRc);
-      } else {
-        rc = closeRc ? closeRc : sessionRc;
-      }
-    } else {
-      rc = coreRc ? coreRc : sessionRc;
+    rc = coreError();
+    if (owner->gone || (!rc && owner->residentCleanReject && !owner->attempted)) {
+      rc = 0;   // the firmware does not know the session
+    } else if (!rc && owner->attempted && (!sessionRc || owner->tx.sessionRecoverable())) {
+      // A stream that the firmware refuses ends only its session: STOP and CLOSE fence the arena (Linux iris_common.c).
+      auto &tx = owner->tx;
+      tx.ledger.cancel();
+      rc = tx.shutdown(true, sessionRc != 0);
+      if (!rc && sessionRc && ((tx.openSent && !tx.r.closed) || tx.coreFatal || core.watchdogSeen || core.rep.fsr)) rc = sessionRc;
+    } else if (!rc) {
+      rc = sessionRc;
     }
     if (rc) {
       nativeSnapshot(*owner,false);
-      // A failed cold bring-up may already have entered quarantine.
-      quarantine(rc);
+      if (restartCore(rc)) rc = 0;
     }
-    if (owner->prepared && !recovered && rc)
-      note("V9c cycle end reason native-failure session %08x status %d",sid,rc);
-    held = core.dmaHeld;
     // Only after firmware STOP/CLOSE or core power-off/teardown: unmap -> bank tlbSync -> complete/release.
-    const bool fwQuiesced = !core.pst.on || !core.fst.loaded ||
+    const bool fwQuiesced = owner->gone || !core.pst.on || !core.fst.loaded ||
                             !owner->tx.rawStarted || owner->tx.r.stopRaw || owner->tx.r.closed;
-    if (!core.quarantineReason || !core.pst.on) {
+    if (!core.failure || !core.pst.on) {
       const int zcRc = core.unbindAllExternalBuffers(owner->lease, freeZeroCopyPin, fwQuiesced);
       if (zcRc && !rc) {
-        rc = zcRc;
         nativeSnapshot(*owner, false);
-        quarantine(rc);
-        held = core.dmaHeld;
+        if (!restartCore(zcRc)) rc = zcRc;
+        else core.unbindAllExternalBuffers(owner->lease, freeZeroCopyPin, true);
       }
     } else {
       owner->lease.extSlots.leaked += owner->lease.extSlots.activeCount();
     }
     gPreviousNative=owner->tx.observation();gPreviousNative.closeRc=rc;
-    gPreviousNative.teardownRc=core.teardownRc;gPreviousNative.dmaHeld=held;
-    note("V6 decoder closed session %08x result %d decoded %u ETB %u EBD %u PSC %u ms %llu teardown %d dma-held %u watchdog %u "
-         "fault-bits %08x",
-         sid, rc, owner->tx.r.decoded, owner->tx.r.etb, owner->tx.r.ebd, owner->tx.r.psc,
-         (unsigned long long)((nowUs() - owner->openedUs) / 1000), core.teardownRc, unsigned(held),
-         unsigned(core.watchdogSeen != 0), core.rep.fsr);
+    gPreviousNative.teardownRc=core.teardownRc;gPreviousNative.dmaHeld=core.dmaHeld;
+    note("V6 decoder closed session %08x result %d error %d gone %u decoded %u ETB %u EBD %u PSC %u ms %llu",
+         sid, rc, sessionRc, unsigned(owner->gone), owner->tx.r.decoded, owner->tx.r.etb, owner->tx.r.ebd, owner->tx.r.psc,
+         (unsigned long long)((nowUs() - owner->openedUs) / 1000));
     if (!rc) {
       rc = core.releaseResidentSession(owner->lease);
       if (rc) {
         nativeSnapshot(*owner, false);
-        quarantine(rc);
-        held = core.dmaHeld;
+        if (restartCore(rc)) rc = core.releaseResidentSession(owner->lease);
       }
     }
     if (!rc) {
       delete owner;
       gDecoders[index] = nullptr;
-    } else note("V9c cycle quarantined session %08x status %d dma-held %u no-reopen 1",sid,rc,unsigned(held));
+    } else note("V9c the core did not go off: session %08x status %d keeps its memory",sid,rc);
   } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(core.firstHfi));
-  // Boot backing stays wired in both cases. Only quarantine poisons the entry.
-  gSessions.closed(sid, rc && held);
+  gSessions.closed(sid, rc != 0);
   return rc;
 }
 
@@ -1689,36 +1671,27 @@ extern "C" int sm8750_video_native_enc_close(uint32_t sid)
   if (start) return start;
   auto &core = gBringup;
   int rc = 0;
-  bool held = false;
   if (owner) {
-    const int coreRc = coreError();
-    const int sessionRc = owner->error ? owner->error : owner->tx.stats.error;
-    bool recovered = false;
-    if (!coreRc && owner->residentCleanReject && !owner->attempted) {
+    rc = coreError();
+    if (owner->gone || (!rc && owner->residentCleanReject && !owner->attempted)) {
       rc = 0;
-      recovered = true;
-      note("V11 enc cycle end reason resident-layout-rejected session %08x error %d close 0", sid, sessionRc);
     } else {
-      rc = coreRc ? coreRc : sessionRc;
+      if (!rc) rc = owner->error ? owner->error : owner->tx.stats.error;
       if (!rc && owner->attempted) rc = owner->tx.shutdown();
-      if (rc) quarantine(rc);
+      if (rc && restartCore(rc)) rc = 0;
     }
-    held = core.dmaHeld;
-    note("V11 native enc close session %08x result %d raw %u/%u bs %u/%u stop %u/%u close %u teardown %d",
-         sid, rc, owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
+    note("V11 native enc close session %08x result %d error %d gone %u raw %u/%u bs %u/%u stop %u/%u close %u",
+         sid, rc, owner->error ? owner->error : owner->tx.stats.error, unsigned(owner->gone), owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
          owner->tx.stats.bsQueued, owner->tx.stats.bsDone,
          unsigned(owner->tx.stats.stopRawAck), unsigned(owner->tx.stats.stopBsAck),
-         unsigned(owner->tx.stats.closeAck), core.teardownRc);
+         unsigned(owner->tx.stats.closeAck));
     if (!rc) {
       rc = core.releaseResidentSession(owner->lease);
-      if (rc && !recovered) {
-        quarantine(rc);
-        held = core.dmaHeld;
-      }
+      if (rc && restartCore(rc)) rc = core.releaseResidentSession(owner->lease);
     }
     if (!rc) { delete owner; gEncoders[index] = nullptr; }
   }
-  gSessions.closed(sid, rc && held);
+  gSessions.closed(sid, rc != 0);
   return rc;
 }
 
@@ -1815,10 +1788,11 @@ IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
   if (state == sm8750power::kOff) {
     gSystemSleeping = true;
     int rc = kOk;
-    if (gBringup.firstHfi && !gBringup.residentCollapsed && !gBringup.quarantineReason) {
+    if (gBringup.firstHfi && !gBringup.residentCollapsed && !gBringup.failure) {
       irisIrqDisable(gBringup);
       rc = gBringup.suspendResident(freeZeroCopyPin);
-      if (rc != kOk && !gBringup.residentCollapsed && gBringup.domainPowerReady()) irisIrqEnable();
+      if (gBringup.failure) (void)restartCore(rc);
+      else if (rc != kOk && !gBringup.residentCollapsed && gBringup.domainPowerReady()) irisIrqEnable();
     }
     note("sleep: kOff resident=%u collapsed=%u sessions=%u rc=%d", unsigned(gBringup.firstHfi),
          unsigned(gBringup.residentCollapsed), gBringup.leaseCount(), rc);

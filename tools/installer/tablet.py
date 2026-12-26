@@ -33,7 +33,7 @@ import zlib
 import main
 import macos_release
 import system_disk
-from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, TYPES, Partition, Table, commands, mkfs_esp, need, plan
+from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, TYPES, Partition, Table, commands, mkfs_esp, need, plan, shares
 from sparse import zero_image
 from transport import ABL_CMDLINE, LocalFastboot, LocalSerial, cmdline_words, quote
 
@@ -151,7 +151,8 @@ class Events:
 class TabletInstaller(main.Installer):
     def __init__(self, mode, layout=None, region=None, shell=None, fastboot=None, work=None, events=None,
                  assembly=None, board_toml=main.BOARD['TOML'], gop_toml=main.BOARD['GOP'], account=None,
-                 target_release=None):
+                 target_release=None, sizes=None):
+        """SIZES: the GiB of Android and Linux an installation makes, where they are not the default."""
         need(mode in MODES, f'Unknown mode {mode}')
         shell = shell or LocalSerial()
         fastboot = fastboot or LocalFastboot(shell, CFG['disk'])
@@ -170,7 +171,7 @@ class TabletInstaller(main.Installer):
             serial=fastboot.variable('serialno'), fastboot='local', bundle=None, installer_image=None, port=None,
             layout=layout, action=mode, work=work, erase_android=True, execute=True, android_backup=None, backup=None,
             next_boot=None, reinstall_system=False, keep_android_linux=mode == 'reinstall-macos',
-            android_gib=None, linux_gib=None)
+            android_gib=(sizes or {}).get('android'), linux_gib=(sizes or {}).get('linux'))
         super().__init__(args, fastboot, shell, board_toml=board_toml, gop_toml=gop_toml)
         self.work.mkdir(parents=True, exist_ok=True)
 
@@ -514,6 +515,10 @@ class TabletInstaller(main.Installer):
         table = Table(saved['sectors'], saved['last'], saved['guid'], [Partition(**p) for p in saved['parts']])
         if table != self.table:
             return None
+        made = shares(table, state['layout'])
+        if any(gib not in (None, made.get(system)) for system, gib in
+               (('android', self.args.android_gib), ('linux', self.args.linux_gib))):
+            return None
         self.args.layout = state['layout']
         return state
 
@@ -551,7 +556,8 @@ class TabletInstaller(main.Installer):
                 self.state.update(region=self.region, account=bool(self.account))
                 self.save_state()
         else:
-            new = self.table if keep else plan(self.table, self.args.layout, 0)
+            new = self.table if keep else plan(self.table, self.args.layout, 0, android_gib=self.args.android_gib,
+                                               linux_gib=self.args.linux_gib)
             new.parts = [replace(p, guid=str(uuid.uuid4()).upper()) if not p.guid else p for p in new.parts]
             cmd = commands(self.table, new)
             if keep:
@@ -663,7 +669,7 @@ class TabletInstaller(main.Installer):
         self.channel.download('/dev/disk/by-partlabel/boot_a', live)
         whole, _ = self.inspect_boot(live)
         if keep and whole and self.keeps_boot(live):
-            print('boot_a already carries this release\'s Stage 0 and UEFI; not written', flush=True)
+            print('this release does not change boot_a; not written', flush=True)
             return
         backup = self.work / 'backup/android/boot_a.img'
         if not backup.is_file() and (self.work / 'esp-backup/android/boot_a.img').is_file():

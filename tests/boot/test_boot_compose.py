@@ -135,99 +135,55 @@ class Compose(unittest.TestCase):
             H['seal_boot_image'](bytes(BOARD['boot_bytes']), BOARD['boot_bytes'], None, AVBTOOL, self.root / 'over.img')
         self.assertFalse((self.root / 'over.img').exists())
 
-    def test_matches_stage0_and_uefi(self):
-        linux = arm64_image(b'android-gki-kernel', size=2 * PAGE)
+    def test_a_hooked_image_is_kept_only_when_hooking_it_again_changes_nothing(self):
         dtb = H['ensure_splash_dtb'](fdt(), BOARD['splash_base'], BOARD['splash_size'])
         shim = arm64_image(b'uefi-bootshim', size=PAGE, image_size=PAGE, efi_stub=False)
-        uefi_path = self.root / 'uefi-esp.img'
-        uefi_path.write_bytes(H['write_v2_boot'](shim, b'', dtb, b'', 0, (BOARD['kernel_load'], 0, 0, 0)))
 
+        def uefi_image(name, shim=shim, dtb=dtb):
+            path = self.root / name
+            path.write_bytes(H['write_v2_boot'](shim, b'', dtb, b'', 0, (BOARD['kernel_load'], 0, 0, 0)))
+            return path
+
+        def board_with(name, old, new):
+            path = self.root / name
+            path.write_text(self.board.read_text(encoding='utf-8').replace(old, new), encoding='utf-8')
+            return path
+
+        inputs = dict(stage0_path=self.stage0, uefi_path=uefi_image('uefi.img'), board_path=self.board, gop_path=self.gop)
         android_path = self.root / 'android.img'
-        H['seal_boot_image'](make_v4_boot(linux), BOARD['boot_bytes'], None, AVBTOOL, android_path)
-        hooked_android = self.root / 'hooked-android.img'
-        H['hook_boot_image'](
-            android_path=android_path, no_android=False, stage0_path=self.stage0, uefi_path=uefi_path,
-            output_path=hooked_android, board_path=self.board, gop_path=self.gop, avbtool_path=AVBTOOL,
-        )
-        hooked_standalone = self.root / 'hooked-standalone.img'
-        H['hook_boot_image'](
-            android_path=None, no_android=True, stage0_path=self.stage0, uefi_path=uefi_path,
-            output_path=hooked_standalone, board_path=self.board, gop_path=self.gop, avbtool_path=AVBTOOL,
-        )
-
-        for path, want_android in ((hooked_android, 1), (hooked_standalone, 0)):
-            data = path.read_bytes()
-            info = H['inspect_hooked_boot'](data)
-            self.assertIsNotNone(info)
-            self.assertEqual(info['have_android'], want_android)
-            self.assertEqual(info['shim'], shim)
-            ok, reason = H['matches_stage0_and_uefi'](
-                data, stage0_path=self.stage0, uefi_path=uefi_path, board_path=self.board, gop_path=self.gop,
-            )
-            self.assertTrue(ok, reason)
-            self.assertIsNone(reason)
-
-        # Unhooked stock Android v4 and unhooked RAM-installer v2 are rejected.
+        H['seal_boot_image'](make_v4_boot(arm64_image(b'android-gki-kernel', size=2 * PAGE)), BOARD['boot_bytes'], None,
+                             AVBTOOL, android_path)
         self.assertIsNone(H['inspect_hooked_boot'](android_path.read_bytes()))
-        ok, reason = H['matches_stage0_and_uefi'](
-            android_path.read_bytes(), stage0_path=self.stage0, uefi_path=uefi_path,
-            board_path=self.board, gop_path=self.gop,
-        )
-        self.assertFalse(ok)
-        self.assertIn('does not carry the unified Stage 0 boot image', reason)
-
-        ram_v2 = self.root / 'ram.img'
+        ram = self.root / 'ram.img'
         H['seal_boot_image'](H['write_v2_boot'](arm64_image(b'ram'), b'rd', dtb, b'rdinit=/init', 0,
-                             (BOARD['kernel_load'], 0, 0, 0)), BOARD['boot_bytes'], None, AVBTOOL, ram_v2)
-        self.assertIsNone(H['inspect_hooked_boot'](ram_v2.read_bytes()))
+                             (BOARD['kernel_load'], 0, 0, 0)), BOARD['boot_bytes'], None, AVBTOOL, ram)
+        self.assertIsNone(H['inspect_hooked_boot'](ram.read_bytes()))
 
-        # Mismatched stage0, board parameter, BootShim UEFI or corrupt AVB footer are rejected.
         other_stage0 = self.root / 'other-stage0.bin'
         other_stage0.write_bytes(b'\x00' * 16 + self.stage0.read_bytes()[16:])
-        ok, reason = H['matches_stage0_and_uefi'](
-            hooked_standalone.read_bytes(), stage0_path=other_stage0, uefi_path=uefi_path,
-            board_path=self.board, gop_path=self.gop,
-        )
-        self.assertFalse(ok)
-        self.assertIn('Stage 0 binary', reason)
-
-        other_board = self.root / 'other-board.toml'
-        other_board.write_text(self.board.read_text(encoding='utf-8').replace('0x9cb00000', '0x9cb01000'),
-                               encoding='utf-8')
-        ok, reason = H['matches_stage0_and_uefi'](
-            hooked_android.read_bytes(), stage0_path=self.stage0, uefi_path=uefi_path,
-            board_path=other_board, gop_path=self.gop,
-        )
-        self.assertFalse(ok)
-        self.assertIn('board parameters', reason)
-
-        sdam_board = self.root / 'sdam-board.toml'
-        sdam_board.write_text(self.board.read_text(encoding='utf-8').replace('sdam_offset = 0x50', 'sdam_offset = 0x68'),
-                              encoding='utf-8')
-        ok, reason = H['matches_stage0_and_uefi'](
-            hooked_android.read_bytes(), stage0_path=self.stage0, uefi_path=uefi_path,
-            board_path=sdam_board, gop_path=self.gop,
-        )
-        self.assertFalse(ok)
-        self.assertIn('board parameters', reason)
-
-        other_uefi = self.root / 'other-uefi.img'
-        other_uefi.write_bytes(H['write_v2_boot'](arm64_image(b'other-shim', size=PAGE, image_size=PAGE, efi_stub=False),
-                                                  b'', dtb, b'', 0, (BOARD['kernel_load'], 0, 0, 0)))
-        ok, reason = H['matches_stage0_and_uefi'](
-            hooked_standalone.read_bytes(), stage0_path=self.stage0, uefi_path=other_uefi,
-            board_path=self.board, gop_path=self.gop,
-        )
-        self.assertFalse(ok)
-        self.assertIn('board UEFI', reason)
-
-        corrupt = bytearray(hooked_standalone.read_bytes())
-        corrupt[PAGE] ^= 0xFF
-        ok, reason = H['matches_stage0_and_uefi'](
-            bytes(corrupt), stage0_path=self.stage0, uefi_path=uefi_path, board_path=self.board, gop_path=self.gop,
-        )
-        self.assertFalse(ok)
-        self.assertIn('not a valid Stage 0 boot image', reason)
+        others = [
+            ('Stage 0', dict(stage0_path=other_stage0), True),
+            ('board', dict(board_path=board_with('splash.toml', '0x9cb00000', '0x9cb01000')), True),
+            ('board', dict(board_path=board_with('sdam.toml', 'sdam_offset = 0x50', 'sdam_offset = 0x68')), True),
+            ('UEFI', dict(uefi_path=uefi_image('shim.img', shim=arm64_image(b'other-shim', size=PAGE, image_size=PAGE,
+                                                                            efi_stub=False))), True),
+            # With Android the bootloader takes the device tree from vendor_boot.
+            ('device tree', dict(uefi_path=uefi_image('dtb.img', dtb=fdt(('other', {'reg': b'1234'})))), False),
+        ]
+        for android in (True, False):
+            hooked = self.root / 'hooked.img'
+            H['hook_boot_image'](android_path=android_path if android else None, no_android=not android,
+                                 output_path=hooked, avbtool_path=AVBTOOL, **inputs)
+            data = hooked.read_bytes()
+            self.assertEqual(H['inspect_hooked_boot'](data), dict(have_android=android, shim=shim))
+            self.assertTrue(H['is_hooked_with'](data, **inputs))
+            for what, change, with_android in others:
+                with self.subTest(what, android=android):
+                    self.assertEqual(H['is_hooked_with'](data, **{**inputs, **change}), android and not with_android)
+            corrupt = bytearray(data)
+            corrupt[PAGE] ^= 0xFF
+            with self.assertRaisesRegex(ValueError, 'AVB payload digest mismatch'):
+                H['is_hooked_with'](bytes(corrupt), **inputs)
 
     def test_splash_reservation(self):
         """The bootloader finds /reserved-memory/splash_region; the range is reserved once."""

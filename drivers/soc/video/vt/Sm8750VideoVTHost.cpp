@@ -11,7 +11,6 @@
 #include <kern/clock.h>
 #include "Sm8750VideoVTWire.h"
 #include "Sm8750VideoVTContract.h"
-#include "Sm8750VideoHevcRandomAccess.h"
 #include "Sm8750VideoVTEncHost.h"
 #include "Sm8750VideoVTSurface.h"
 #include "Sm8750VideoVTCallerSurface.h"
@@ -44,12 +43,10 @@ struct Session {
   IOLock *lock = nullptr;
   bool started=false, stopping=false, invalidating=false, workerRunning=false;
   sm8750video::codec::Config config;
-  sm8750video::hevcra::State hevcAccess{true};
-  sm8750video::hevc::PocTracker hevcPoc;
-  uint64_t hevcDecodeOrder = 0;
+  sm8750video::hevc::Entry entry;
   bool nativeInputSubmitted = false;
   sm8750video::stream::Ledger frames;
-  struct Input { uint8_t *bytes=nullptr; uint32_t size=0, allocBytes=0; uint64_t reply=0, deadline=0; bool dropNoOutput=false; } inputs[sm8750video::stream::Credits];
+  struct Input { uint8_t *bytes=nullptr; uint32_t size=0, allocBytes=0; uint64_t reply=0, deadline=0; bool dropNoOutput=false, shown=true; } inputs[sm8750video::stream::Credits];
   contract::RejectedFrames rejected;
   bool finishWanted=false;
   uint64_t finishRequest=0;
@@ -572,7 +569,7 @@ void worker(void *arg,wait_result_t){
       if(s->tiles)emitTile(s,unsigned(chosen),0,false);else emitFrame(s,0);
     }else if(chosen>=0){
       auto &in=s->inputs[chosen];auto &record=s->frames.frames[chosen];
-      const int rc=sm8750_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config);
+      const int rc=sm8750_video_native_submit(s->native,in.bytes,in.size,record.token,in.shown);
       if(rc<0){failure(s,70,rc);break;}
       if(!rc){
         progress=true;
@@ -741,13 +738,11 @@ void attributes(Session *s,uint32_t codedW,uint32_t codedH) {
 int start(Session *s,const Header &h,const uint8_t *m,uint32_t n,bool tiles) {
   IOLockLock(s->lock);const bool started=s->started||s->stopping;IOLockUnlock(s->lock);if(started)return kBadState;
   contract::FormatReport r;if(!descriptor(s->client,h,m,n,r,&s->config)||s->config.format()!=s->selectedCodec)return kUnsupported;
-  uint8_t requirements[1024];Writer w(requirements,sizeof requirements);
+  uint8_t requirements[contract::kTileStartBytes];Writer w(requirements,sizeof requirements);
   if(tiles){
     Plist *p=new Plist();if(!p)return kNoMemory;
-    const int cba=contract::canvasAttributes(*p,s->config.pixelFormat());
-    const int tdr=contract::tileRequirements(*p,*sm8750video::caps::findById(s->config.codec()));
-    w.header(cc("TDsr"),0,s->uuid,0);w.plist(cc(",cba"),*p,cba);w.plist(cc(",tdr"),*p,tdr);delete p;
-    if(!w.ok())return kNoMemory;
+    const bool fits=contract::tileStart(w,s->uuid,s->config.pixelFormat(),*sm8750video::caps::findById(s->config.codec()),*p);delete p;
+    if(!fits)return kNoMemory;
   }
   const int rc=sm8750_video_native_open(&s->native);if(rc)return rc==-16?kNotAvailableNow:kDecodeError;
   if(const int prc=sm8750_video_native_prepare(s->native,&s->config)){
@@ -762,7 +757,7 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n,bool tiles) {
   thread_deallocate(t);
   if(tiles)send(s->client,w,requirements);else attributes(s,s->config.s.codedWidth,s->config.s.codedHeight);
   IOLog("Sm8750VideoVT V11: %s native session %u %ux%u codec %08x profile %u level %u depth %u\n",tiles?"dsts tile":"dsta",
-        s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.s.level,s->config.depth);
+        s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.hfiLevel(),s->config.depth);
   return 0;
 }
 int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsurface::Caller &canvas){
@@ -771,30 +766,13 @@ int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsu
     IOLockUnlock(s->lock);r.decision="state-or-credit-or-duplicate";return kBadState;
   }
   bool dropNoOutput=false,craRestart=false;
-  uint32_t hevcType=0;
-  int32_t hevcPoc=0;
-  auto nextHevcPoc=s->hevcPoc;
-  uint64_t nextDecodeOrder=s->hevcDecodeOrder;
+  auto entry=s->entry;
   if(s->config.isHevc()){
-    if(!r.picture.hasPoc){IOLockUnlock(s->lock);r.decision="hevc-poc-invalid";return kBadData;}
     // After a jump a CRA starts a new sequence, as at the start of a session: its RASL pictures have no references.
-    craRestart=r.restart&&r.picture.nalType==21;
-    hevcType=craRestart?16:r.picture.nalType;
-    const bool irap=hevcType>=16&&hevcType<=21;
-    const bool firstIrap=s->hevcAccess.phase()==sm8750video::hevcra::Phase::WaitingFirstIrap;
-    const bool resetMsb=irap&&(firstIrap||hevcType!=21);
-    bool pocOk=false;
-    hevcPoc=nextHevcPoc.compute(r.picture.pocLsb,r.picture.pocBits,resetMsb,&pocOk);
-    if(!pocOk){IOLockUnlock(s->lock);r.decision="hevc-poc-overflow";return kBadData;}
-    const uint64_t decodeOrder=nextDecodeOrder+1;
-    auto previewAccess=s->hevcAccess;
-    const auto decision=previewAccess.admit({hevcType,hevcPoc,decodeOrder});
-    if(decision==sm8750video::hevcra::Decision::Reject){
-      IOLockUnlock(s->lock);r.decision="hevc-random-access";return kBadData;
-    }
-    nextHevcPoc.commit(hevcType,r.picture.temporalId,r.picture.pocLsb,hevcPoc);
-    nextDecodeOrder=decodeOrder;
-    dropNoOutput=(decision==sm8750video::hevcra::Decision::DropNoOutput);
+    craRestart=r.restart&&r.picture.nalType==sm8750video::hevc::Cra;
+    const auto admission=entry.admit(craRestart?sm8750video::hevc::BlaWithLeading:r.picture.nalType);
+    if(admission==sm8750video::hevc::Admission::Refuse){IOLockUnlock(s->lock);r.decision="hevc-random-access";return kBadData;}
+    dropNoOutput=admission==sm8750video::hevc::Admission::Skip;
   }
   const bool first=!dropNoOutput&&!s->nativeInputSubmitted;
   const uint32_t extra = first ? s->config.parameterBytes() : 0u;
@@ -806,20 +784,15 @@ int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsu
     allocSize = r.bytes + extra;
     input=static_cast<uint8_t *>(IOMalloc(allocSize));
     if(!input){IOLockUnlock(s->lock);r.decision="no-memory";return kNoMemory;}
-    normalized = contract::normalize(r.data, r.bytes, input, allocSize, s->config, first);
+    normalized = sm8750video::codec::normalize(r.data, r.bytes, input, allocSize, s->config, first, craRestart);
     if(!normalized){IOLockUnlock(s->lock);IOFree(input,allocSize);r.decision="normalize-failed";return kBadData;}
-    if(craRestart)sm8750video::hevc::craAsBla(r.data,r.bytes,input+extra);
   }
   auto *record=s->frames.accept(uint64_t(r.token),r.flags,false);
   if(!record){IOLockUnlock(s->lock);if(input)IOFree(input,allocSize);r.decision="credit-or-duplicate";return kBadState;}
-  if(s->config.isHevc()){
-    (void)s->hevcAccess.admit({hevcType,hevcPoc,nextDecodeOrder});
-    s->hevcPoc=nextHevcPoc;
-    s->hevcDecodeOrder=nextDecodeOrder;
-  }
+  s->entry=entry;
   if(!dropNoOutput)s->nativeInputSubmitted=true;
   record->completion.begin(r.flags,request,nowMs());
-  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized,allocSize,0,0,dropNoOutput};
+  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized,allocSize,0,0,dropNoOutput,r.picture.showFrame};
   s->frameDbufSent[index]=false;
   if(s->tiles){s->tile[index].at=r.at;memcpy(s->tile[index].canvas,r.canvas,16);s->tile[index].surface=canvas;canvas={};}
   // Successful admission keeps the session lock through reply publication so a worker failure cannot
@@ -828,7 +801,7 @@ int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsu
 }
 // A dfrm, or in a tile session a dtil with its canvas, the one surface the message carries.
 int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::InputReport &r,bool tile,const uint32_t *ids,unsigned surfaces){
-  if(tile!=s->tiles||!contract::inputRequest(m,n,r,&s->config,tile))return kBadData;
+  if(tile!=s->tiles||!contract::inputRequest(m,n,r,s->config,tile))return kBadData;
   sm8750video::vtsurface::Caller canvas;
   if(tile&&(surfaces!=1||!ids||!sm8750video::vtsurface::resolve(s->client->task,ids[0],canvas)||
             !contract::placement(canvas.layout,s->config.pixelFormat(),s->config.s.width,s->config.s.height,r.at))){

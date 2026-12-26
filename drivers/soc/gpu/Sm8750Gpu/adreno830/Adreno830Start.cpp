@@ -1355,7 +1355,7 @@ IOReturn stageFirmware(Adreno830Device *d,Adreno830Failure *f)
     adreno830_status_step(A830S4StepBuffers);
     const NativeAdrenoRingIo ring={nullptr,dwordWrite,dwordRead,dwordBarrier,nullptr,ahbFenceStatus,ringDelay,nullptr,nullptr};
     const NativeAdrenoGpuBuffer &pwrup=d->buffers[GpuBufferPwrup];
-    if(!d->rings[A830Rings::High].attached() && (r=d->rings.attach(ring,d->buffers,d->gpu_context.ttbr0()))!=kIOReturnSuccess)
+    if(!d->rings[A830Rings::Desktop].attached() && (r=d->rings.attach(ring,d->buffers,d->gpu_context.ttbr0()))!=kIOReturnSuccess)
         return refuse(f,A830S4StepBuffers,A830ReasonArgument,GpuRingIova,r,0,r);
     memset(const_cast<void *>(pwrup.cpu),0,size_t(pwrup.bytes));
     __asm__ volatile("dsb sy" ::: "memory");
@@ -1564,7 +1564,7 @@ IOReturn bindCp(Adreno830Device *d,Adreno830Failure *f)
     d->cp_io={nullptr,dwordWrite,dwordRead,dwordBarrier,cpSleep,cpDelay,cpNow,d->mmio_mutex?mmioLock:nullptr,
               d->mmio_mutex?mmioUnlock:nullptr};
     d->cp_smmu={nullptr,cpLpacRoute,cpRecordSticky};
-    const IOReturn r=d->cp.attach(&d->cp_io,&d->rings[A830Rings::High],&d->cp_smmu);
+    const IOReturn r=d->cp.attach(&d->cp_io,&d->rings[A830Rings::Desktop],&d->cp_smmu);
     if(r!=kIOReturnSuccess)return refuse(f,A830S6StepAttach,A830ReasonArgument,0,r,0,r);
     return kIOReturnSuccess;
 }
@@ -1664,9 +1664,7 @@ void irqSmmuSnapshot(void *,uint32_t *fsr,uint64_t *far)
     *far=smmuFar(cb);
 }
 void irqErrorNoted(void *,uint32_t) {}
-/* The self-test's view of the GPU address space (V4 and V9, 4.14.2): one cacheable probe page at a time, mapped at a fixed
- * kernel address below the GMEM window. */
-enum : uint64_t {ProbeIova=0x00310000};
+/* The self-test's view of the GPU address space (V4 and V9, 4.14.2): one cacheable probe page at a time. */
 IOReturn probeAllocate(void *,A830SelfTestPage *page)
 {
     const IOReturn r=g830.probe.allocate(GpuPageSize,g830.gpu_context.outputBits(),true);
@@ -1677,12 +1675,12 @@ void probeRelease(void *,A830SelfTestPage *) {g830.probe.release();}
 IOReturn probeMap(void *,A830SelfTestPage *page,unsigned mode)
 {
     GpuSpace &space=g830.gpu_context.space();
-    IOReturn r=space.reserveAt(&g830.probe_range,ProbeIova,GpuPageSize);
+    IOReturn r=space.reserveAt(&g830.probe_range,GpuProbeIova,GpuPageSize);
     if(r!=kIOReturnSuccess)return r;
     const unsigned permissions=ArmSmmu4KRead|(mode==A830SelfTestMapCoherentRw?unsigned(ArmSmmu4KWrite):0u);
     r=space.map(&g830.probe_range,g830.probe,{permissions,mode!=A830SelfTestMapUncached});
     if(r!=kIOReturnSuccess)space.release(&g830.probe_range);
-    page->iova=ProbeIova;
+    page->iova=GpuProbeIova;
     return r;
 }
 void probeUnmap(void *,A830SelfTestPage *) {g830.gpu_context.space().release(&g830.probe_range);}
@@ -1734,7 +1732,7 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     bindPower(d);
     /* 332 (the only hard interrupt dependency), CP_MEM_WRITE with an IRQ fence, the counters, the coherence probes (4.14.2). */
     A830SelfTestEnv env={};
-    env.irq=&d->irq;env.fence=&d->fence;env.ring=&d->rings[A830Rings::High];env.submit=ringSubmit;
+    env.irq=&d->irq;env.fence=&d->fence;env.ring=&d->rings[A830Rings::Desktop];env.submit=ringSubmit;
     env.scratch=static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferScratch].cpu));
     env.scratch_iova=GpuScratchIova;
     env.vm={nullptr,probeAllocate,probeRelease,probeMap,probeUnmap,probeMaintain,probeFaults};
@@ -1761,7 +1759,9 @@ void gpuPlaced(void *)
 bool gpuPolled(void *) {return g830.fence.polling();}
 void gpuRingFailed(void *)
 {
-    g830.recovery.report(A830FaultWptrFence,g830.rings[A830Rings::High].wptrStats().failures+g830.rings[A830Rings::Low].wptrStats().failures);
+    uint32_t failures=0;
+    for(unsigned ring=0;ring<A830Rings::Count;++ring)failures+=g830.rings[ring].wptrStats().failures;
+    g830.recovery.report(A830FaultWptrFence,failures);
 }
 bool gpuAwake(void *) {return g830.power_state.accessBegin(false);}
 void gpuAwakeEnd(void *) {g830.power_state.accessEnd(false);}
@@ -1772,7 +1772,7 @@ IOReturn pairClocks(A830ClockPair *pair)
 {
     constexpr size_t at=GpuPageSize-sizeof(uint64_t);      /* past what the self-test used */
     auto *slot=reinterpret_cast<volatile uint64_t *>(static_cast<volatile uint8_t *>(const_cast<void *>(g830.buffers[GpuBufferScratch].cpu))+at);
-    return a830PairClocks(g830.rings[A830Rings::High],slot,GpuScratchIova+at,a830NsToAbs(10000000),a830Now,pair);
+    return a830PairClocks(g830.rings[A830Rings::Desktop],slot,GpuScratchIova+at,a830NsToAbs(10000000),a830Now,pair);
 }
 IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
 {
@@ -2121,22 +2121,18 @@ void ropIrqRestore(void *)
     g830.gmu.reenableInterrupts();
 }
 IOReturn ropReadPipe(void *,uint8_t pipe,uint32_t reg,uint32_t *value) {return g830.cp.readPipe(pipe,reg,value);}
-/* The hang verdict's snapshot (A830Recovery, before the status block is written and before the GMU is forced off): the CP pipe
- * and SMMU bank registers. */
+/* The hang verdict's snapshot (A830Recovery, before the status block is written and before the GMU is forced off): the SMMU
+ * bank registers when CX is powered. */
 void ropSnapshot(void *,A830HangSnapshot *snapshot)
 {
     TraceScope scope("snapshot");
-    for(uint8_t pipe=0;pipe<2;++pipe) {
-        g830.cp.readPipe(uint8_t(pipe+1),A8XX_CP_HW_FAULT_STATUS_PIPE,&snapshot->pipeHwFault[pipe]);
-        g830.cp.readPipe(uint8_t(pipe+1),A8XX_CP_INTERRUPT_STATUS_PIPE,&snapshot->pipeIntStatus[pipe]);
-        g830.cp.readPipe(uint8_t(pipe+1),A8XX_CP_PIPE_STATUS_PIPE,&snapshot->pipeStatus[pipe]);
-        g830.cp.readPipe(uint8_t(pipe+1),A8XX_CP_PROTECT_STATUS_PIPE,&snapshot->pipeProtect[pipe]);
-    }
-    const uint8_t banks[2]={g830.board->cb_gpu,g830.board->cb_gmu};
-    for(unsigned i=0;i<2;++i) {
-        const uint64_t cb=g830.smmu.contextOffset(banks[i]);
-        snapshot->smmuFsr[i]=smmuRead(uint32_t(cb+A830_SMMU_CB_FSR));
-        snapshot->smmuFar[i]=smmuFar(cb);
+    if(snapshot->cxOn) {
+        const uint8_t banks[2]={g830.board->cb_gpu,g830.board->cb_gmu};
+        for(unsigned i=0;i<2;++i) {
+            const uint64_t cb=g830.smmu.contextOffset(banks[i]);
+            snapshot->smmuFsr[i]=smmuRead(uint32_t(cb+A830_SMMU_CB_FSR));
+            snapshot->smmuFar[i]=smmuFar(cb);
+        }
     }
     adreno830_board_hang_snapshot(snapshot);
 }

@@ -466,8 +466,8 @@ class Installer:
         need(hooked['have_android'] == android,
              f'boot_a {"holds the" if not android else "has no"} Android kernel, and layout {layout} would '
              f'{"drop" if not android else "add"} it; give the installed layout')
-        return hook['matches_stage0_and_uefi'](data, stage0_path=self.file('stage0'), uefi_path=self.file('uefi_esp'),
-                                               board_path=self.board_toml, gop_path=self.gop_toml)[0]
+        return hook['is_hooked_with'](data, stage0_path=self.file('stage0'), uefi_path=self.file('uefi_esp'),
+                                      board_path=self.board_toml, gop_path=self.gop_toml)
 
     def resume_command(self):
         return shlex.join([
@@ -478,7 +478,7 @@ class Installer:
 
     def install(self):
         # Keeping Android and Linux: no partition moves or changes and userdata and metadata are not erased; boot_a is
-        # written only when it lacks this bundle's Stage 0 and UEFI, as update does.
+        # written only when this bundle would change it, as update does.
         keep = getattr(self.args, 'keep_android_linux', False)
         self.validate_bundle()
         self.check_memory()
@@ -524,7 +524,7 @@ class Installer:
                 self.preview('download ' + remote + ' -> ' + str(self.work / 'backup/android' / (name + '.img')))
                 self.preview('sha256sum ' + remote)
             self.preview('umount /run/linux')
-        when = 'when boot_a lacks this bundle\'s Stage 0 and UEFI: ' if keep else ''
+        when = 'when this bundle changes boot_a: ' if keep else ''
         hook_mode = ('--android ' + str(self.work / 'backup/android/boot_a.img')) if 'android' in systems else '--no-android'
         self.preview(f'{when}tools/boot-hook.py {hook_mode} --stage0 stage0.bin --uefi uefi-esp.img -o ' +
                      str(self.work / 'boot-target.img'))
@@ -1043,7 +1043,7 @@ class Installer:
             self.state['completed'].append(key)
             self.save_state()
         print('Installation written and boot_a verified by temporary boot + full readback. Keep the host backup.' if rehook
-              else 'Installation written; boot_a already carries this bundle\'s Stage 0 and UEFI and was not written. '
+              else 'Installation written; this bundle does not change boot_a, which was not written. '
                    'Keep the host backup.')
         if 'linux' in LAYOUT_SYSTEMS[self.args.layout] and not keep:
             self.linux_next()
@@ -1165,7 +1165,7 @@ class Installer:
         for _, rel, prev_rel in managed:
             keep = f'mv /run/esp/{rel} /run/esp/{prev_rel} && sync; ' if prev_rel else ''
             self.preview(f'when /run/esp/{rel} changes: {keep}mv /run/esp/{rel}.NEW /run/esp/{rel} && sync')
-        self.preview('when boot_a Stage 0 or board UEFI differs: re-hook boot_a, park installer.img (with the boot '
+        self.preview('when this bundle changes boot_a: re-hook boot_a, park installer.img (with the boot '
                      'version properties of the re-hooked image) in boot_a, '
                      f'trial-boot with "{TRIAL_BOOT_ARGS}", verify the boot guard counters clear, '
                      'then flash boot_a and readback; otherwise reboot via fastboot (boot_a untouched)')

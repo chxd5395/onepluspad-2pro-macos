@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "machine_code.h"
 
+#include <algorithm>
 #include <mutex>
 #include <utility>
 
@@ -25,6 +26,8 @@ CodeGenerator::CodeGenerator() : state(std::make_unique<State>()) {
     if (tu_compiler_init(&state->compiler, &state->id, &state->info, &options, state->info.props.max_sets - 1, state->info.props.supports_double_threadsize, shader::ucheTrapBase,
                          vk_default_allocator()) != VK_SUCCESS)
         throw Refusal("The GPU's compiler does not start");
+    // Turnip's is Vulkan's limit, and numbers known to be that small are multiplied as 16 bits. Metal and the GPU go on beyond it.
+    std::ranges::fill(state->compiler.ir3->nir_options.max_workgroup_count, 0);
 }
 
 CodeGenerator::~CodeGenerator() { tu_compiler_finish(&state->compiler); }
@@ -75,9 +78,9 @@ struct Compiled {
     bool failed;
 
     // Consumes the shaders. THREADS are the most that a threadgroup of variable size may have.
-    Compiled(tu_compiler &compiler, nir_shader **shaders, const tu_shader_key *keys, unsigned threads) {
+    Compiled(tu_compiler &compiler, nir_shader **shaders, const tu_shader_key *keys, uint32_t pushConstantBytes, unsigned threads) {
         tu_pipeline_layout layout{};
-        layout.push_constant_size = shader::pushConstantBytes;
+        layout.push_constant_size = pushConstantBytes;
         VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES]{};
         compiler.ir3->max_variable_workgroup_size = threads;
         failed = tu_compile_nir(&compiler, shaders, keys, &layout, nullptr, false, stages, nullptr, feedback) != VK_SUCCESS;
@@ -87,15 +90,18 @@ struct Compiled {
             if (s) tu_shader_free(s, compiler.alloc);
     }
     // The accesses to private memory, for want of registers or not, of a compute function that a smaller threadgroup gives more registers.
-    unsigned spills() const {
-        const auto *variant = stages[MESA_SHADER_COMPUTE]->variant;
-        return variant->has_barrier ? variant->info.ldp_count + variant->info.stp_count : 0;
+    unsigned spills() const { return stages[MESA_SHADER_COMPUTE]->variant->has_barrier ? privateAccesses() : 0; }
+    unsigned privateAccesses() const {
+        unsigned sum = 0;
+        for (auto *s : stages)
+            if (s) sum += s->variant->info.ldp_count + s->variant->info.stp_count;
+        return sum;
     }
 };
 
 }  // namespace
 
-void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::CompileKey &key, unsigned maxTotalThreads, shader::CompiledStage &stage, std::vector<uint8_t> &code) {
+unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::CompileKey &key, unsigned maxTotalThreads, shader::CompiledStage &stage, std::vector<uint8_t> &code) {
     auto &compiler = state->compiler;
     nir_shader *nir[MESA_SHADER_STAGES]{};
     tu_shader_key keys[MESA_SHADER_STAGES]{};
@@ -125,10 +131,11 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
     const unsigned most = maxTotalThreads ? std::min(maxTotalThreads, shader::mostThreads) : shader::mostThreads;
     nir_shader *&compute = nir[MESA_SHADER_COMPUTE];
     nir_shader *spare = compute && compute->info.workgroup_size_variable && !maxTotalThreads ? nir_shader_clone(nullptr, compute) : nullptr;
-    Compiled best(compiler, nir, keys, most);
+    const uint32_t pushConstantBytes = shader::pushConstantBytes(key.takesCommands);
+    Compiled best(compiler, nir, keys, pushConstantBytes, most);
     if (spare && (best.failed || best.spills())) {
         compute = std::exchange(spare, nullptr);
-        Compiled roomy(compiler, nir, keys, 256);
+        Compiled roomy(compiler, nir, keys, pushConstantBytes, 256);
         if (!roomy.failed && (best.failed || roomy.spills() < best.spills())) std::swap(best, roomy);
         roomy.free(compiler);
     }
@@ -148,8 +155,10 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
                 stage.maxTotalThreads = s->variant->has_barrier ? std::min<unsigned>(most, s->variant->info.max_waves * s->variant->info.subgroup_size) : most;
         }
     }
+    const unsigned accesses = best.failed ? 0 : best.privateAccesses();
     best.free(compiler);
     if (best.failed) throw Refusal("The GPU's compiler does not take this function");
+    return accesses;
 }
 
 }  // namespace compiler

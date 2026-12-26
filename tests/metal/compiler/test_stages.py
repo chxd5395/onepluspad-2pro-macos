@@ -68,7 +68,7 @@ def draw(vertex, shade, targets, vertices=3, instances=1, tessellation=(0, 0, 0,
     d = lab.Draw(vertices=vertices, instances=instances, topology=3, width=SIZE, height=SIZE, layers=1, samples=1, depth=depth, depthCompare=depth_compare)
     for i in range(8):
         d.colours[i] = targets[i].slot if i < len(targets) else -1
-    d.records[0], d.records[1] = records[0].address, records[1].address
+    d.constants[0], d.constants[1] = records[0].address, records[1].address
     index = struct.pack(f'<{len(indices)}I', *indices) if indices else None
     d.indices = lab.c.cast(lab.c.c_char_p(index), lab.c.c_void_p)
     lab.gpu().gpu_draw(vertex_nir, len(vertex_nir), shade_nir, len(shade_nir), d)

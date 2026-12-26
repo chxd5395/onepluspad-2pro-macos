@@ -3,7 +3,7 @@
  * stdin and reads one JSON action per line from stdout.
  *
  * Without --headless it draws on /dev/fb0 and reads touch from evdev. With --headless it renders
- * into memory and also takes test lines on stdin: {"tap":[x,y]}, {"press":[x,y]}, {"release":1},
+ * into memory and also takes test lines on stdin: {"tap":[x,y]}, {"press":[x,y]}, {"move":[x,y]}, {"release":1},
  * {"tap":"label"}, {"press":"label"},
  * {"wait":ms} and {"shot":"file.ppm"}; time then advances only through them. */
 #include <errno.h>
@@ -106,6 +106,10 @@ static int test_line(cJSON *j)
             ptr_down = 0;
             advance(100);
         }
+    } else if ((v = cJSON_GetObjectItem(j, "move"))) {
+        ptr_pt.x = cJSON_GetArrayItem(v, 0)->valueint;
+        ptr_pt.y = cJSON_GetArrayItem(v, 1)->valueint;
+        advance(100);
     } else if (cJSON_GetObjectItem(j, "release")) {
         ptr_down = 0;
         advance(100);

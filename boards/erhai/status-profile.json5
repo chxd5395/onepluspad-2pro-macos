@@ -71,7 +71,11 @@
       { id: "fastboot", label: "Fastboot", symbol: "wrench.and.screwdriver" },
       // Requests boot-switch can make; named when pending.
       { id: "macos", label: "macOS", button: false },
-      { id: "menu", label: { en: "Boot Menu", "zh-Hans": "启动菜单", "zh-Hant": "啟動選單" }, button: false },
+      { id: "menu", label: { en: "Boot Menu", "zh-Hans": "启动菜单", "zh-Hant": "啟動選單" }, button: false,
+        // The new version is downloaded and installed by the installer the boot menu starts.
+        update: { en: "The tablet restarts into the boot menu. Choose “Install and update” there, then “Check for update”.",
+                  "zh-Hans": "平板会重启到启动菜单。请在菜单里选“安装与更新”，再点“检查新版本”。",
+                  "zh-Hant": "平板會重新啟動到啟動選單。請在選單裡選「安裝與更新」，再點「檢查新版本」。" } },
     ],
   },
   default_prefs: {},

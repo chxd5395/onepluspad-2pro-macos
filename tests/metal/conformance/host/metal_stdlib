@@ -214,6 +214,7 @@ struct render_command {
     void reset();
     template <class T> void set_vertex_buffer(T *, uint);
     void draw_primitives(primitive_type, uint, uint, uint, uint);
+    template <class T> void draw_indexed_primitives(primitive_type, uint, T *, uint, uint, uint);
 };
 
 enum class topology { point, line, triangle };

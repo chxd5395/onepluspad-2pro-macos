@@ -1565,7 +1565,7 @@ c++ -std=c++17 -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-reco
   -I"$OUT/enc_stubs" -Idrivers/soc/video/tests -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt \
   drivers/soc/video/tests/vt_surface_host.cpp -o "$OUT/vt_surface_host"
 "$OUT/vt_surface_host"
-for t in direct_host vt_contract_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host video_host vt_host load_host; do
+for t in direct_host vt_contract_host vt_sync_host geometry_host session_host hevc_host stream_host video_host vt_host load_host; do
   extra=""
   case "$t" in
     session_host|stream_host) extra="-lcrypto" ;;

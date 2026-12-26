@@ -2,7 +2,7 @@
 // A render pass. The draws are recorded on their own while the client encodes them, and the pass around them only when it ends: by then
 // it is known what they touch and what they wait for, how the client wants the attachments stored, and which part of them is drawn to.
 #pragma once
-#import "CommandBuffer.h"
+#import "Buffer.h"
 #import "Texture.h"
 
 #include <algorithm>
@@ -22,14 +22,15 @@ struct Attachment {
 // The draws of one encoder and what they need.
 struct PassPart {
     VkCommandBuffer commands;
-    Upkeep upkeep;                                     // of a parallel encoder's part; others use the command buffer's
+    Upkeep upkeep;                                     // when it is encoded apart from the rest; else its encoder uses the recording's
     Accesses accesses;
     Copies copies;                                     // that the shaders use
     struct FenceUse {
-        AdrenoFence *_Nullable fence;                  // null: everything before the pass
+        AdrenoFence *fence;
         Units units;
     };
     std::vector<FenceUse> waits, updates;
+    Barrier before, after;                             // between the pass and all that comes before it, or after
     struct Query {
         VkQueryPool pool;
         uint32_t index;
@@ -54,8 +55,9 @@ public:
     void setStoreAction(MTLStoreAction, unsigned color);
     void setDepthStoreAction(MTLStoreAction action) { _depth.store = action; }
     void setStencilStoreAction(MTLStoreAction action) { _stencil.store = action; }
+    void storeAs(const RenderPass &last);              // the pass that goes on with this one
 
-    void record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *const> parts);
+    void record(Recording &recording, std::span<PassPart *const> parts);
 
     uint32_t width() const { return _width; }
     uint32_t height() const { return _height; }

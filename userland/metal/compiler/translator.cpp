@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "translator.h"
 #include "builtins.h"
+#include "precise.h"
 
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/CFG.h>
@@ -15,18 +16,25 @@ namespace {
 unsigned memberCount(llvm::Type *type) { return type->isStructTy() ? type->getStructNumElements() : type->getArrayNumElements(); }
 llvm::Type *memberType(llvm::Type *type, unsigned i) { return type->isStructTy() ? type->getStructElementType(i) : type->getArrayElementType(); }
 
-// An integer of a width NIR lacks is held in the next one, with the bits above it zero. Few instructions leave them so.
-bool hasOddWidth(llvm::Type *type) {
+// An integer of a width NIR lacks is held in the next one, with the bits above it zero.
+unsigned oddWidth(llvm::Type *type) {
     auto *integer = dyn_cast<llvm::IntegerType>(type->getScalarType());
-    return integer && heldBits(integer->getBitWidth()) != integer->getBitWidth();
+    return integer && heldBits(integer->getBitWidth()) != integer->getBitWidth() ? integer->getBitWidth() : 0;
 }
-bool leavesOddWidths(const llvm::Instruction &i) {
+bool takesOddWidths(const llvm::Instruction &i) {
     using I = llvm::Instruction;
-    static constexpr unsigned those[] = {I::Trunc, I::ZExt, I::UIToFP, I::And, I::Or, I::Xor, I::LShr, I::UDiv, I::URem, I::Select, I::Freeze};
     if (auto *call = dyn_cast<llvm::CallInst>(&i)) return call->getIntrinsicID() == llvm::Intrinsic::bitreverse;
-    auto *compare = dyn_cast<llvm::ICmpInst>(&i);
-    return compare ? !compare->isSigned() : llvm::is_contained(those, i.getOpcode());
+    static constexpr unsigned others[] = {I::ICmp, I::Trunc, I::ZExt, I::SExt, I::UIToFP, I::SIToFP, I::Select, I::Freeze, I::ExtractElement, I::InsertElement, I::ShuffleVector};
+    return i.isBinaryOp() || llvm::is_contained(others, i.getOpcode());
 }
+bool readsSigns(const llvm::Instruction &i) {
+    using I = llvm::Instruction;
+    static constexpr unsigned those[] = {I::SExt, I::SIToFP, I::AShr, I::SDiv, I::SRem};
+    auto *compare = dyn_cast<llvm::ICmpInst>(&i);
+    return compare ? compare->isSigned() : llvm::is_contained(those, i.getOpcode());
+}
+
+nir_def *lane(nir_builder *b, nir_def *x, unsigned n) { return n < x->num_components ? nir_channel(b, x, n) : nir_undef(b, 1, x->bit_size); }
 
 uint32_t mathControl(const llvm::Instruction &instruction) {
     auto *op = dyn_cast<llvm::FPMathOperator>(&instruction);
@@ -169,16 +177,20 @@ nir_block *Translator::block() {
     return created;
 }
 
+void Translator::when(nir_def *condition, llvm::function_ref<void()> then) {
+    nir_block *chosen = block(), *after = block();
+    nir_goto_if(&b, chosen, condition, after);
+    b.cursor = nir_after_block(chosen);
+    then();
+    nir_goto(&b, after);
+    b.cursor = nir_after_block(after);
+}
+
 nir_def *Translator::choose(nir_def *condition, llvm::function_ref<nir_def *()> then, nir_def *otherwise) {
     const unsigned mask = nir_component_mask(otherwise->num_components);
     auto *result = nir_local_variable_create(impl, glsl_vec_type(otherwise->num_components), "choice");
-    nir_block *chosen = block(), *after = block();
     nir_store_var(&b, result, otherwise, mask);
-    nir_goto_if(&b, chosen, condition, after);
-    b.cursor = nir_after_block(chosen);
-    nir_store_var(&b, result, then(), mask);
-    nir_goto(&b, after);
-    b.cursor = nir_after_block(after);
+    when(condition, [&] { nir_store_var(&b, result, then(), mask); });
     return nir_load_var(&b, result);
 }
 
@@ -348,9 +360,8 @@ Value Translator::select(nir_def *condition, const Value &x, const Value &y, llv
     return v;
 }
 
-nir_def *Translator::compare(const llvm::CmpInst &i) {
+nir_def *Translator::compare(const llvm::CmpInst &i, nir_def *x, nir_def *y) {
     using C = llvm::CmpInst;
-    nir_def *x = def(i.getOperand(0)), *y = def(i.getOperand(1));
     if (x->bit_size != y->bit_size) {                  // pointers to different memory: only null compares
         x = nir_u2u64(&b, x);
         y = nir_u2u64(&b, y);
@@ -388,20 +399,31 @@ nir_def *Translator::compare(const llvm::CmpInst &i) {
 }
 
 Value Translator::instruction(const llvm::Instruction &i) {
-    using I = llvm::Instruction;
-    auto x = [&](unsigned n) { return def(i.getOperand(n)); };
     auto *t = i.getType();
     if (t->isSized()) type(t);                         // refuses what NIR has no values of
-    const unsigned bits = t->isPtrOrPtrVectorTy() ? 0 : heldBits(t->getScalarSizeInBits());
-    const bool odd = hasOddWidth(t);
-    if ((odd || llvm::any_of(i.operand_values(), [](const llvm::Value *v) { return hasOddWidth(v->getType()); })) && !leavesOddWidths(i))
+    const unsigned odd = oddWidth(t);
+    if ((odd || llvm::any_of(i.operand_values(), [](const llvm::Value *v) { return oddWidth(v->getType()); })) && !takesOddWidths(i))
         throw Refusal(std::string("The instruction ") + i.getOpcodeName() + " is not supported for integers of other widths than 1, 8, 16, 32 and 64 bits");
+    Value v = emit(i);
+    if (odd) v.def = nir_iand_imm(&b, v.def, llvm::maskTrailingOnes<uint64_t>(odd));
+    return v;
+}
+
+Value Translator::emit(const llvm::Instruction &i) {
+    using I = llvm::Instruction;
+    auto x = [&](unsigned n) {
+        nir_def *operand = def(i.getOperand(n));
+        const unsigned odd = readsSigns(i) ? oddWidth(i.getOperand(n)->getType()) : 0, above = odd ? operand->bit_size - odd : 0;
+        return above ? nir_ishr_imm(&b, nir_ishl_imm(&b, operand, above), above) : operand;
+    };
+    auto *t = i.getType();
+    const unsigned bits = t->isPtrOrPtrVectorTy() ? 0 : heldBits(t->getScalarSizeInBits());
     if (auto *c = dyn_cast<llvm::CallInst>(&i)) return invoke(*c);
     switch (i.getOpcode()) {
     case I::FAdd: return {nir_fadd(&b, x(0), x(1))};
     case I::FSub: return {nir_fsub(&b, x(0), x(1))};
     case I::FMul: return {nir_fmul(&b, x(0), x(1))};
-    case I::FDiv: return {nir_fdiv(&b, x(0), x(1))};
+    case I::FDiv: return {cast<llvm::FPMathOperator>(i).hasAllowReciprocal() ? nir_fdiv(&b, x(0), x(1)) : precise::divide(&b, x(0), x(1))};
     case I::FRem: return {nir_frem(&b, x(0), x(1))};
     case I::FNeg: return {nir_fneg(&b, x(0))};
     case I::Add: return {nir_iadd(&b, x(0), x(1))};
@@ -417,11 +439,11 @@ Value Translator::instruction(const llvm::Instruction &i) {
     case I::And: return {nir_iand(&b, x(0), x(1))};
     case I::Or: return {nir_ior(&b, x(0), x(1))};
     case I::Xor: return {nir_ixor(&b, x(0), x(1))};
-    case I::ICmp: case I::FCmp: return {compare(cast<llvm::CmpInst>(i))};
+    case I::ICmp: case I::FCmp: return {compare(cast<llvm::CmpInst>(i), x(0), x(1))};
     case I::Select: return select(x(0), get(i.getOperand(1)), get(i.getOperand(2)), i.getType());
     case I::Trunc:
         if (bits == 1) return {nir_ine_imm(&b, nir_iand_imm(&b, x(0), 1), 0)};
-        return {odd ? nir_iand_imm(&b, nir_u2uN(&b, x(0), bits), llvm::maskTrailingOnes<uint64_t>(t->getScalarSizeInBits())) : nir_u2uN(&b, x(0), bits)};
+        return {nir_u2uN(&b, x(0), bits)};
     case I::ZExt: return {convertNumber(&b, x(0), 'u', 'u', bits)};
     case I::SExt: return {convertNumber(&b, x(0), 's', 's', bits)};
     case I::FPTrunc: case I::FPExt: return {convertFloat(&b, x(0), i.getOperand(0)->getType(), t)};
@@ -436,17 +458,21 @@ Value Translator::instruction(const llvm::Instruction &i) {
         return {nir_bitcast_vector(&b, x(0), bits)};
     case I::ExtractElement: {
         auto *k = dyn_cast<llvm::ConstantInt>(i.getOperand(1));
-        return {k ? nir_channel(&b, x(0), k->getZExtValue()) : nir_vector_extract(&b, x(0), convertNumber(&b, x(1), 'u', 'u', 32))};
+        return {k ? lane(&b, x(0), k->getZExtValue()) : nir_vector_extract(&b, x(0), convertNumber(&b, x(1), 'u', 'u', 32))};
     }
     case I::InsertElement: {
         auto *k = dyn_cast<llvm::ConstantInt>(i.getOperand(2));
+        if (k && k->getZExtValue() >= x(0)->num_components) return {x(0)};
         return {k ? nir_vector_insert_imm(&b, x(0), x(1), k->getZExtValue()) : nir_vector_insert(&b, x(0), x(1), convertNumber(&b, x(2), 'u', 'u', 32))};
     }
     case I::ShuffleVector: {
         nir_def *l = x(0), *r = x(1), *lanes[NIR_MAX_VEC_COMPONENTS];
-        unsigned count = 0;
-        for (int m : cast<llvm::ShuffleVectorInst>(i).getShuffleMask())
-            lanes[count++] = m < 0 ? nir_undef(&b, 1, l->bit_size) : m < l->num_components ? nir_channel(&b, l, m) : nir_channel(&b, r, m - l->num_components);
+        const int given = cast<llvm::FixedVectorType>(i.getOperand(0)->getType())->getNumElements();
+        const unsigned count = glsl_get_vector_elements(type(t));
+        for (unsigned n = 0; n < count; ++n) {
+            const int m = cast<llvm::ShuffleVectorInst>(i).getMaskValue(n);           // -1 where it does not matter
+            lanes[n] = m < given ? lane(&b, l, m) : lane(&b, r, m - given);
+        }
         return {nir_vec(&b, lanes, count)};
     }
     case I::ExtractValue: {
@@ -467,7 +493,7 @@ Value Translator::instruction(const llvm::Instruction &i) {
         auto &a = cast<llvm::AllocaInst>(i);
         if (!isa<llvm::ConstantInt>(a.getArraySize())) throw Refusal("Private arrays of a variable size are not supported");
         uint64_t count = cast<llvm::ConstantInt>(a.getArraySize())->getZExtValue();
-        auto *g = type(a.getAllocatedType());
+        auto *g = stored(a.getAllocatedType());
         if (count != 1) g = glsl_array_type(g, count, layout.getTypeAllocSize(a.getAllocatedType()));
         return {&nir_build_deref_var(&b, nir_local_variable_create(impl, g, "private"))->def};
     }

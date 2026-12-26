@@ -44,7 +44,7 @@ def run(*args, **options):
 
 def compile_units(vulkan, objects):
     objects.mkdir(parents=True, exist_ok=True)
-    units = sorted((METAL / 'driver').glob('*.mm'))
+    units = sorted((METAL / 'driver').rglob('*.mm'))
     wanted = {unit.stem + '.o' for unit in units}
     for stale in objects.glob('*.o'):
         if stale.name not in wanted:

@@ -14,8 +14,9 @@ public:
     const nir_shader_compiler_options *options() const;
 
     // Consumes the shaders of one Metal stage, in pipeline order: one, or vertex, tessellation control and evaluation. Appends the
-    // code of each and completes the header. A maxTotalThreads of zero leaves the limit of a threadgroup open.
-    void generate(std::vector<nir_shader *> shaders, const shader::CompileKey &, unsigned maxTotalThreads, shader::CompiledStage &, std::vector<uint8_t> &code);
+    // code of each and completes the header. A maxTotalThreads of zero leaves the limit of a threadgroup open. Returns how often the code
+    // reaches private memory.
+    unsigned generate(std::vector<nir_shader *> shaders, const shader::CompileKey &, unsigned maxTotalThreads, shader::CompiledStage &, std::vector<uint8_t> &code);
 
 private:
     struct State;

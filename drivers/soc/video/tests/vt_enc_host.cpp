@@ -355,7 +355,7 @@ void testAnnexBAndAvccAndSbuf()
   assert(codec::parseAvc(avcC, avcCLen, decodedCfg));
   assert(decodedCfg.s.width == 320 && decodedCfg.s.height == 240);
   codec::Picture pic;
-  assert(codec::accessUnit(avcc, avccLen, decodedCfg, &pic));
+  assert(codec::accessUnit(avcc, avccLen, decodedCfg, pic));
   assert(pic.idr);
 
   // Serialize IDR =sbf (with fdsc) and cross-verify against Sm8750VideoVTContract.h!
@@ -608,8 +608,7 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(sm8750video::hevc::config(hvcC, hvcCLen, cfg));
     assert(cfg.s.width == 1920 && cfg.s.height == 1080 && cfg.s.depth == 8);
     assert(cfg.hfiProfile() == 0 && cfg.hfiTier() == 0 && cfg.hfiLevel() == 5);
-    sm8750video::hevc::Picture pic;
-    assert(sm8750video::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
+    assert(sm8750video::hevc::accessUnit(hvcc, hvccLen) == 19);
 
     // Serialize HEVC IDR sbuf and reverse-validate through vtcontract::sampleFormat()!
     codec::Config decodedCfg;
@@ -631,7 +630,7 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(convertHevcAnnexBToHvcc(pAnnex.data(), uint32_t(pAnnex.size()),
                                    hvcc, sizeof hvcc, pLen, ps, pSync, pUpd));
     assert(!pSync && !pUpd);
-    assert(sm8750video::hevc::accessUnit(hvcc, pLen, cfg, &pic) && !pic.idr);
+    assert(sm8750video::hevc::accessUnit(hvcc, pLen) == 1);
 
     std::vector<uint8_t> craAnnex{0, 0, 0, 1};
     craAnnex.insert(craAnnex.end(), craSlice.begin(), craSlice.end());
@@ -673,8 +672,7 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     sm8750video::hevc::Config cfg;
     assert(sm8750video::hevc::config(hvcC, hvcCLen, cfg));
     assert(cfg.s.depth == 10 && cfg.hfiProfile() == 2 && cfg.hfiLevel() == 8 && cfg.s.width == 3840 && cfg.s.height == 2160);
-    sm8750video::hevc::Picture pic;
-    assert(sm8750video::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
+    assert(sm8750video::hevc::accessUnit(hvcc, hvccLen) == 19);
   }
   std::printf("vt_enc_host: HEVC 8+10-bit encs, settings, Annex-B -> HVCC/hvcC (Sm8750VideoHEVC.h) & sbuf PASS\n");
 }

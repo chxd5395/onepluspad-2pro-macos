@@ -2,6 +2,7 @@
 // The backend against the kernel of fake_kernel.h, with the machine code shaders.cpp wrote: what it asks of the kernel, and what its command
 // streams tell the GPU.
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -300,7 +301,7 @@ static void beginPass(VkCommandBuffer buffer, const Picture &target, VkRect2D ar
 }
 
 static void draw(VkCommandBuffer buffer, VkPipeline pipeline, VkExtent2D size, uint32_t mark = 0) {
-    const uint32_t constants[shader::pushConstantBytes / 4] = {mark};
+    const uint32_t constants[shader::pushConstantBytes(false) / 4] = {mark};
     const VkViewport viewport = {0, 0, float(size.width), float(size.height), 0, 1};
     const VkRect2D scissor = {{0, 0}, size};
     vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -444,6 +445,126 @@ static void onlyShadersThatReadAttachmentsPayForOrder(Queue *queue) {
     CHECK(!a.sysmemOnly && b.sysmemOnly >= b.draws);
     vkDestroyPipeline(device->handle, plain, nullptr);
     vkDestroyPipeline(device->handle, fetches, nullptr);
+    destroy(target);
+}
+
+// What the hardware is told at each draw of a pass: its registers and the packet.
+struct DrawSeen {
+    std::map<uint32_t, uint32_t> registers;
+    std::vector<uint32_t> packet;
+    bool operator==(const DrawSeen &) const = default;
+};
+static std::vector<DrawSeen> drawsOf(const fake::Job &job) {
+    std::vector<DrawSeen> draws;
+    Streams streams([&](const Packet &packet) {
+        if (packet.opcode == CP_DRAW_INDX_OFFSET) draws.push_back({packet.registers, packet.payload});
+    });
+    streams.run(job);
+    return draws;
+}
+
+static void drawsFromMemoryAreLikeOthers(Queue *queue) {
+    const Picture target = picture(1024, 1024);
+    VkPipeline pipeline = graphics("fragment0");
+    const shader::DrawCommands commandsOf = shader::DrawCommands::make(6, false, 3, 2), inheriting = shader::DrawCommands::make(6, true, 3, 2);
+    CHECK(commandsOf.stride == 192 && inheriting.stride == 88 && !inheriting.draw);
+    const Allocation memory = allocation(8192, Storage::Shared, 256), vertices = allocation(4096);
+    const Allocation scratch = allocation(rangeScratchBytes), range = allocation(8);
+
+    // Each of these is drawn both ways. The index buffer is bound as large as the draw.
+    const CommandDraw wanted[] = {{0, 5, 2, 7, 3}, {4, 9, 1, uint32_t(-2), 1, 2, vertices.address + 64}, {2, 6, 1, 0, 0, 4, vertices.address + 128}, {3, 12, 4, 1, 0, 4, vertices.address}};
+    const auto pass = [&](auto body) {
+        VkCommandBuffer buffer = commands();
+        beginPass(buffer, target, {{0, 0}, {1024, 1024}});
+        const Memory bound[] = {{vertices.address + 256, 3840}, {vertices.address + 512, 3584}, {vertices.address + 768, 3328}};
+        bindVertexBuffers(buffer, 0, bound, nullptr);
+        draw(buffer, pipeline, {1024, 1024}, 1);
+        body(buffer);
+        draw(buffer, pipeline, {1024, 1024}, 1);
+        vkCmdEndRendering(buffer);
+        CHECK(run(queue, buffer));
+        std::vector<DrawSeen> draws = drawsOf(fake::jobs.back());
+        recycle(device, buffer);
+        return draws;
+    };
+    const std::vector<DrawSeen> plain = pass([&](VkCommandBuffer buffer) {
+        for (const CommandDraw &one : wanted) {
+            if (!one.indexBytes) {
+                vkCmdDraw(buffer, one.count, one.instances, one.baseVertex, one.baseInstance);
+                continue;
+            }
+            bindIndices(buffer, {one.indices, one.count * one.indexBytes}, one.indexBytes == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(buffer, one.count, one.instances, 0, int32_t(one.baseVertex), one.baseInstance);
+        }
+    });
+    CHECK(plain.size() % 6 == 0 && plain.size());
+
+    const auto fill = [&](const shader::DrawCommands &layout) {
+        clear(layout, memory.contents, memory.address);
+        for (uint32_t i = 0; i < 4; i++) {
+            void *command = static_cast<char *>(memory.contents) + sizeof layout + (i + 1) * layout.stride;
+            if (layout.vertexBuffers) {
+                for (uint32_t n = 0; n < 3; n++) setVertexBuffer(command, n, vertices.address + 256 * (n + 1));
+                setFragmentBuffer(layout, command, 1, 0x123456789a00);
+            }
+            setDraw(layout, command, &wanted[i]);
+        }
+    };
+    // Except for what a command has of its own, which is looked at below: the topology, the size of a vertex buffer and more push constants.
+    // Like an indirect draw it also drops the numbers that an earlier draw would have the vertex function told.
+    const auto alike = [&](DrawSeen a, DrawSeen b, bool indexed, uint32_t type) {
+        std::vector<uint32_t> own = {REG_A8XX_PC_RESTART_INDEX, REG_A8XX_SP_UPDATE_CNTL};
+        for (uint32_t i = 4; i < 10; i++) own.push_back(REG_A8XX_SP_SHARED_CONSTANT_GFX(i));
+        for (uint32_t i = 0; i < 3; i++) own.push_back(REG_A6XX_VFD_VERTEX_BUFFER_SIZE(i));
+        for (uint32_t at : own) {
+            a.registers.erase(at);
+            b.registers.erase(at);
+        }
+        if (indexed) b.registers[REG_A8XX_PC_CNTL] = b.registers[REG_A8XX_VPC_PC_CNTL] = 0;
+        const uint32_t kept = CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__MASK | (indexed ? 0 : CP_DRAW_INDX_OFFSET_0_INDEX_SIZE__MASK);
+        a.packet[0] = (a.packet[0] & ~kept) | (b.packet[0] & kept);
+        for (const auto &[at, value] : a.registers)
+            if (!b.registers.contains(at) || b.registers[at] != value) fprintf(stderr, "draw of type %u: register %#x is %#x, not %#x\n", type, at, b.registers[at], value);
+        for (size_t i = 0; i < a.packet.size() && i < b.packet.size(); i++)
+            if (a.packet[i] != b.packet[i]) fprintf(stderr, "draw of type %u: word %zu is %#x, not %#x\n", type, i, b.packet[i], a.packet[i]);
+        return a == b;
+    };
+    for (const auto &layout : {commandsOf, inheriting}) {
+        fill(layout);
+        const uint32_t ranges[][2] = {{0, 6}, {1, 4}, {3, 2}, {1, 0}};
+        for (const auto &some : ranges) {
+            const std::vector<DrawSeen> seen = pass([&](VkCommandBuffer buffer) {
+                if (!some[0]) return adreno::draw(buffer, memory.address, layout.stride, 0, 6);
+                memcpy(range.contents, some, sizeof some);
+                memset(scratch.contents, 0, rangeScratchBytes);
+                adreno::draw(buffer, memory.address, layout.stride, range.address, {scratch.contents, scratch.address});
+            });
+            const size_t skipped = some[0] ? some[0] - 1 : 0, each = std::min(some[1], 4u) + 2;
+            CHECK(seen.size() == plain.size() / 6 * each);
+            for (size_t i = 0; i < seen.size(); i++) {
+                if (i % each == 0 || i % each + 1 == each) {
+                    CHECK(alike(plain[i / each * 6 + (i % each ? 5 : 0)], seen[i], false, 3));
+                    continue;
+                }
+                const size_t draw = i % each + skipped;
+                const CommandDraw &one = wanted[draw - 1];
+                CHECK(alike(plain[i / each * 6 + draw], seen[i], one.indexBytes, one.type));
+                auto registers = seen[i].registers;
+                const auto constant = [&](uint32_t n) { return registers[REG_A8XX_SP_SHARED_CONSTANT_GFX(n)] | uint64_t(registers[REG_A8XX_SP_SHARED_CONSTANT_GFX(n + 1)]) << 32; };
+                CHECK(constant(8) == (one.baseVertex | uint64_t(one.baseInstance) << 32));
+                CHECK(((seen[i].packet[0] & CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__MASK) == std::array{DI_PT_POINTLIST, DI_PT_LINELIST, DI_PT_LINESTRIP, DI_PT_TRILIST, DI_PT_TRISTRIP}[one.type]));
+                CHECK(registers[REG_A8XX_PC_CNTL] == (one.indexBytes && (one.type == 2 || one.type == 4)) && registers[REG_A8XX_PC_CNTL] == registers[REG_A8XX_VPC_PC_CNTL]);
+                CHECK(!one.indexBytes || registers[REG_A8XX_PC_RESTART_INDEX] == (one.indexBytes == 2 ? 0xffff : ~0u));
+                if (!layout.vertexBuffers) continue;
+                const uint64_t command = memory.address + sizeof layout + draw * layout.stride;
+                CHECK(constant(4) == command + layout.fragmentTable && constant(6) == command + layout.vertexTable);
+                const uint64_t *table = reinterpret_cast<const uint64_t *>(fake::find(command)->memory + (constant(4) - fake::find(command)->iova));
+                CHECK(!table[0] && table[2] == 0x123456789a00);
+            }
+        }
+    }
+    for (const Allocation &each : {memory, vertices, scratch, range}) free(device, each);
+    vkDestroyPipeline(device->handle, pipeline, nullptr);
     destroy(target);
 }
 
@@ -928,7 +1049,7 @@ static void theShaderSeesTheThreadgroup(Queue *queue) {
 static void conversionsCoverEveryTexel(Queue *queue) {
     CHECK(canConvert(device) && canConvert(device));
     const Allocation rows = allocation(sizeof(CodedRows));
-    for (Conversion conversion : {Conversion::Decode, Conversion::Encode}) {
+    for (Conversion conversion : {Conversion::Decode, Conversion::Encode, Conversion::Copy}) {
         VkCommandBuffer buffer = commands();
         convert(device, buffer, conversion, rows.address, 37, 5);
         CHECK(run(queue, buffer));
@@ -1165,6 +1286,7 @@ int main(int, char **arguments) {
     anyAllocationMayBeRefused(queue);
     theHeapMovesUnderCommandsBeingRecorded(queue);
     onlyShadersThatReadAttachmentsPayForOrder(queue);
+    drawsFromMemoryAreLikeOthers(queue);
     memorylessPicturesTakeNoMemory(queue);
     memorylessMemoryGetsItsPagesOnce(queue);
     aBarrierForVertexFunctionsLeavesTileMemory(queue);

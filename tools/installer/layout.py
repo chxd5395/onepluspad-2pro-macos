@@ -34,6 +34,8 @@ LINUX_ROOTFS_NAME = 'linux_rootfs'
 MACOS_NAME = 'macos'
 LAYOUT_SYSTEMS = runpy.run_path(str(REPO / 'boot/menu/config.py'))['LAYOUTS']
 LAYOUTS = tuple(LAYOUT_SYSTEMS)
+PARTITIONS = {'android': ['userdata'], 'linux': [LINUX_ROOTFS_NAME, 'linux_data'], 'macos': [MACOS_NAME]}
+LEAST_GIB = {'android': CFG['android_gib'], 'linux': CFG['linux_root_gib'] + 1, 'macos': CFG['macos_gib']}
 TYPES = {'userdata': ANDROID, LINUX_ROOTFS_NAME: LINUX, 'linux_data': LINUX,
          ESP_NAME: EFI, NVRAM_NAME: NVRAM, MACOS_NAME: APFS}
 
@@ -215,6 +217,12 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     required = SECTOR * (1 + (blocks + 32767) // 32768 + blocks)
     need(parts[-1].size >= required, f'The system disk store needs {required} bytes; partition has {parts[-1].size}')
     return Table(table.sectors, table.last, table.guid, parts)
+
+
+def shares(table, layout):
+    """The whole GiB each system of LAYOUT has in TABLE, in the order of their partitions."""
+    return {system: sum(table.part(name).size for name in names) // GIB
+            for system, names in PARTITIONS.items() if system in LAYOUT_SYSTEMS[layout]}
 
 
 def stock(table):

@@ -42,7 +42,8 @@ struct A830IbState {uint64_t ib1Base,ib2Base;uint32_t ib1Rem,ib2Rem;};
 enum A830Gate : uint8_t {A830GateOpen,A830GateRecovering,A830GateLost};
 
 /* Whether a client's job can cause the fault: a GMU fault, an HFI exchange, the fenced WPTR write, a slumber or wake and the S8 self-test are
- * the driver's own. */
+ * the driver's own. With the watchdog it is one that keeps the shader cores busy: a CP that stands still between them, or does not get to
+ * another ring, can be the driver's fault as well, and the job is blamed when that happens to it twice. */
 static inline bool A830FaultBlamesClient(uint8_t cause)
 {
     return cause==A830FaultHang || cause==A830FaultCpHwError || cause==A830FaultWatchdog;
@@ -54,7 +55,7 @@ struct A830RecoveryOps {
     void (*irqRestore)(void *context);                                /* A830Irq: armcpu_spi_enable the storm-guarded lines */
     /* A830Cp: read a _PIPE register through CP_APERTURE_CNTL_HOST under the MMIO lock (aperture written back to 0). */
     IOReturn (*readPipe)(void *context,uint8_t pipe,uint32_t reg,uint32_t *value);
-    /* A830Cp/A830Smmu: per-pipe CP fault registers, CB0/CB2 FSR/FAR into the snapshot (may be null). */
+    /* A830Smmu: CB0/CB2 FSR/FAR into the snapshot (may be null). */
     void (*snapshot)(void *context,A830HangSnapshot *snapshot);
     /* The GPU stopped, no fence moves: which job is given up (blame: the job the GPU stood in can be at fault). Returns the jobs given
      * up; *replayed: those that run again after the gate opens. */
@@ -65,9 +66,6 @@ struct A830RecoveryOps {
 struct A830RecoveryConfig {
     uint32_t watchdogPeriodMs=250;  /* progress check while work is in flight: Linux msm_gpu.h DRM_MSM_HANGCHECK_DEFAULT_PERIOD, halved */
     uint32_t stuckMs=500;           /* the CP does not move and nothing behind it is busy: the same period */
-    /* The CP does not move because shaders run (RBBM_STATUS GPU_BUSY_IGN_AHB_CP): one dispatch may take seconds. A GPU that does not move
-     * at all raises HANG_DETECT itself long before; this ends an endless shader. Linux amdgpu lockup_timeout: 10000. */
-    uint32_t busyMs=10000;
     uint32_t gbifTimeoutUs=100000;  /* each GBIF halt acknowledgement */
 };
 
@@ -137,7 +135,7 @@ private:
     uint64_t pendingDetail_=0;
     bool lost_=false,running_=false,initialized_=false;
     /* watchdog */
-    uint64_t wdProgress_=0,wdBusy_=0;   /* when the CP last moved; when it did or something behind it was busy */
+    uint64_t wdBusy_=0;                 /* when the CP last moved or something behind it was busy */
     uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0;
     uint64_t wdIb1_=0;
     bool wdArmed_=false;

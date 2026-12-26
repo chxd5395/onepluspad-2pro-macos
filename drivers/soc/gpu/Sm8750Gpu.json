@@ -31,7 +31,8 @@
       "IOMatchCategory": "IOAccelerator",
       "MetalPluginName": "TurnipMetal",
       "MetalPluginClassName": "TurnipMetalDevice",
-      "IOGLBundleName": "AppleMetalOpenGLRenderer"
+      "IOGLBundleName": "AppleMetalOpenGLRenderer",
+      "gpu-core-count": 6
     }
   },
   "vtable": {

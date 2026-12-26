@@ -159,7 +159,7 @@ def assemble(os_image, disk, logical, uuids, mkapfs, container=None, scratch=Non
     if not Path(disk).exists():
         with open(disk, 'xb') as handle:
             handle.truncate(logical)
-    end = main[0] + (container or main[1])
+    end = main[0] + container if container else logical
     with open(disk, 'r+b') as handle:
         for offset, data in gpt(logical):
             if offset < end:

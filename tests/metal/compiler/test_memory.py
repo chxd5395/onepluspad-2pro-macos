@@ -21,11 +21,11 @@ define void @test(ptr addrspace(1) %b) {{
 '''), lab.COMPUTE)
 
 
-def run(body, words, declarations=''):
-    """What one thread makes of the buffer %b that holds these words."""
+def run(body, words, declarations='', at=0):
+    """What one thread makes of a buffer that holds these words, with %b the word it is bound at."""
     nir, header = compile(body, declarations)
     memory = lab.Buffer(struct.pack(f'<{len(words)}i', *words))
-    lab.dispatch(nir, header, lab.record(header, lab.Heap(), {0: memory.address}), (1, 1, 1), (1, 1, 1))
+    lab.dispatch(nir, header, lab.record(header, lab.Heap(), {0: memory.address + 4 * at}), (1, 1, 1), (1, 1, 1))
     return list(struct.unpack(f'<{len(words)}i', memory.bytes()))
 
 
@@ -130,6 +130,55 @@ store i32 %x, ptr addrspace(1) %t
 '''
         self.assertEqual([109, 101, 102, 103, 104, 111, 106, 107, 108, 109, 102, 111], run(body, [11, *range(101, 112)]))
 
+    def test_that_start_before_the_buffer(self):
+        """A window over padded data begins ahead of them; only what lies inside is read."""
+        body = '''%i = load i32, ptr addrspace(1) %b
+%d = sext i32 %i to i64
+%before = getelementptr i32, ptr addrspace(1) %b, i64 %d
+%near = getelementptr i32, ptr addrspace(1) %before, i64 4
+%v = load i32, ptr addrspace(1) %near
+br label %loop
+loop:
+%n = phi i32 [ 0, %0 ], [ %m, %next ]
+%p = phi ptr addrspace(1) [ %before, %0 ], [ %q, %next ]
+%sum = phi i32 [ %v, %0 ], [ %total, %next ]
+%inside = icmp sgt i32 %n, 2
+br i1 %inside, label %read, label %next
+read:
+%x = load i32, ptr addrspace(1) %p
+br label %next
+next:
+%w = phi i32 [ 0, %loop ], [ %x, %read ]
+%total = add i32 %sum, %w
+%q = getelementptr i32, ptr addrspace(1) %p, i64 1
+%m = add i32 %n, 1
+%more = icmp slt i32 %m, 6
+br i1 %more, label %loop, label %done
+done:
+%o = getelementptr i32, ptr addrspace(1) %b, i64 5
+store i32 %total, ptr addrspace(1) %o
+'''
+        self.assertEqual([-2, 10, 200, 3000, 0, 3410], run(body, [-2, 10, 200, 3000, 0, 0]))
+
+    def test_back_from_where_the_buffer_is_bound(self):
+        body = '''%i = load i32, ptr addrspace(1) %b
+%d = sext i32 %i to i64
+%p = getelementptr i32, ptr addrspace(1) %b, i64 %d
+%v = load i32, ptr addrspace(1) %p
+%q = getelementptr i32, ptr addrspace(1) %b, i64 -1
+store i32 %v, ptr addrspace(1) %q
+'''
+        self.assertEqual([40, 50, 40, -3], run(body, [40, 50, 60, -3], at=3))
+
+    def test_back_by_records_of_three_words(self):
+        body = '''%i = load i32, ptr addrspace(1) %b
+%d = sext i32 %i to i64
+%p = getelementptr %three, ptr addrspace(1) %b, i64 %d, i32 1
+%v = load i32, ptr addrspace(1) %p
+store i32 %v, ptr addrspace(1) %b
+'''
+        self.assertEqual([11, 12, 13, 14, 15, 16, 12], run(body, [11, 12, 13, 14, 15, 16, -2], '%three = type { i32, i32, i32 }\n', at=6))
+
     def test_to_a_constant_table_is_not_kept_in_memory(self):
         source = '''%x = alloca [2 x ptr addrspace(2)]
 %i = load i32, ptr addrspace(1) %b
@@ -141,6 +190,49 @@ store i32 %v, ptr addrspace(1) %b
 '''
         with self.assertRaisesRegex(lab.Refused, 'constant table'):
             compile(source, '@table = internal addrspace(2) constant [2 x i32] [i32 5, i32 6]\n')
+
+    def test_in_a_constant_table(self):
+        """Shapes that name their points, one of which names the next: reached with an index that only the GPU knows."""
+        tables = '''%shape = type { i32, ptr addrspace(2), ptr addrspace(2) }
+@line = internal addrspace(2) constant [2 x i32] [i32 5, i32 6]
+@square = internal addrspace(2) constant [4 x i32] [i32 11, i32 12, i32 13, i32 14]
+@shapes = internal addrspace(2) constant [3 x %shape] [
+%shape { i32 2, ptr addrspace(2) @line, ptr addrspace(2) getelementptr ([3 x %shape], ptr addrspace(2) @shapes, i64 0, i64 1) },
+%shape { i32 3, ptr addrspace(2) getelementptr ([4 x i32], ptr addrspace(2) @square, i64 0, i64 1), ptr addrspace(2) null }, %shape zeroinitializer]
+'''
+        source = '''%i = load i32, ptr addrspace(1) %b
+%o = getelementptr i32, ptr addrspace(1) %b, i64 1
+%n = load i32, ptr addrspace(1) %o
+%s = getelementptr [3 x %shape], ptr addrspace(2) @shapes, i32 0, i32 %i
+%nextAt = getelementptr %shape, ptr addrspace(2) %s, i32 0, i32 2
+%next = load ptr addrspace(2), ptr addrspace(2) %nextAt
+%last = icmp eq ptr addrspace(2) %next, null
+%t = select i1 %last, ptr addrspace(2) %s, ptr addrspace(2) %next
+%whole = load %shape, ptr addrspace(2) %t
+%points = extractvalue %shape %whole, 1
+%none = icmp eq ptr addrspace(2) %points, null
+br i1 %none, label %store, label %read
+read:
+%p = getelementptr i32, ptr addrspace(2) %points, i32 %n
+%v = load i32, ptr addrspace(2) %p
+br label %store
+store:
+%r = phi i32 [ 0, %0 ], [ %v, %read ]
+store i32 %r, ptr addrspace(1) %b
+'''
+        for i, n, want in ((0, 0, 12), (0, 2, 14), (1, 1, 13), (2, 0, 0)):
+            self.assertEqual([want, n], run(source, [i, n], tables))
+        first = '''%s = getelementptr [3 x %shape], ptr addrspace(2) @shapes, i32 0, i32 0, i32 1
+%points = load ptr addrspace(2), ptr addrspace(2) %s
+%p = getelementptr i32, ptr addrspace(2) %points, i32 1
+%v = load i32, ptr addrspace(2) %p
+store i32 %v, ptr addrspace(1) %b
+'''
+        self.assertEqual([6], run(first, [0], tables))
+        with self.assertRaisesRegex(lab.Refused, 'address of callee'):
+            compile('''%f = load ptr, ptr addrspace(2) @functions
+store i32 1, ptr addrspace(1) %b
+''', 'declare void @callee()\n@functions = internal addrspace(2) constant [1 x ptr] [ptr @callee]\n')
 
     def test_to_a_constant_table_is_not_null(self):
         source = '''%i = load i32, ptr addrspace(1) %b
@@ -169,6 +261,56 @@ end:
 ret void
 }
 '''))
+
+    def test_to_floats_written_as_integers(self):
+        body = '''%x = alloca [4 x float]
+br label %fill
+fill:
+%i = phi i32 [0, %0], [%n, %fill]
+%from = getelementptr i32, ptr addrspace(1) %b, i32 %i
+%v = load i32, ptr addrspace(1) %from
+%to = getelementptr [4 x float], ptr %x, i32 0, i32 %i
+store i32 %v, ptr %to
+%n = add i32 %i, 1
+%more = icmp ult i32 %n, 4
+br i1 %more, label %fill, label %sum, !llvm.loop !90
+sum:
+%last = getelementptr [4 x float], ptr %x, i32 0, i32 3
+%f = load float, ptr %last
+%twice = fadd float %f, %f
+store float %twice, ptr addrspace(1) %b
+'''
+        self.assertEqual([0x41000000, 0, 0, 0x40800000], run(body, [0, 0, 0, 0x40800000], '!90 = distinct !{!90, !{!"llvm.loop.unroll.full"}}\n'))
+
+    def test_by_lanes_counted_through_an_array_of_vectors(self):
+        body = '''%x = alloca [2 x <2 x float>]
+%first = load <2 x float>, ptr addrspace(1) %b
+store <2 x float> %first, ptr %x
+%rest = getelementptr <2 x float>, ptr addrspace(1) %b, i32 1
+%second = load <2 x float>, ptr addrspace(1) %rest
+%upper = getelementptr [2 x <2 x float>], ptr %x, i32 0, i32 1
+store <2 x float> %second, ptr %upper
+br label %each
+each:
+%i = phi i32 [0, %0], [%n, %each]
+%lane = getelementptr [2 x <2 x float>], ptr %x, i32 0, i32 0, i32 %i
+%v = load float, ptr %lane
+%more = fadd float %v, 1.0
+store float %more, ptr %lane
+%n = add i32 %i, 1
+%again = icmp ult i32 %n, 4
+br i1 %again, label %each, label %done
+done:
+%low = load <2 x float>, ptr %x
+%high = load <2 x float>, ptr %upper
+%last = getelementptr [2 x <2 x float>], ptr %x, i32 0, i32 0, i32 3
+%l = load float, ptr %last
+%sum = insertelement <2 x float> %high, float %l, i32 0
+store <2 x float> %low, ptr addrspace(1) %b
+store <2 x float> %sum, ptr addrspace(1) %rest
+'''
+        floats = lambda *x: list(struct.unpack(f'<{len(x)}I', struct.pack(f'<{len(x)}f', *x)))
+        self.assertEqual(floats(2, 3, 5, 5), run(body, floats(1, 2, 3, 4)))
 
     def test_into_variables_make_the_same_code_every_time(self):
         source = '%i = load i32, ptr addrspace(1) %b\n' + ''.join(f'''%x{n} = alloca [{n + 2} x i32]

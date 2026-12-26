@@ -40,8 +40,8 @@ int sm8750_video_native_open(uint32_t *session);
 int sm8750_video_native_prepare(uint32_t session, const sm8750video::codec::Config *format);
 // Worker-only. First submit completes PSC/output setup;
 // subsequent submissions return 1 for input back-pressure, without mutation.
-int sm8750_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t size, uint64_t token,
-                              const sm8750video::codec::Config *format);
+// shown: whether the access unit gives a picture, which a VP9 or AV1 one need not.
+int sm8750_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t size, uint64_t token, bool shown);
 // Always pump HFI, including while the guest owes Dbuf/Demt. 0=picture, 1=none.
 int sm8750_video_native_poll(uint32_t session, sm8750video::native::Frame *frame);
 int sm8750_video_native_frame_release(uint32_t session, sm8750video::native::Frame *frame);

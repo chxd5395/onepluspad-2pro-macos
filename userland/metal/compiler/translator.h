@@ -28,12 +28,19 @@ struct Value {
 
 inline unsigned heldBits(unsigned bits) { return bits == 1 ? 1 : std::max(8u, unsigned(llvm::PowerOf2Ceil(bits))); }     // of an integer's width
 
+// An 8x8 matrix is a vector of 64 lanes, of which a thread holds the first two: matrix.cpp says which elements those are.
+inline bool isMatrix(const llvm::Type *t) {
+    auto *v = llvm::dyn_cast<llvm::FixedVectorType>(t);
+    auto *lane = v && v->getNumElements() == 64 ? v->getElementType() : nullptr;
+    return lane && (lane->isFloatTy() || lane->isHalfTy() || lane->isBFloatTy() || lane->isIntegerTy(1));
+}
+
 enum AddressSpace { Private = 0, Device = 1, Constant = 2, Threadgroup = 3, Imageblock = 4, Resources = 8 };
 
 // So many words of a stage's argument record, more bytes past offset.
 nir_def *loadRecord(nir_builder *, shader::Stage, uint32_t offset, unsigned words, nir_def *more = nullptr);
 
-nir_def *loadInstance(nir_builder *);                  // Metal's instance_id, which counts from the base instance
+nir_def *loadInstance(nir_builder *, nir_def *base);   // Metal's instance_id, which counts from the base instance
 
 // What precedes a post-tessellation vertex function, in tessellation.cpp: Vulkan's vertex and control stages. They hand it the patch
 // and the instance it belongs to at patchLocation.
@@ -65,6 +72,7 @@ public:
 
     // memory.cpp
     const glsl_type *type(llvm::Type *);
+    const glsl_type *stored(llvm::Type *);             // as memory holds it
     static bool inBuffers(unsigned space) { return space == Device || space == Constant || space == Resources; }
     static unsigned pointerBits(const llvm::Type *t) { return inBuffers(t->getPointerAddressSpace()) ? 64 : 32; }
     nir_deref_instr *deref(const llvm::Value *pointer, llvm::Type *pointee, unsigned align = 0);
@@ -82,6 +90,7 @@ public:
     std::optional<unsigned> codedTexture(const llvm::Value *);            // its index, for one that TextureCodes describes
     nir_def *samplerSlot(const llvm::Value *sampler, bool integers);      // for a texture of integers or not
     nir_def *plainSampler(VkFilter);                                      // one that assignArguments foresaw
+    void when(nir_def *condition, llvm::function_ref<void()> then);
     nir_def *choose(nir_def *condition, llvm::function_ref<nir_def *()> then, nir_def *otherwise);       // vectors of 32-bit floats
 
 private:
@@ -95,8 +104,9 @@ private:
     Value callLinked(const llvm::CallInst &);
     Value invoke(const llvm::CallInst &);
     Value instruction(const llvm::Instruction &);
+    Value emit(const llvm::Instruction &);
     void branch(const llvm::Instruction *terminator, std::unordered_map<const llvm::BasicBlock *, nir_block *> &, nir_block *after);
-    nir_def *compare(const llvm::CmpInst &);
+    nir_def *compare(const llvm::CmpInst &, nir_def *x, nir_def *y);
     Value select(nir_def *condition, const Value &, const Value &, llvm::Type *);
     nir_block *block();
     void addLeaves(llvm::Type *, bool inShader, Leaves &);
@@ -106,7 +116,9 @@ private:
 
     // memory.cpp
     nir_def *global(const llvm::GlobalVariable *);
+    nir_variable *variableOf(const llvm::GlobalVariable *);
     nir_def *address(const llvm::GEPOperator &);
+    nir_def *bytes(const llvm::Value *index, uint64_t stride);
     bool inShader(const llvm::Value *pointer);         // whether it leads to the shader's own memory
     nir_variable_mode mode(const llvm::Value *pointer);
     nir_constant *initializer(const llvm::Constant *);
@@ -120,6 +132,7 @@ private:
     std::optional<unsigned> varying(const Item &);
     nir_def *patchInput(unsigned lane);
     Value slots(const Input &, llvm::Type *, unsigned index);
+    nir_def *added(nir_def *base, uint32_t offset);    // what a command adds to a first vertex or instance, from that push constant
     uint32_t recordOffset(const Input &, unsigned index);
     std::optional<unsigned> tableElement(nir_def *slot);
     nir_def *shaderInput(unsigned location, llvm::Type *, const Item *);
@@ -136,6 +149,8 @@ private:
     Frame *frame = nullptr;
     std::vector<const llvm::Function *> calls;         // the functions being inlined
     std::unordered_map<const llvm::GlobalVariable *, nir_variable *> globals;
+    unsigned tableBytes = 16;                          // of the constant tables so far; none is at zero, the null pointer
+    bool addressesInTables = false;
     std::unordered_map<const llvm::Type *, const glsl_type *> types;
     std::unordered_map<const nir_def *, unsigned> codedSlots;             // of the coded textures, by the value that holds the slot
     struct Table { uint32_t offset; unsigned first; bool addresses; };

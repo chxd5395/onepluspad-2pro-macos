@@ -79,7 +79,7 @@ struct GpuConnection {
     /* Unfinished ones: 64 queues of 64 command buffers, an MTLCommandQueue's default. */
     enum : uint32_t {MaxJobs=4096};
     /* A program that hangs the GPU so many times, each within HangMemory of the last, gets no more of it (what Metal calls
-     * MTLCommandBufferErrorAccessRevoked): an endless shader stops everybody for A830RecoveryConfig::busyMs. The render server always does,
+     * MTLCommandBufferErrorAccessRevoked): an endless shader stops everybody for A830Rings::SwitchNs. The render server always does,
      * or the screen is gone. */
     enum : uint32_t {MaxHangs=3};
     static constexpr uint64_t HangMemory=UINT64_C(60000000000);   /* ns */
@@ -94,11 +94,14 @@ struct GpuConnection {
     size_t capacity=0,free_from=0;                     /* no free entry below free_from */
     GpuJob *first=nullptr,*last=nullptr;               /* unfinished, in the order of submission */
     uint64_t submitted=0;
+    uint64_t used=0;                                   /* the GPU time its jobs have had, as A830Rings counts it */
     uint32_t unfinished=0,hangs=0;
     uint64_t hung_at=0;
     GpuBuffer *idle=nullptr,**idle_last=&idle;         /* closed, or to be made purgeable, once the GPU is done with them */
     uint64_t bytes=0;                                  /* of wired buffers */
     GpuConnection *next=nullptr;
+
+    bool revoked() const {return hangs>=MaxHangs && !render_server;}
 };
 
 class GpuDevice final {
@@ -113,7 +116,8 @@ public:
     /* After close, once no call uses the connection. */
     void forget(GpuConnection *);
 
-    void info(const GpuConnection *c,GpuInfo *out) const {*out=config_.info;out->budget_bytes-=keptFrom(c->render_server);}
+    /* A program hears of what the render server's reserve, and as much again for the windows and the other programs, leave. */
+    void info(const GpuConnection *c,GpuInfo *out) const {*out=config_.info;if(!c->render_server)out->budget_bytes-=2*config_.render_reserve;}
     IOReturn createBo(GpuConnection *,void *task,const GpuBoCreate &,GpuBoCreated *);
     IOReturn setBoState(GpuConnection *,const GpuBoState &,uint32_t *before);
     IOReturn createQueue(GpuConnection *,GpuQueueCreated *);
@@ -132,7 +136,8 @@ public:
     void completed() {if(started_)scheduler_.complete();}
     /* Soon after it, on a thread: references go, waiting jobs get their turn. */
     void retired();
-    /* About once a second: surfaces nothing used since the last tick give their pages back, and a lost interrupt is made good. */
+    /* About once a second: surfaces nothing used since the last tick give their pages back, a lost interrupt is made good, and a job that
+     * never ends is found. */
     void tick();
 
     /* A recovery, in this order; the GPU stops between halt and rewind. */
@@ -162,7 +167,7 @@ private:
     GpuSurface *asked_=nullptr,**asked_last_=&asked_;  /* in the order they were asked for */
     GpuTimes submits_,arrivals_;                       /* of a submission's call; from asking for a surface's pages until they are the GPU's */
     uint32_t longest_[3]={};                           /* the longest submission's parts, us: its place in the line, the marks, the ring */
-    uint32_t next_id_=1,ticks_=0,faults_=0;
+    uint32_t next_id_=1,ticks_=0,probed_=0,faults_=0;
     uint64_t wired_=0,surface_bytes_=0;                /* all pages the GPU holds, and the surfaces' part */
     uint64_t clock_zero_=0,clock_at_=0;                /* GpuPage::clock_zero, and when it was found */
     uint64_t clock_span_=0;                            /* between the last two pairs */
@@ -175,7 +180,7 @@ private:
     /* Suffix Locked: under lock_. */
     void dropLocked(GpuConnection *);
     void bury();
-    uint64_t keptFrom(bool render_server) const {return render_server?0:config_.render_reserve;}
+    uint64_t keptLocked() const;                       /* what of its reserve the render server has yet to take */
     IOReturn charge(uint64_t bytes,bool render_server);
     void refund(uint64_t bytes);
     GpuHandleEntry *entryLocked(GpuConnection *,uint64_t handle,unsigned kinds);
@@ -200,7 +205,7 @@ private:
     /* The line: jobs that come to run whatever any program does from now on, in the order in which that became certain. Only what is in it
      * holds others up. Both return the jobs to be marked. */
     GpuJob *lineUpLocked(GpuJobList &);
-    GpuJob *skipLocked(GpuConnection *);
+    GpuJob *skipLocked(GpuConnection *,const GpuTimeline *queue);
     void mark(GpuJob *);
     void letGoLocked(GpuJob *);
     void retireLocked(GpuJob *);
@@ -208,6 +213,7 @@ private:
     void work();
     bool giveBack();
     void sweep();
+    void probe();
     IOReturn waitMoment(const GpuMoment &,uint64_t deadline,GpuRun *run);
     static void sweepCall(void *self,void *);
     static void workCall(void *self,void *) {static_cast<GpuDevice *>(self)->work();}

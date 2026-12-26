@@ -25,7 +25,8 @@
 //   - every PMIC write is one of BT_EN's five registers (BtHw.h), each read back; only on an APID owned by EE 0;
 //   - every poll is bounded and its timeout an error; a failure stops the ladder there and leaves the hardware safe (safeOff: the
 //     engine stopped, the pins back to inputs with pull-downs, BT_EN low, this driver's clock votes withdrawn, the rails put);
-//   - a pending sleep or stop (Hw::cancelled) ends any poll at once with kBtCancelled.
+//   - a pending sleep or stop (Hw::cancelled) ends any poll at once with kBtCancelled, except that a frame begun is sent to its end:
+//     a sleep keeps the controller, which would wait for the rest.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -302,7 +303,7 @@ inline void portStopTx(Port &p)
   seWr(p, kMIrqClear, kIrqCmdCancel | kMCmdDone, "clear the main sequencer's cancel");
 }
 
-// Sends n bytes as one TX command. 0, kBtTx (the deadline passed: the command cancelled) or kBtCancelled.
+// Sends n bytes as one TX command. 0, kBtTx (the deadline passed: the command cancelled) or kBtCancelled (nothing was sent).
 inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
 {
   using namespace detail;
@@ -323,10 +324,6 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
       i += take;
       continue;
     }
-    if (cancelled(hw)) {
-      portStopTx(p);
-      return kBtCancelled;
-    }
     if (hw.nowUs(hw.ctx) >= deadline) {
       ++p.txTimeouts;
       portStopTx(p);
@@ -336,10 +333,6 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
     hw.udelay(hw.ctx, 5);
   }
   while (!(seRd(p, kMIrqStatus) & kMCmdDone)) {
-    if (cancelled(hw)) {
-      portStopTx(p);
-      return kBtCancelled;
-    }
     if (hw.nowUs(hw.ctx) >= deadline) {
       ++p.txTimeouts;
       portStopTx(p);

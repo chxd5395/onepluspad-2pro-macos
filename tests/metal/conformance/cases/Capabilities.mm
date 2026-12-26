@@ -292,8 +292,16 @@ CASE("capability.dynamic-libraries") {
 }
 
 CASE("capability.metal-4") {
+    // The cases of the group "metal4" try what the family stands for. What it leaves to a query of its own has to be refused.
     NSError *error;
     id<MTL4CommandQueue> made = [device newMTL4CommandQueueWithDescriptor:[MTL4CommandQueueDescriptor new] error:&error];
     if (![device supportsFamily:MTLGPUFamilyMetal4]) expectRefusal(@"the family Metal4", made, error);
-    expect(made, @"no Metal 4 queue: %@", error.localizedDescription);
+    require(made, @"no Metal 4 queue: %@", error.localizedDescription);
+    MTLTensorDescriptor *numbers = [MTLTensorDescriptor new];
+    numbers.dimensions = [[MTLTensorExtents alloc] initWithRank:1 values:(const NSInteger[]){16}];
+    numbers.dataType = MTLTensorDataTypeFloat32;
+    numbers.usage = MTLTensorUsageCompute;
+    error = nil;
+    id<MTLTensor> tensor = [device newTensorWithDescriptor:numbers error:&error];
+    expect(tensor || error.localizedDescription.length, @"no tensor, and no reason");
 }

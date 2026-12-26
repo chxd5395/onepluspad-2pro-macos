@@ -398,6 +398,21 @@ static void testSleepModeSelection()
   CHECK(sleepMode(true, true, true, true, 0) == SleepMode::kQuiesce);
 }
 
+static void testFrameBegunBeforeSleepIsSentWhole()
+{
+  SleepBoard b;
+  Hw hw = hwFor(b);
+  gB = Bringup{};
+  CHECK(bringUp(gB, hw, level4Options(), fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  static unsigned polls;
+  polls = 0;
+  hw.cancelled = [](void *) { return polls++ != 0; };   // the sleep comes after the frame's first word
+  const uint8_t frame[3 + 251] = {0x01, 0x00, 0xfc, 250};
+  const uint64_t before = gB.port.txBytes;
+  CHECK(portSend(gB.port, frame, sizeof frame, 1000) == kBtOk && gB.port.txBytes == before + sizeof frame);
+  CHECK(portSend(gB.port, frame, sizeof frame, 1000) == kBtCancelled && gB.port.txBytes == before + sizeof frame);
+}
+
 static void testUartSuspendResumePreservesControllerAndState()
 {
   SleepBoard b;
@@ -532,6 +547,7 @@ int main()
 {
   testTtyBlockingWriteAndSelect();
   testSleepModeSelection();
+  testFrameBegunBeforeSleepIsSentWhole();
   testUartSuspendResumePreservesControllerAndState();
   if (failures) {
     std::printf("sleep_resume_host: %d failure(s)\n", failures);

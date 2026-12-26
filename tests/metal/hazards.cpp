@@ -55,6 +55,17 @@ void readsAfterWrites() {
     expect("reading what was written since", step(tracker, image, fragment, 0), waiting(UnitTransfer, fragment));
 }
 
+void eachReaderHasItsOwnTime() {
+    Tracker tracker;
+    Memory buffer;
+    step(tracker, buffer, compute, 0);
+    tracker.beginScope();
+    tracker.wait(compute, vertex);
+    expect("vertex waits for compute", tracker.take(), waiting(UnitCompute, vertex));
+    expect("fragment reads", step(tracker, buffer, fragment, 0), {});
+    expect("vertex writes, after fragment only", step(tracker, buffer, 0, vertex), waiting(UnitFragment, vertex));
+}
+
 void aWriteSettlesWhatWasBeforeIt() {
     Tracker tracker;
     Memory image;
@@ -171,6 +182,7 @@ void tablesOfBothKinds() {
 
 int main() {
     readsAfterWrites();
+    eachReaderHasItsOwnTime();
     aWriteSettlesWhatWasBeforeIt();
     dispatchesOnOneBuffer();
     oneBarrierForMany();

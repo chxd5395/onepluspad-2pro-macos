@@ -9,13 +9,15 @@ struct A830Rings::Record {
     uint32_t magic,info,error,data,cntl,rptr,wptr,reserved;
     uint64_t rptr_addr,rbase,counter,bv_rptr_addr;
 };
-static_assert(GpuBufferLowRing==GpuBufferRing+1 && GpuBufferLowMemptrs==GpuBufferMemptrs+1 &&
-    GpuBufferLowRecord==GpuBufferRecord+1,"a ring's buffers are found by its number");
 
 IOReturn A830Rings::attach(const NativeAdrenoRingIo &io,const NativeAdrenoGpuBuffer *buffers,uint64_t ttbr0)
 {
-    if(!lock_.init() || !(turn_over_=a830CallAllocate([](void *self,void *) {static_cast<A830Rings *>(self)->look();},this)))
-        return kIOReturnNoMemory;
+    if(!lock_.init() || !(alarm_=a830CallAllocate([](void *self,void *) {
+        A830Rings *const rings=static_cast<A830Rings *>(self);
+        {GpuHeld held(rings->lock_);rings->alarm_at_=0;}
+        rings->look();
+    },this)))return kIOReturnNoMemory;
+    least_=a830NsToAbs(AheadNs);
     const auto cpu=[&](unsigned buffer) {return const_cast<void *>(buffers[buffer].cpu);};
     io_=io;
     io_.more_cookie=this;
@@ -39,9 +41,9 @@ IOReturn A830Rings::attach(const NativeAdrenoRingIo &io,const NativeAdrenoGpuBuf
         const NativeAdrenoGpuBuffer &ring=buffers[GpuBufferRing+r],&memptrs=buffers[GpuBufferMemptrs+r];
         record_[r]=static_cast<Record *>(cpu(GpuBufferRecord+r));
         record_iova_[r]=buffers[GpuBufferRecord+r].iova;
-        /* The halves of the numbers: whoever sees one knows the ring. */
+        /* A part of the numbers each: whoever sees one knows the ring. */
         const IOReturn status=ring_[r].attach(&io_,cpu(GpuBufferRing+r),size_t(ring.bytes),ring.iova,cpu(GpuBufferMemptrs+r),
-            size_t(memptrs.bytes),memptrs.iova,{record_iova_[r],buffers[GpuBufferPostamble].iova,11,r==Low,r<<31});
+            size_t(memptrs.bytes),memptrs.iova,{record_iova_[r],buffers[GpuBufferPostamble].iova,11,r!=Desktop,r<<30});
         if(status)return status;
     }
     return kIOReturnSuccess;
@@ -57,10 +59,10 @@ void A830Rings::restart()
     }
     (void)io_.write32(io_.cookie,A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE,0);   /* of a switch that never ended */
     GpuHeld held(lock_);
-    __atomic_store_n(&current_,uint32_t(High),__ATOMIC_RELEASE);
+    __atomic_store_n(&current_,uint32_t(Desktop),__ATOMIC_RELEASE);
     __atomic_store_n(&switching_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&failed_,false,__ATOMIC_RELEASE);
-    stopped_=false;waiting_=0;
+    stopped_=working_=false;waiting_=0;
 }
 
 void A830Rings::wipe()
@@ -68,32 +70,72 @@ void A830Rings::wipe()
     for(Record *record:record_)memset(static_cast<void *>(record),0,A830_PREEMPT_RECORD_BYTES);
 }
 
+void A830Rings::enter(unsigned ring,uint64_t used)
+{
+    GpuHeld held(lock_);
+    if(ring==current_)working_=false;
+    const uint64_t start=least_-a830NsToAbs(AheadNs);
+    __atomic_store_n(&used_[ring],used>start?used:start,__ATOMIC_RELAXED);
+}
+
 void A830Rings::look()
 {
     GpuHeld held(lock_);
     if(stopped_ || (switching_ && !arrived()))return;
-    if(ring_[current_].catchUp() || (turn() && leave())) {
+    uint64_t again=0;
+    IOReturn status=ring_[current_].catchUp();
+    if(!status)if(const unsigned to=turn(&again);to!=current_)status=leave(to);
+    if(status) {
         stopped_=true;
         __atomic_store_n(&failed_,true,__ATOMIC_RELEASE);
+    } else if(again && (!alarm_at_ || again<alarm_at_)) {
+        alarm_at_=again;
+        a830CallEnterDelayed(alarm_,again);
     }
 }
 
-/* Whether the CP is to go to the other ring. */
-bool A830Rings::turn()
+void A830Rings::charge(uint64_t now)
 {
-    const bool high=busy(High),low=busy(Low);
-    const uint64_t now=a830Now();
-    if(current_==Low)return high && (!low || now>=low_until_);
-    if(!high || !low) {waiting_=0;return low;}
-    if(!waiting_)waiting_=now;
-    return now-waiting_>=a830NsToAbs(PatienceNs);
+    if(working_)__atomic_store_n(&used_[current_],used_[current_]+(now-charged_),__ATOMIC_RELAXED);
+    charged_=now;
+}
+
+/* The ring the CP is to be on; again: when to ask next, for time alone changes the answer. */
+unsigned A830Rings::turn(uint64_t *again)
+{
+    const uint64_t now=a830Now(),ahead=a830NsToAbs(AheadNs);
+    charge(now);
+    const bool desktop=busy(Desktop),here=busy(current_);
+    working_=current_!=Desktop && here;
+    unsigned other=current_;                           /* of the applications' other rings */
+    for(unsigned r=1;r<Count;++r)if(r!=current_ && busy(r) && (other==current_ || used_[r]<used_[other]))other=r;
+    if(other!=current_ || working_) {
+        const uint64_t least=working_ && used_[current_]<used_[other]?used_[current_]:used_[other];
+        if(least>least_)least_=least;
+    }
+    if(current_==Desktop) {
+        if(!here || other==current_) {waiting_=0;return other;}
+        if(!waiting_)waiting_=now;
+        *again=waiting_+a830NsToAbs(PatienceNs);
+        return now>=*again?other:current_;
+    }
+    if(!here)return desktop?unsigned(Desktop):other;
+    if(desktop) {
+        *again=until_;
+        return now>=until_?unsigned(Desktop):current_;
+    }
+    if(other==current_)return other;
+    if(used_[current_]>=used_[other]+ahead)return other;
+    *again=now+(used_[other]+ahead-used_[current_]);
+    return current_;
 }
 
 /* a8xx_preempt_trigger(). The GMU must not take the power between these writes. */
-IOReturn A830Rings::leave()
+IOReturn A830Rings::leave(unsigned to)
 {
-    const unsigned to=!current_;
     NativeAdrenoRing &ring=ring_[current_];
+    next_=to;
+    if(working_ && to!=Desktop)__atomic_store_n(&used_[to],used_[to]+a830NsToAbs(InterruptNs),__ATOMIC_RELAXED);
     record_[to]->wptr=ring_[to].give();
     if(io_.barrier(io_.cookie) || io_.write32(io_.cookie,A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE,1))return kIOReturnIOError;
     IOReturn status=ring.writeFenced(A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,smmu_iova_,2,A830_AHB_FENCE_STATUS_WRITEDROPPED1);
@@ -107,21 +149,20 @@ IOReturn A830Rings::leave()
 }
 
 /* a8xx_preempt_irq(). A look can come at any time, not only with the interrupt at the end: the CP clears STOP as it begins to save, and BUSY
- * when it has restored the other ring, with the write pointer of the record. */
+ * when it has restored the next ring, with the write pointer of the record. */
 bool A830Rings::arrived()
 {
     uint32_t cntl;
     if(io_.read32(io_.cookie,A8XX_CP_CONTEXT_SWITCH_CNTL,&cntl) ||
        cntl&(A8XX_CP_CONTEXT_SWITCH_CNTL_STOP|A8XX_CP_CONTEXT_SWITCH_CNTL_BUSY))return false;
     (void)io_.write32(io_.cookie,A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE,0);
-    __atomic_store_n(&current_,uint32_t(!current_),__ATOMIC_RELEASE);
-    __atomic_store_n(&switching_,0u,__ATOMIC_RELEASE);
     const uint64_t now=a830Now();
-    if(waiting_) {
-        low_until_=now+a830NsToAbs(TurnNs);
-        a830CallEnterDelayed(turn_over_,low_until_);
-        waiting_=0;
-    } else low_until_=0;
+    charge(now);
+    working_=false;
+    __atomic_store_n(&current_,next_,__ATOMIC_RELEASE);
+    __atomic_store_n(&switching_,0u,__ATOMIC_RELEASE);
+    until_=waiting_?now+a830NsToAbs(TurnNs):0;
+    waiting_=0;
     const uint32_t us=uint32_t(a830AbsToNs(now-asked_)/1000);
     if(times_.add(us))times_.longest=us;
     return true;

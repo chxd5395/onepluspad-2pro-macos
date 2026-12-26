@@ -162,6 +162,10 @@ class Replace(unittest.TestCase):
         container.put(block, apsb)
         container.map.flush()
         layout = system_disk.assemble(image, cls.root / name, size, UUIDS, cls.mkapfs)
+        with open(cls.root / name, 'rb') as disk:
+            for offset, data in system_disk.gpt(size):
+                disk.seek(offset)
+                assert disk.read(len(data)) == data, f'the partition table at {offset}'
         main = system_disk.geometry(size)[1]
         # longer than one read of the copy (system_disk.RUN) in the System volume
         contents = {slot: b''.join(f'{system} {slot} {i}'.encode().ljust(PAGE, b'.') for i in range(blocks))

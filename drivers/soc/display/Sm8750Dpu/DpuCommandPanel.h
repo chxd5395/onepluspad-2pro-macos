@@ -38,7 +38,7 @@ inline bool transaction(const uint8_t *commands, unsigned count, Packet *out)
   return all.bytes != 0;
 }
 
-// Straight lines between the board's points; 0 is off.
+// Straight lines between the board's points, and never dark: nobody finds the slider again on a black screen.
 constexpr unsigned kLuminanceCount = sizeof kLuminance / sizeof kLuminance[0];
 constexpr uint32_t luminanceLine(uint32_t x, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1)
 {
@@ -46,7 +46,6 @@ constexpr uint32_t luminanceLine(uint32_t x, uint32_t x0, uint32_t x1, uint32_t 
 }
 constexpr uint32_t levelOf(uint32_t nits)
 {
-  if (!nits) return 0;
   if (nits <= kLuminance[0].nits) return kLuminance[0].level;
   for (unsigned i = 1; i < kLuminanceCount; ++i)
     if (nits <= kLuminance[i].nits)

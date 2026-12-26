@@ -17,7 +17,7 @@ TURNIP = Path('/build/metal-backend/compiler')
 SOURCES = Path(__file__).resolve().parents[2] / 'userland/metal/compiler'
 LLVM = Path('/usr/lib/llvm-21/bin')
 LINKER = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
-LLVM_LIBRARIES = ('BitReader', 'Core', 'Remarks', 'BitstreamReader', 'BinaryFormat', 'TargetParser', 'Support', 'Demangle')
+LLVM_LIBRARIES = ('BitReader', 'ScalarOpts', 'TransformUtils', 'Analysis', 'ProfileData', 'Core', 'Remarks', 'BitstreamReader', 'BinaryFormat', 'TargetParser', 'Support', 'Demangle')
 WARNINGS = ('-Wall', '-Werror')
 
 
@@ -60,7 +60,7 @@ def main():
     target = ['-target', 'arm64e-apple-macos26.0', '-isysroot', sdk, '-fstack-protector-strong']
     llvm = build_llvm(sdk, target, jobs)
     includes = [f'-isystem{ROOT / directory}' for directory in ('llvm/llvm/include', 'llvm-build/include')]
-    objects = compile_sources([*target, '-std=c++20', '-O2', '-fvisibility=hidden', *WARNINGS, *(TURNIP / 'flags').read_text().split('\n')[:-1], *includes], ROOT / 'objects', jobs)
+    objects = compile_sources([*target, '-std=c++20', '-O2', '-fno-rtti', '-fvisibility=hidden', *WARNINGS, *(TURNIP / 'flags').read_text().split('\n')[:-1], *includes], ROOT / 'objects', jobs)
     product = ROOT / 'libMetalCompiler.dylib'
     run(LINKER, '-dylib', '-arch', 'arm64e', '-platform_version', 'macos', '26.0', '26.1', '-syslibroot', sdk, '-dead_strip', '-S', '-x',
         '-install_name', '@rpath/' + product.name, '-exported_symbol', '_MTLCompiler*', '-o', product, *objects, TURNIP / 'libturnip.a', *llvm, '-lc++', '-lz', '-lSystem')

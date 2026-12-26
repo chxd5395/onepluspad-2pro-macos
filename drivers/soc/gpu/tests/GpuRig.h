@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* The device under test on a modelled machine: the CP runs one submission per step(), so a test decides when the GPU gets how far. It has one
- * set of ring registers and goes from ring to ring as the driver asks it to: from Low also within the IBs, else only at a yield. */
+ * set of ring registers and goes from ring to ring as the driver asks it to: from an application's also within the IBs, else only at a yield. */
 #ifndef GPU_RIG_H
 #define GPU_RIG_H
 #include "GpuHost.h"
@@ -25,13 +25,13 @@ class Rig {
     GpuMemory memory_[GpuBufferCount];
     GpuRange ranges_[GpuBufferCount];
     NativeAdrenoGpuBuffer buffers_[GpuBufferCount]{};
-    std::unique_ptr<void,void (*)(void *)> records_[2]={{std::calloc(1,A830_PREEMPT_RECORD_BYTES),std::free},
-        {std::calloc(1,A830_PREEMPT_RECORD_BYTES),std::free}};
+    struct Free {void operator()(uint8_t *memory) const {std::free(memory);}};
+    std::unique_ptr<uint8_t,Free> records_[GpuRings];
     std::map<uint64_t,uint64_t> tlb_;                  /* page -> physical */
     uint64_t root_=0;
     /* The CP: its registers, and what it knows of the ring it runs, or left. */
-    struct Ring {uint32_t at=0,wptr=0;uint64_t save=0;bool inside=false;uint32_t opcode=0;};
-    Ring rings_[2];
+    struct Ring {uint32_t at=0,wptr=0;uint64_t save=0;bool inside=false;uint32_t opcode=0;uint64_t since=0,spent=0;};
+    Ring rings_[GpuRings];
     unsigned loaded_=0;
     uint32_t cntl_=0,keepalive_=0,dropped_=0;
     uint64_t smmu_info_=0,restore_=0;
@@ -67,7 +67,7 @@ class Rig {
     /* The head of a record as the CP has it: a6xx_gpu.h, struct a6xx_preempt_record. */
     struct Record {uint32_t magic,info,error,data,cntl,rptr,wptr,pad;uint64_t rptr_addr,rbase,counter,bv_rptr_addr;};
     uint32_t *memptrs(unsigned ring) {return static_cast<uint32_t *>(memory_[GpuBufferMemptrs+ring].mapping());}
-    uint8_t &lastByte(unsigned ring) {return static_cast<uint8_t *>(records_[ring].get())[A830_PREEMPT_RECORD_BYTES-1];}
+    uint8_t &lastByte(unsigned ring) {return records_[ring].get()[A830_PREEMPT_RECORD_BYTES-1];}
     /* Within the IBs BR leaves only while BV waits for it on the ring; BV may be ahead, and wait in the IB that begins the next command buffer. */
     bool mayLeave(const Ring &r,const uint32_t *words)
     {
@@ -86,12 +86,14 @@ class Rig {
     /* The ring asked for takes the other's place, and says so. */
     void change()
     {
-        Ring &from=rings_[loaded_],&to=rings_[!loaded_];
-        auto *left=static_cast<Record *>(records_[loaded_].get()),*taken=static_cast<Record *>(records_[!loaded_].get());
-        CHECK(from.save==buffers_[GpuBufferRecord+loaded_].iova && restore_==buffers_[GpuBufferRecord+!loaded_].iova);
+        unsigned next=0;
+        while(next<GpuRings-1 && buffers_[GpuBufferRecord+next].iova!=restore_)++next;
+        Ring &from=rings_[loaded_],&to=rings_[next];
+        auto *left=reinterpret_cast<Record *>(records_[loaded_].get()),*taken=reinterpret_cast<Record *>(records_[next].get());
+        CHECK(next!=loaded_ && from.save==buffers_[GpuBufferRecord+loaded_].iova && restore_==buffers_[GpuBufferRecord+next].iova);
         CHECK(left->magic==0xAE399D6E);
         left->rptr=from.at;left->wptr=from.wptr;lastByte(loaded_)=1;
-        loaded_=!loaded_;
+        loaded_=next;to.since=0;
         CHECK(taken->magic==0xAE399D6E && taken->cntl==A830_CP_RB_CNTL_VALUE && taken->rbase==buffers_[GpuBufferRing+loaded_].iova &&
             taken->rptr_addr==buffers_[GpuBufferMemptrs+loaded_].iova && taken->bv_rptr_addr==taken->rptr_addr+8);
         CHECK(taken->rptr==to.at);
@@ -142,6 +144,7 @@ public:
     uint64_t counter(uint64_t at) const {return at*12/625+cp_ahead;}   /* 19.2 MHz against this host's nanoseconds */
     uint32_t hang_at=0;                                /* the CP stops in a submission that runs an IB at this address */
     uint32_t pause_at=0;                               /* a step ends in this IB, and the next one goes on from there */
+    std::map<uint32_t,uint64_t> lasts;                 /* ns on the CP that the IBs with these tags take; the steps end in them */
     bool slow_switch=false;                            /* no switch is done yet */
     unsigned drops=0,changes=0;                        /* writes that do not reach the GPU; switches done */
     std::vector<uint32_t> ran;                         /* the first dword of every IB, in the order the CP ran them */
@@ -170,16 +173,19 @@ public:
         CHECK(!space.prepare({39,36,UINT64_C(1)<<39,GpuPoolStart,UINT64_C(1)<<39},&root));
         CHECK(!smmu_.prepare(root,0,Asid,36,39) && !smmu_.program(&programmer_,&stream,1) && !smmu_.attach());
         CHECK(!space.attach(smmu_.binding()));
-        const struct {unsigned buffer;uint64_t iova,bytes;} made[]={{GpuBufferRing,GpuRingIova,GpuRingBytes},
-            {GpuBufferLowRing,GpuLowRingIova,GpuRingBytes},{GpuBufferMemptrs,GpuMemptrsIova,Page},{GpuBufferLowMemptrs,GpuLowMemptrsIova,Page},
-            {GpuBufferSmmuInfo,GpuSmmuInfoIova,Page},{GpuBufferPostamble,GpuPostambleIova,Page}};
+        struct Made {unsigned buffer;uint64_t iova,bytes;};
+        std::vector<Made> made={{GpuBufferSmmuInfo,GpuSmmuInfoIova,Page},{GpuBufferPostamble,GpuPostambleIova,Page}};
+        for(unsigned ring=0;ring<GpuRings;++ring) {
+            made.push_back({GpuBufferRing+ring,GpuRingIova+ring*GpuRingBytes,GpuRingBytes});
+            made.push_back({GpuBufferMemptrs+ring,GpuMemptrsIova+ring*Page,Page});
+            records_[ring].reset(static_cast<uint8_t *>(std::calloc(1,A830_PREEMPT_RECORD_BYTES)));
+            buffers_[GpuBufferRecord+ring]={0,A830_PREEMPT_RECORD_BYTES,GpuRecordIova+ring*GpuRecordStride,records_[ring].get()};
+        }
         for(const auto &m:made) {
             CHECK(!memory_[m.buffer].allocate(m.bytes,36,true) && !space.reserveAt(&ranges_[m.buffer],m.iova,m.bytes) &&
                 !space.map(&ranges_[m.buffer],memory_[m.buffer],{ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,false}));
             buffers_[m.buffer]={0,m.bytes,m.iova,memory_[m.buffer].mapping()};
         }
-        buffers_[GpuBufferRecord]={0,A830_PREEMPT_RECORD_BYTES,GpuRecordIova,records_[0].get()};
-        buffers_[GpuBufferLowRecord]={0,A830_PREEMPT_RECORD_BYTES,GpuLowRecordIova,records_[1].get()};
         const NativeAdrenoRingIo io={this,ringWrite,ringRead,barrier,this,fenceStatus,nullptr,nullptr,nullptr};
         CHECK(!rings.attach(io,buffers_,smmu_.programReport()->want.ttbr0));
         const auto *info=static_cast<const uint32_t *>(memory_[GpuBufferSmmuInfo].mapping());
@@ -202,6 +208,8 @@ public:
         mark_=config.services.surface_written;config.services.surface_written=written;
         CHECK(!device.start(config));
     }
+
+    ~Rig() {rings.stop();while(a830HostRunCalls(true)) {}}   /* no call comes later */
 
     /* ---- the machine */
 
@@ -252,6 +260,12 @@ public:
                     if(const uint8_t *ib=cpu(p)) {if(p==address(0))std::memcpy(&first,ib,4);} else missed.push_back(p);
                 if(hang_at && first==hang_at) {r.inside=false;return false;}   /* a shader without an end */
                 if(pause_at && first==pause_at) {pause_at=0;return false;}
+                if(const auto it=lasts.find(first);it!=lasts.end()) {
+                    const uint64_t t=a830Now();
+                    r.spent+=r.since?t-r.since:0;r.since=t;
+                    if(r.spent<it->second)return false;
+                    r.since=r.spent=0;
+                }
                 CHECK(!(first&Continued) || r.opcode==opcode);   /* it goes on with the threads the one before left on */
                 faults.insert(faults.end(),missed.begin(),missed.end());
                 ran.push_back(first);
@@ -264,7 +278,7 @@ public:
             }
             if(opcode==A8XX_PM4_CP_SET_AMBLE)CHECK(address(0)==GpuPostambleIova && payload[2]==(11|3u<<20));
             if(opcode==A8XX_PM4_CP_SET_MARKER && (payload[0]==0xd || payload[0]==0xe)) {
-                CHECK(loaded_==A830Rings::Low);
+                CHECK(loaded_!=A830Rings::Desktop);
                 r.inside=payload[0]==0xd;
             }
             if(opcode==A8XX_PM4_CP_CONTEXT_SWITCH_YIELD && leaving() && !slow_switch)change();
@@ -285,6 +299,11 @@ public:
     void interrupt() {device.completed();device.retired();settle();}
     void settle() {while(a830HostRunCalls(false)) {}}
     void run() {for(settle();step();)interrupt();}
+    /* Until the rings are empty, whatever the jobs take, or so many ns went by. */
+    void work(uint64_t ns=UINT64_C(20000000000))
+    {
+        for(const uint64_t end=a830Now()+ns;onRing() && a830Now()<end;)if(step())interrupt();else settle();
+    }
     /* The CP starts, and gets ready to be asked to switch. */
     void restart()
     {
@@ -292,22 +311,24 @@ public:
         loaded_=0;cntl_=0;
         tlb_.clear();
         rings.restart();
-        CHECK(!rings[A830Rings::High].begin() && !step());
+        CHECK(!rings[A830Rings::Desktop].begin() && !step());
     }
-    void recover(bool blame)
+    uint32_t recover(bool blame)
     {
         uint32_t replayed=0;
         device.halt(true);
         rings.wipe();
         device.rewind(blame,&replayed);
         restart();
-        CHECK(!keepalive_ && !lastByte(0) && !lastByte(1));
+        CHECK(!keepalive_);
+        for(unsigned ring=0;ring<GpuRings;++ring)CHECK(!lastByte(ring));
         device.halt(false);
         device.retired();
         settle();
+        return replayed;
     }
     uint32_t onRing(unsigned ring) {return rings[ring].lastSubmitted()-rings[ring].completed();}
-    uint32_t onRing() {return onRing(A830Rings::High)+onRing(A830Rings::Low);}
+    uint32_t onRing() {uint32_t all=0;for(unsigned ring=0;ring<GpuRings;++ring)all+=onRing(ring);return all;}
 
     /* ---- the system */
 
