@@ -2,7 +2,6 @@
 // Queue and link takeover follow the board's NativeUfs RootQueue.h.
 // The wire-format constructors come from Project-SunUEFI (UfsDmaLayout.c).
 #include "Transport.h"
-#include "UfsDmaLayout.h"
 #include "BoardRegisters.h"
 #include <Library/BaseMemoryLib.h>
 #include <Library/CacheMaintenanceLib.h>

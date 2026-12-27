@@ -56,16 +56,21 @@ class Supplicant:
         self.sock.bind(f'\0erhai-net-{os.getpid()}')
         self.sock.connect(str(CTRL / ifname))
         self.sock.settimeout(10)
+        self.events = []
 
     def request(self, command):
         self.sock.send(command.encode())
         while True:
             reply = self.sock.recv(65536).decode(errors='replace')
-            if not reply.startswith('<'):
+            if reply.startswith('<'):
+                self.events.append(reply.split('>', 1)[1])
+            else:
                 return reply.strip()
 
     def event(self):
         """The next unsolicited message after ATTACH, or None when none arrives within the socket timeout."""
+        if self.events:
+            return self.events.pop(0)
         try:
             while True:
                 reply = self.sock.recv(65536).decode(errors='replace')

@@ -19,20 +19,6 @@ inline FinishDecision finishDecision(bool started, bool invalidating, bool faile
   if(failed)return FinishDecision::Failed;
   return running&&!stopping&&!pending?FinishDecision::Schedule:FinishDecision::BadState;
 }
-struct HeldReplyPlan {
-  bool admit = false;
-  int32_t error = 0;
-  uint32_t info = 0;
-};
-inline HeldReplyPlan heldCleanupPlan(bool invalidated, int32_t decodeError) {
-  // On invalidation the client is tearing down and only needs the blocked
-  // dfrm released with an error (,err + ,inf=0). On decoder failure, however,
-  // an error dfrm reply alone does not retire an async VT frame on macOS 27.3:
-  // publish the deferred dfrm (,err=0, ,inf=1) so cleanup Demt(,err=-12911,
-  // ,inf=3) retires the token cleanly like already-admitted frames.
-  if (invalidated) return {false, decodeError, 0u};
-  return {true, 0, 1u};
-}
 // Synchronous requests own a deferred original reply. They can enter hardware
 // before that reply; asynchronous requests still wait for publication.
 enum class Phase : uint8_t { Free, Admitting, SyncQueued, Queued, Submitted, Picture, Delivering, Emitted };
@@ -48,7 +34,7 @@ struct Completion {
   bool claimEmit() {if(emitAttempted||replied)return false;emitAttempted=true;return true;}
   // The request failed back to the caller, whose own error path completes it.
   void forgo() {emitAttempted=true;}
-  void sent(bool ok) {emitSent=ok;if(!ok)failed=true;}
+  void sent(bool ok) {emitAttempted=emitSent=ok;if(!ok)failed=true;}
   bool needsErrorEmit() const {return !synchronous&&!emitSent;}
   bool ack() {if(!emitSent||acknowledged||replied)return false;acknowledged=true;return true;}
   // An error reply is the sole completion owner if emission never began.
@@ -65,19 +51,13 @@ struct Record {
   Phase phase = Phase::Free;
   Completion completion;
 };
-// Whether a stopping session still sends a record its error completion. A synchronous frame completes with its error reply
-// and an invalidated session sends no frame. A tile's caller (VTTileDecompressionSession, 26C5035r 0x196dfcc84) ignores
-// DecodeTile's status, so every tile the host accepted gets exactly one completion whatever stopped the session; claim
-// it before any error reply, which would otherwise own the record.
-inline bool exitEmit(Record &f, bool tiles, bool invalidated) {
+// Whether a session that ends still owes a frame its completion. A synchronous frame completes with its error reply. A tile's
+// caller (VTTileDecompressionSession, 26C5035r 0x196dfcc84) ignores DecodeTile's status, so every tile the host accepted gets
+// its completion; claim it before any error reply, which would otherwise own the record.
+inline bool exitEmit(Record &f, bool tiles) {
   if (f.phase == Phase::Free) return false;
   if (tiles) return f.completion.claimEmit();
-  return !invalidated && f.phase != Phase::Emitted && f.completion.needsErrorEmit();
-}
-inline void completeHeldReply(Record &f, const HeldReplyPlan &plan, bool sent) {
-  // Only leave the token eligible for cleanup Demt when the deferred dfrm
-  // admission reply was both planned and actually delivered on the transport.
-  if (!plan.admit || !sent) f.phase = Phase::Emitted;
+  return f.phase != Phase::Emitted && f.completion.needsErrorEmit();
 }
 struct Ledger {
   Record frames[Credits] = {};

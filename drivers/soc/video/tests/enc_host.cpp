@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
 // Host ASan+UBSan unit tests for SM8750 Iris VPU 3.5 H.264 encoder geometry,
-// 256 MiB SMMU arena layout, and scripted HFI Gen2 EncSession state machine.
+// SMMU arena layout, and scripted HFI Gen2 EncSession state machine.
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
@@ -27,8 +27,12 @@ void testGeometryAndArena()
   assert(!g.configure(128, 126));
   assert(!g.configure(129, 128));
   assert(!g.configure(128, 129));
-  assert(!g.configure(4098, 2160));
-  assert(!g.configure(4096, 2162));
+  // sm8750_data.inst_caps: 8192 a side and 8192x4352 macroblocks in any shape.
+  assert(g.configure(8192, 4352) && g.configure(4352, 8192) && g.configure(4480, 2520) && g.configure(2160, 3840));
+  assert(!g.configure(8194, 2160) && !g.configure(8192, 4354) && !g.configure(8192, 8192));
+  // P010: 4096x2176.
+  assert(g.configure(4096, 2176, false, false, true, 10) && g.configure(2176, 4096, false, false, true, 10));
+  assert(!g.configure(4098, 2160, false, false, true, 10) && !g.configure(4096, 2178, false, false, true, 10));
 
   struct Case {
     uint32_t w, h;
@@ -47,14 +51,17 @@ void testGeometryAndArena()
     {4096, 2160, false, false, 230},
     {4096, 2160, true, false, 196},
     {4096, 2160, true, true, 224},
+    {3840, 2160, false, true, 320},
+    {7680, 4320, false, false, 660},
+    {7680, 4320, true, false, 680},
+    {8192, 4352, false, true, 920},
+    {4352, 8192, false, true, 920},
   };
-  // Verify Arena ceiling enforcement: 4K Stage 2 + CQ exceeds 256 MiB and must be rejected.
-  assert(g.configure(3840, 2160, false, true));
-  { Layout over; assert(!populateEncLayout(over, g)); }
 
-  // Backing SMMU tables for the dynamic per-session arena up to 256 MiB (kAvcArenaBytes).
-  const unsigned arenaPages = kAvcArenaBytes / 4096;
-  const unsigned tablePages = vsmmu::tablePagesForRange(kIovaBase, uint64_t(kArenaBase) + kAvcArenaBytes);
+  // Backing SMMU tables for the largest session's arena.
+  constexpr uint32_t kLargest = 1024u << 20;
+  const unsigned arenaPages = kLargest / 4096;
+  const unsigned tablePages = vsmmu::tablePagesForRange(kIovaBase, uint64_t(kArenaBase) + kLargest);
   std::vector<uint64_t> tableMem(tablePages * 512, 0);
   std::vector<uint64_t> ucPages(vsmmu::kUcPages);
   std::vector<uint64_t> backingPages(arenaPages);
@@ -72,10 +79,8 @@ void testGeometryAndArena()
     Layout layout;
     assert(populateEncLayout(layout, g));
     assert(layout.used == 14);
-    assert(layout.bytes <= kAvcArenaBytes);
     assert(layout.bytes <= c.maxArenaMiB * 1024u * 1024u);
-    assert(layout.arenaBytes() >= layout.bytes && layout.arenaBytes() <= kAvcArenaBytes &&
-           (layout.arenaBytes() & 0x1fffffu) == 0);
+    assert(layout.arenaBytes() >= layout.bytes && (layout.arenaBytes() & 0x1fffffu) == 0);
 
     // Verify all 14 slots: ARP(0), BIN/COMV/NON_COMV/LINE/DPB(1), 4xRAW(2), 4xBS(1), 16 KiB aligned + guards.
     assert(layout.find(Arp, 0) && layout.find(Arp, 0)->port == 0 && layout.find(Arp, 0)->capacity == EncGeometry::kArpBytes);
@@ -94,71 +99,67 @@ void testGeometryAndArena()
       assert(!layout.mapped(guardPage));
     }
 
-    // Build real ARM64 stage-1 SMMU tables for the 4K8 VBR layout and walk every mapped/guard page.
-    if (c.w == 3840 && c.h == 2160 && !c.stage1 && !c.cq) {
+    // Build real ARM64 stage-1 SMMU tables for the 4K and largest layouts and walk every mapped/guard page.
+    if (c.w == 8192 || (c.w == 3840 && !c.stage1 && !c.cq)) {
       vsmmu::Tables t;
       t.cpu = tableMem.data();
       t.pa = tablePa;
       t.pageCount = tablePages;
       assert(vsmmu::build(t, ucPages.data(), vsmmu::kUcPages, scratchPa));
-      assert(buildArena(t, layout, backingPages.data(), kAvcArenaBytes));
+      assert(buildArena(t, layout, backingPages.data(), kLargest));
       const Buffer *arp = layout.find(Arp, 0);
       assert(vsmmu::walk(t, arp->iova()) == backingPages[arp->off / 4096]);
       const uint32_t arpGuard = arp->off + ((arp->capacity + 16383u) & ~16383u);
       assert(vsmmu::walk(t, kArenaBase + arpGuard) == 0);
     }
 
-    // Verify HEVC 8-bit Main (LCU=32) fits inside the same 256 MiB SMMU arena.
+    // HEVC 8-bit Main (LCU=32) within the same bound.
     assert(g.configure(c.w, c.h, c.stage1, c.cq, true));
     assert(g.hevc && g.codedWidth == ((c.w + 31u) & ~31u) && g.codedHeight == ((c.h + 31u) & ~31u));
     Layout hLayout;
     assert(populateEncLayout(hLayout, g));
-    assert(hLayout.used == 14 && hLayout.bytes <= kAvcArenaBytes &&
-           hLayout.arenaBytes() >= hLayout.bytes && hLayout.arenaBytes() <= kAvcArenaBytes &&
-           (hLayout.arenaBytes() & 0x1fffffu) == 0);
+    assert(hLayout.used == 14 && hLayout.bytes <= c.maxArenaMiB * 1024u * 1024u &&
+           hLayout.arenaBytes() >= hLayout.bytes && (hLayout.arenaBytes() & 0x1fffffu) == 0);
     if (c.w == 3840 && c.h == 2160 && !c.stage1 && !c.cq) {
       vsmmu::Tables t;
       t.cpu = tableMem.data(); t.pa = tablePa; t.pageCount = tablePages;
       assert(vsmmu::build(t, ucPages.data(), vsmmu::kUcPages, scratchPa));
-      assert(buildArena(t, hLayout, backingPages.data(), kAvcArenaBytes));
+      assert(buildArena(t, hLayout, backingPages.data(), kLargest));
       std::printf("enc_host: HEVC 4K8 S2 arena %.2f MiB (bin=%u comv=%u nonComv=%u line=%u dpb=%u)\n",
                   double(hLayout.bytes) / (1024.0 * 1024.0), g.bin, g.comv, g.nonComv, g.line, g.dpb);
     }
   }
-  assert(g.configure(3840, 2160, false, true, true));
-  { Layout over; assert(!populateEncLayout(over, g)); }
 
-  // HEVC 10-bit Main10 (P010 + TP10/QC10C DPB): 4K uses RAW=2 slots to fit inside the 256 MiB arena.
+  // HEVC 10-bit Main10 (P010 + TP10/QC10C DPB).
   assert(!g.configure(1920, 1080, false, false, false, 10)); // H.264 10-bit unsupported
-  const struct { uint32_t w, h; bool s1, cq; unsigned wantRaw; } cases10[] = {
-    {128, 128, false, false, 4},
-    {1280, 720, false, false, 4},
-    {1920, 1080, false, false, 4},
-    {3840, 2160, false, false, 2},
-    {3840, 2160, true, false, 2},
-    {3840, 2160, true, true, 2},
-    {4096, 2160, false, false, 2},
-    {4096, 2160, true, false, 2},
-    {4096, 2160, true, true, 2},
+  const struct { uint32_t w, h; bool s1, cq; } cases10[] = {
+    {128, 128, false, false},
+    {1280, 720, false, false},
+    {1920, 1080, false, false},
+    {3840, 2160, false, false},
+    {3840, 2160, true, false},
+    {3840, 2160, true, true},
+    {4096, 2160, false, false},
+    {4096, 2160, true, false},
+    {4096, 2160, true, true},
+    {4096, 2176, false, true},
   };
   for (const auto &c : cases10) {
     assert(g.configure(c.w, c.h, c.s1, c.cq, true, 10));
-    assert(g.hevc && g.bitDepth == 10 && g.inputSlots == c.wantRaw && g.stride == ((c.w * 2u + 255u) & ~255u));
+    assert(g.hevc && g.bitDepth == 10 && g.stride == ((c.w * 2u + 255u) & ~255u));
     Layout l10;
     assert(populateEncLayout(l10, g));
-    assert(l10.used == 6 + c.wantRaw + 4 && l10.bytes <= kAvcArenaBytes &&
-           l10.arenaBytes() >= l10.bytes && l10.arenaBytes() <= kAvcArenaBytes &&
-           (l10.arenaBytes() & 0x1fffffu) == 0);
+    assert(l10.used == 14 && l10.arenaBytes() >= l10.bytes && (l10.arenaBytes() & 0x1fffffu) == 0);
     if (c.w == 3840 && c.h == 2160 && !c.s1 && !c.cq) {
       vsmmu::Tables t;
       t.cpu = tableMem.data(); t.pa = tablePa; t.pageCount = tablePages;
       assert(vsmmu::build(t, ucPages.data(), vsmmu::kUcPages, scratchPa));
-      assert(buildArena(t, l10, backingPages.data(), kAvcArenaBytes));
-      std::printf("enc_host: HEVC10 4K10 S2 (RAW=%u) arena %.2f MiB (raw=%u bin=%u dpb=%u)\n",
-                  g.inputSlots, double(l10.bytes) / (1024.0 * 1024.0), g.raw, g.bin, g.dpb);
+      assert(buildArena(t, l10, backingPages.data(), kLargest));
+      std::printf("enc_host: HEVC10 4K10 S2 arena %.2f MiB (raw=%u bin=%u dpb=%u)\n",
+                  double(l10.bytes) / (1024.0 * 1024.0), g.raw, g.bin, g.dpb);
     }
   }
-  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu AVC+HEVC + %zu HEVC10 configs)\n",
+  std::printf("enc_host: geometry & SMMU arena PASS (%zu AVC+HEVC + %zu HEVC10 configs)\n",
               sizeof(cases) / sizeof(cases[0]), sizeof(cases10) / sizeof(cases10[0]));
 }
 
@@ -216,6 +217,7 @@ struct MockOwner {
   uint32_t rx[hfi::kBufferWords] = {};
   uint32_t watchdogSeen = 0;
   int faultRc = 0;
+  struct { uint32_t fsr = 0; } rep;
   std::vector<RecordedPkt> seen;
 
   // Scripted firmware responses.
@@ -240,7 +242,7 @@ struct MockOwner {
     dma.arena = arenaBuf.data();
   }
 
-  int checkFault() const { return faultRc; }
+  int checkFault() const { return faultRc ? faultRc : rep.fsr ? kErrFault : 0; }
 
   void pushMsg(uint32_t sid, uint32_t type, uint32_t flags, uint32_t port,
                uint32_t payloadInfo, const uint32_t *words, unsigned nWords)
@@ -386,7 +388,7 @@ void testScriptedEncodeSession(bool expectInvalidate)
     const bool forceIdr = (f == 15);
     const uint32_t dynBr = (f == 20) ? 6000000u : 0u;
     const int32_t dynGop = (f == 25) ? 29 : -1;
-    assert(enc.submitInput(idx, 1000 + f, forceIdr, dynBr, dynGop) == 0);
+    assert(enc.submitInput(idx, 1000 + f, EncFrame{forceIdr, dynBr, dynGop}) == 0);
     assert(enc.pump() == 0);
     EncOutput out;
     while (enc.popOutput(out)) {
@@ -418,6 +420,70 @@ void testScriptedEncodeSession(bool expectInvalidate)
   assert(owner.seen[beforeStop + 0].type == enc_hfi::kCmdStop && owner.seen[beforeStop + 0].port == enc_hfi::kPortRaw);
   assert(owner.seen[beforeStop + 1].type == enc_hfi::kCmdStop && owner.seen[beforeStop + 1].port == enc_hfi::kPortBitstream);
   assert(owner.seen[beforeStop + 2].type == enc_hfi::kCmdClose && owner.seen[beforeStop + 2].port == enc_hfi::kPortNone);
+}
+
+// A client that brings its own rate control: every property goes to the firmware before the frame it belongs to.
+void testClientRateControl()
+{
+  MockOwner<MockHwCached> owner;
+  Layout layout;
+  layout.cpu = owner.dma.arena;
+  EncSession<MockOwner<MockHwCached>> enc(owner, layout);
+  EncParams p;
+  p.width = 320;
+  p.height = 240;
+  p.rateControl = 3;
+  p.stage1 = true;
+  p.ltrCount = 2;
+  assert(enc.start(0x56360002u, p) == 0);
+
+  EncGeometry plain;
+  assert(plain.configure(320, 240, true, true));
+  // Two more reference pictures: (240 + 128) * 384 bytes of luma and chroma, 2 * 4096 of metadata each.
+  assert(enc.geom.dpb == plain.dpb + 2 * (((240 + 31) / 32 * 32 + 128) * 384 + 2 * 4096));
+  // And their motion vectors: 48 bytes for each of the 20 * 15 macroblocks and 32 more, in units of 256.
+  assert(enc.geom.comv == plain.comv + 2 * 16128);
+  EncGeometry big;
+  assert(big.configure(1280, 720, true, true, false, 8, 2) && big.comv == 784896);
+  assert(big.configure(1280, 720, true, true, true, 8, 2) && big.comv == 325120);
+
+  auto count = [&](uint32_t type, uint32_t port, uint32_t value) {
+    unsigned n = 0;
+    for (const auto &pkt : owner.seen) n += pkt.type == type && pkt.port == port && pkt.words.size() == 1 && pkt.words[0] == value;
+    return n;
+  };
+  assert(count(enc_hfi::kPropRateControl, enc_hfi::kPortBitstream, 3) == 1);
+  assert(count(enc_hfi::kPropLtrCount, enc_hfi::kPortBitstream, 2) == 1);
+  assert(count(enc_hfi::kPropQpPacked, enc_hfi::kPortBitstream, 0x07141414u) == 1);
+
+  auto send = [&](const EncFrame &f) {
+    uint32_t idx = 0, cap = 0;
+    uint8_t *dst = nullptr;
+    assert(enc.acquireInput(idx, dst, cap) == 0);
+    const size_t first = owner.seen.size();
+    assert(enc.submitInput(idx, 1, f) == 0 && enc.pump() == 0);
+    std::vector<std::pair<uint32_t, uint32_t>> sent;
+    for (size_t i = first; i < owner.seen.size(); ++i) {
+      const auto &pkt = owner.seen[i];
+      if (pkt.type == enc_hfi::kCmdBuffer) break;
+      assert(pkt.port == enc_hfi::kPortRaw);
+      sent.push_back({pkt.type, pkt.words[0]});
+    }
+    EncOutput out;
+    while (enc.popOutput(out)) assert(enc.releaseOutput(out.index) == 0);
+    return sent;
+  };
+  using Sent = std::vector<std::pair<uint32_t, uint32_t>>;
+  EncFrame f;
+  f.key = true; f.qp = 31; f.markLtr = 1;
+  assert((send(f) == Sent{{enc_hfi::kPropRequestSyncFrame, 2}, {enc_hfi::kPropQpPacked, 0x071f1f1fu}, {enc_hfi::kPropLtrMark, 1}}));
+  f = EncFrame{};
+  f.qp = 40; f.useLtr = 2;
+  assert((send(f) == Sent{{enc_hfi::kPropQpPacked, 0x07282828u}, {enc_hfi::kPropLtrUse, 2}}));
+  f = EncFrame{};
+  f.bitrate = 123456; // nothing for the firmware to spend it on
+  assert(send(f).empty());
+  assert(enc.shutdown() == 0);
 }
 
 void testScriptedHevcSession()
@@ -459,7 +525,7 @@ void testScriptedHevcSession()
   uint32_t idx = 0, cap = 0; uint8_t *dst = nullptr;
   assert(enc.acquireInput(idx, dst, cap) == 0);
   memset(dst, 0x33, enc.geom.raw);
-  assert(enc.submitInput(idx, 2000, true) == 0);
+  assert(enc.submitInput(idx, 2000, EncFrame{true}) == 0);
   assert(enc.pump() == 0);
   EncOutput out;
   assert(enc.popOutput(out) && out.bytes == 64 && out.token == 2000);
@@ -506,7 +572,7 @@ void testScriptedHevc10Session()
       sawDbgCfg = true;
     if (pkt.type == enc_hfi::kPropDebugLogLevel && pkt.session == 0 && pkt.port == enc_hfi::kPortNone &&
         pkt.payloadInfo == enc_hfi::kPayloadU32Enum && pkt.words.size() == 1 &&
-        pkt.words[0] == enc_hfi::kDebugLogErrFatalHigh && !sawOpen)
+        pkt.words[0] == enc_hfi::kDebugLogFatalErrHigh && !sawOpen)
       sawDbgLvl = true;
     if (pkt.type == enc_hfi::kCmdOpen) sawOpen = true;
     if (pkt.type == enc_hfi::kPropCodec && pkt.words.size() == 1 && pkt.words[0] == enc_hfi::kCodecEncodeHevc) sawCodec4 = true;
@@ -536,18 +602,21 @@ void testScriptedHevc10Session()
   // Verify exact SM8750 Iris VPU 3.5 10-bit BITSTREAM, NON_COMV (+8192 B HDR10 LUT), LINE & DPB sizing.
   EncGeometry g1080_8, g1080, g4k;
   assert(g1080_8.configure(1920, 1080, false, false, true, 8));
-  assert(g1080_8.nonComv == 345600u);
+  assert(g1080_8.nonComv == 345600u && g1080_8.line == 973824u);
+  // hfi_buffer_line_enc_vpu33 for small and upright HEVC frames.
+  assert(g1080_8.configure(640, 480, false, false, true, 8) && g1080_8.line == 695040u);
+  assert(g1080_8.configure(1080, 1920, false, false, true, 8) && g1080_8.line == 998400u);
   assert(g1080.configure(1920, 1080, false, false, true, 10));
   assert(g1080.bitstream == 1961984u && g1080.nonComv == 353792u && g1080.line == 998144u && g1080.dpb == 16879616u);
   assert(g4k.configure(3840, 2160, false, false, true, 10));
   assert(g4k.bitstream == 7835648u && g4k.nonComv == 551168u && g4k.line == 1448448u && g4k.dpb == 67407872u);
   Layout l4k;
-  assert(populateEncLayout(l4k, g4k) && l4k.arenaBytes() <= kAvcArenaBytes);
+  assert(populateEncLayout(l4k, g4k));
 
   uint32_t idx = 0, cap = 0; uint8_t *dst = nullptr;
   assert(enc.acquireInput(idx, dst, cap) == 0);
   memset(dst, 0x44, enc.geom.raw);
-  assert(enc.submitInput(idx, 2010, true) == 0);
+  assert(enc.submitInput(idx, 2010, EncFrame{true}) == 0);
   assert(enc.pump() == 0);
   EncOutput out;
   assert(enc.popOutput(out) && out.bytes == 64 && out.token == 2010);
@@ -831,7 +900,7 @@ void testBackpressureAndErrorPaths()
     uint32_t idx = 0, cap = 0; uint8_t *cpu = nullptr;
     owner.autoRespondRaw = false;
     assert(enc.acquireInput(idx, cpu, cap) == 0);
-    assert(enc.submitInput(idx, 55, false, 0, -1, 0x16020901u) == 0);
+    assert(enc.submitInput(idx, 55, EncFrame{false, 0, -1, 0x16020901u}) == 0);
     bool sawColorProp = false;
     for (const auto &pkt : owner.seen) {
       if (pkt.type == enc_hfi::kPropSignalColorInfo && pkt.words.size() == 1 && pkt.words[0] == 0x16020901u)
@@ -862,6 +931,442 @@ void testBackpressureAndErrorPaths()
     assert(enc.deadlineUs() == UINT64_MAX);
   }
   std::printf("enc_host: backpressure & fail-closed error paths PASS\n");
+}
+
+void testSessionErrorRecovery()
+{
+  // 1. Healthy core, mid-stream non-idle session error: STOP/CLOSE isolates only this session;
+  //    peer route remains registered and undisturbed, and STOP session-error-ack is tolerated.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    struct Peer {
+      unsigned received = 0;
+      static int receive(void *self, const uint32_t *, uint32_t)
+      {
+        ++static_cast<Peer *>(self)->received;
+        return 0;
+      }
+    } peer;
+    assert(owner.router.add(0x5636ffffu, &peer, &Peer::receive));
+
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x56360020u, p) == 0);
+    // A benign system-level message (sid == 0, no error flag) must not spoof session ACKs.
+    owner.pushMsg(0, enc_hfi::kCmdClose, enc_hfi::kFwSuccess, enc_hfi::kPortNone, enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.pump() == 0 && !enc.stats.closeAck);
+
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 1) == 0);
+    assert(enc.pump() == kErrHfi);
+    assert(enc.stats.rawQueued == 1);
+    assert(enc.sessionRecoverable() && !enc.coreFatal && !owner.router.fatal);
+    assert(peer.received == 0);
+
+    const size_t before = owner.seen.size();
+    owner.failStopOnce = true;
+    assert(enc.shutdown(true) == 0);
+    assert(enc.stats.stopRawAck && enc.stats.stopBsAck && enc.stats.closeAck && !enc.coreFatal);
+    assert(owner.seen.size() == before + 3);
+    assert(owner.seen[before + 0].type == enc_hfi::kCmdStop && owner.seen[before + 0].port == enc_hfi::kPortRaw);
+    assert(owner.seen[before + 1].type == enc_hfi::kCmdStop && owner.seen[before + 1].port == enc_hfi::kPortBitstream);
+    assert(owner.seen[before + 2].type == enc_hfi::kCmdClose && owner.seen[before + 2].port == enc_hfi::kPortNone);
+  }
+
+  // 2. Partial start: RAW accepted, BITSTREAM rejected with kFwError -> shutdown(true) stops both started/sent ports + closes session.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    constexpr uint32_t sid = 0x56360021u;
+    owner.autoRespondStart = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t ms) {
+      if (replied || ms != enc_hfi::kPollSleepMs) return;
+      replied = true;
+      owner.pushMsg(sid, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPortRaw, enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(sid, enc_hfi::kCmdStart, enc_hfi::kFwError, enc_hfi::kPortBitstream, enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(enc.start(sid, p) == kErrHfi);
+    assert(enc.stats.startRawAck && !enc.stats.startBsAck && !enc.stats.started && enc.sessionRecoverable());
+    owner.hw.onSleep = nullptr;
+    assert(enc.shutdown(true) == 0);
+    assert(enc.stats.stopRawAck && enc.stats.stopBsAck && enc.stats.closeAck);
+  }
+
+  // 2b. Partial start with reversed reply order: BITSTREAM kFwError arrives BEFORE RAW kFwSuccess (still queued).
+  //     startRawAck/startBsAck are both false when start() fails, yet rawStartSent/bsStartSent ensure STOP fences both ports.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    constexpr uint32_t sid = 0x5636002au;
+    owner.autoRespondStart = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t ms) {
+      if (replied || ms != enc_hfi::kPollSleepMs) return;
+      replied = true;
+      owner.pushMsg(sid, enc_hfi::kCmdStart, enc_hfi::kFwError, enc_hfi::kPortBitstream, enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(sid, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPortRaw, enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(enc.start(sid, p) == kErrHfi);
+    assert(!enc.stats.startRawAck && !enc.stats.startBsAck && !enc.stats.started && enc.sessionRecoverable());
+    owner.hw.onSleep = nullptr;
+    const size_t before = owner.seen.size();
+    assert(enc.shutdown(true) == 0);
+    assert(enc.stats.startRawAck && enc.stats.stopRawAck && enc.stats.stopBsAck && enc.stats.closeAck && !enc.coreFatal);
+    assert(owner.seen.size() == before + 3);
+    assert(owner.seen[before + 0].type == enc_hfi::kCmdStop && owner.seen[before + 0].port == enc_hfi::kPortRaw);
+    assert(owner.seen[before + 1].type == enc_hfi::kCmdStop && owner.seen[before + 1].port == enc_hfi::kPortBitstream);
+    assert(owner.seen[before + 2].type == enc_hfi::kCmdClose && owner.seen[before + 2].port == enc_hfi::kPortNone);
+  }
+
+  // 3. System HFI error -> coreFatal, router.fatal set, non-recoverable.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x56360022u, p) == 0);
+    owner.pushMsg(0, 0x05000001u, kHfiFwSystemError, enc_hfi::kPortNone, enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.pump() == kErrSysError);
+    assert(enc.coreFatal && owner.router.fatal == kErrSysError && !enc.sessionRecoverable());
+    assert(enc.shutdown(true) != 0);
+  }
+
+  // 3b. A refused command without a session: no STOP/CLOSE for this one, and the router stays usable for the others.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x56360031u, p) == 0);
+    owner.pushMsg(0, enc_hfi::kCmdOpen, enc_hfi::kFwError, enc_hfi::kPortNone, enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.pump() == kErrHfi);
+    assert(!enc.sessionRecoverable() && !owner.router.fatal);
+  }
+
+  // 4. Watchdog interrupt -> coreFatal, non-recoverable.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x56360023u, p) == 0);
+    owner.ops.intrStatus = 1u << 3;
+    assert(enc.pump() == kErrWatchdog);
+    assert(enc.coreFatal && !enc.sessionRecoverable() && enc.shutdown(true) != 0);
+  }
+
+  // 5. SMMU fault -> non-recoverable.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x56360024u, p) == 0);
+    owner.rep.fsr = 1;
+    owner.faultRc = kErrFault;
+    assert(enc.pump() == kErrFault);
+    assert(!enc.sessionRecoverable() && enc.shutdown(true) != 0);
+  }
+
+  // 6. Progress timeout -> coreFatal, non-recoverable.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x56360025u, p) == 0);
+    owner.autoRespondRaw = false;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 2) == 0);
+    owner.hw.now = enc.deadlineUs();
+    assert(enc.pump() == kErrHfiTimeout);
+    assert(enc.coreFatal && !enc.sessionRecoverable() && enc.shutdown(true) != 0);
+  }
+
+  // 7. Out-of-bounds FBD offset -> coreFatal, non-recoverable.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x56360026u, p) == 0);
+    owner.injectBadBsOffset = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 3) == 0);
+    assert(enc.pump() == kErrHfi);
+    assert(enc.coreFatal && !enc.sessionRecoverable() && enc.shutdown(true) != 0);
+  }
+
+  // 8. Malformed HFI subpacket -> coreFatal, non-recoverable.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x56360027u, p) == 0);
+    uint32_t msg[(kHfiHeaderBytes + kHfiPacketBytes) / 4] = {};
+    hfi::Ids ids;
+    hfi::begin(msg, enc.sessionId, ids);
+    hfi::add(msg, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPayloadNone, nullptr, 0, ids, enc_hfi::kPortRaw);
+    msg[kHfiHeaderBytes / 4] = UINT32_MAX - kHfiHeaderBytes + 1;
+    assert(hfi::write(owner.mem, hfi::kMsgq, msg, msg[0], [] {}) == 0);
+    assert(enc.pump() == kErrHfi);
+    assert(enc.coreFatal && !enc.sessionRecoverable() && enc.shutdown(true) != 0);
+  }
+
+  // 9. Recoverable session error escalates to coreFatal if CLOSE returns SESSION_ERROR.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x56360028u, p) == 0);
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 4) == 0);
+    assert(enc.pump() == kErrHfi && enc.sessionRecoverable());
+    owner.autoRespondClose = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t) {
+      if (replied) return;
+      replied = true;
+      owner.pushMsg(enc.sessionId, enc_hfi::kCmdClose, enc_hfi::kFwError, enc_hfi::kPortNone,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(enc.shutdown(true) != 0 && enc.coreFatal && !enc.stats.closeAck);
+  }
+
+  // 10. Recoverable session error escalates to coreFatal if CLOSE times out.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x56360029u, p) == 0);
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 5) == 0);
+    assert(enc.pump() == kErrHfi && enc.sessionRecoverable());
+    owner.autoRespondClose = false;
+    assert(enc.shutdown(true) != 0 && enc.coreFatal && !enc.stats.closeAck);
+  }
+
+  // 11. Late session message queued immediately behind CLOSE ACK (beyond pump()'s 64-message batch)
+  //     is caught by shutdown()'s post-CLOSE pump() while the arena is still owned by the core.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    struct Peer {
+      unsigned received = 0;
+      static int receive(void *self, const uint32_t *, uint32_t)
+      {
+        ++static_cast<Peer *>(self)->received;
+        return 0;
+      }
+    } peer;
+    assert(owner.router.add(0x5636fffeu, &peer, &Peer::receive));
+
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x5636002bu, p) == 0);
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 6) == 0);
+    assert(enc.pump() == kErrHfi && enc.sessionRecoverable());
+    owner.autoRespondClose = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t) {
+      if (replied) return;
+      replied = true;
+      for (unsigned i = 0; i < 63; ++i)
+        owner.pushMsg(0x5636fffeu, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPortRaw,
+                      enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(enc.sessionId, enc_hfi::kCmdClose, enc_hfi::kFwSuccess, enc_hfi::kPortNone,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(enc.sessionId, 0x04000001u, enc_hfi::kFwError, enc_hfi::kPortRaw,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(enc.shutdown(true) == kErrHfi && enc.coreFatal && enc.stats.closeAck);
+    assert(peer.received == 63);
+  }
+
+  // 12. Late SYS_ERROR queued immediately behind CLOSE ACK is caught by post-CLOSE pump() and sets router.fatal.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    struct Peer {
+      unsigned received = 0;
+      static int receive(void *self, const uint32_t *, uint32_t)
+      {
+        ++static_cast<Peer *>(self)->received;
+        return 0;
+      }
+    } peer;
+    assert(owner.router.add(0x5636fffdu, &peer, &Peer::receive));
+
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x5636002cu, p) == 0);
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 7) == 0);
+    assert(enc.pump() == kErrHfi && enc.sessionRecoverable());
+    owner.autoRespondClose = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t) {
+      if (replied) return;
+      replied = true;
+      for (unsigned i = 0; i < 63; ++i)
+        owner.pushMsg(0x5636fffdu, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPortRaw,
+                      enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(enc.sessionId, enc_hfi::kCmdClose, enc_hfi::kFwSuccess, enc_hfi::kPortNone,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(0, 0x05000001u, kHfiFwSystemError, enc_hfi::kPortNone,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(enc.shutdown(true) == kErrSysError && enc.coreFatal && owner.router.fatal == kErrSysError && enc.stats.closeAck);
+    assert(peer.received == 63);
+  }
+
+  // 13. Unsolicited kCmdStop success (stopPending == 0) before shutdown() fails closed (coreFatal)
+  //     and never marks stopRawAck/stopBsAck.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x5636002du, p) == 0);
+    owner.pushMsg(enc.sessionId, enc_hfi::kCmdStop, enc_hfi::kFwSuccess, enc_hfi::kPortRaw,
+                  enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.pump() == kErrHfi);
+    assert(enc.coreFatal && !enc.stats.stopRawAck && !enc.stats.stopBsAck && !enc.sessionRecoverable());
+    assert(enc.shutdown(true) != 0);
+  }
+
+  // 14. Wrong-port and kPortNone kCmdStop replies during shutdown(true) fail closed (coreFatal).
+  for (uint32_t badPort : {enc_hfi::kPortBitstream, enc_hfi::kPortNone}) {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(enc.start(0x5636002eu, p) == 0);
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 8) == 0);
+    assert(enc.pump() == kErrHfi && enc.sessionRecoverable());
+    owner.autoRespondStop = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t) {
+      if (replied) return;
+      replied = true;
+      owner.pushMsg(enc.sessionId, enc_hfi::kCmdStop, enc_hfi::kFwSuccess, badPort,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(enc.shutdown(true) == kErrHfi && enc.coreFatal && !enc.stats.stopRawAck && !enc.stats.stopBsAck);
+  }
+
+  // 15. Unopened local-reject session (!stats.opened): shutdown(true) skips STOP/CLOSE cleanly on a
+  //     healthy core, yet still runs post-close pump() and catches a queued SYS_ERROR.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams bad;
+    bad.width = 0;
+    bad.height = 0;
+    assert(enc.start(0x5636002fu, bad) == kErrHfi);
+    assert(!enc.stats.opened && enc.sessionRecoverable() && owner.seen.empty());
+    assert(enc.shutdown(true) == 0 && owner.seen.empty() && !enc.coreFatal);
+  }
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    layout.cpu = owner.dma.arena;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams bad;
+    bad.width = 0;
+    bad.height = 0;
+    assert(enc.start(0x56360030u, bad) == kErrHfi);
+    assert(!enc.stats.opened && enc.sessionRecoverable());
+    owner.pushMsg(0, 0x05000001u, kHfiFwSystemError, enc_hfi::kPortNone,
+                  enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.shutdown(true) == kErrSysError && enc.coreFatal && owner.router.fatal == kErrSysError);
+    assert(owner.seen.empty());
+  }
+
+  std::printf("enc_host: session error recovery PASS\n");
 }
 
 void testV11DecodeToEncodeDynamicArenaLifecycle()
@@ -937,6 +1442,7 @@ int main()
   testGeometryAndArena();
   testScriptedEncodeSession<MockHw<false>>(false);
   testScriptedEncodeSession<MockHwCached>(true);
+  testClientRateControl();
   testScriptedHevcSession();
   testScriptedHevc10Session();
   testVgaPrepare();
@@ -944,6 +1450,7 @@ int main()
   testSubpacketSizeWraparound();
   testSubpacketCountUnderrun();
   testBackpressureAndErrorPaths();
+  testSessionErrorRecovery();
   testV11DecodeToEncodeDynamicArenaLifecycle();
   std::printf("enc_host: ALL PASS\n");
   return 0;

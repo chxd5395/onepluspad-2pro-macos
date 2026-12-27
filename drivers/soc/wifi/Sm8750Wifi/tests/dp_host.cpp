@@ -443,6 +443,53 @@ int main()
     CHECK(got.size() == 1 && got[0].kind == kDpRxEthernet && got[0].bytes == arp);
     CHECK(dp.st.relDelivered == 1 && dp.st.rxFrames == frames + 1 && dp.st.relRecycled == 3);
     CHECK(chip.regs[kDpWbm2Sw0R2 + 3 * 8 + 4] == 4 * 8);
+
+    // the access point's group frames: the one just read, and those the receive DMA could not decrypt, which keep their
+    // 802.11 header; its unicast ones, another network's and those with another error are not counted
+    CHECK(dp.st.groupRead == 1 && dp.st.groupMissed == 0);
+    std::memcpy(dp.bssid, kAp, 6);
+    const uint32_t bad = kRxDescMcbc | 1u << 29;
+    const auto released = [&](uint8_t fc, uint32_t error, uint32_t info13, uint8_t lastOfBssid = kAp[5], uint8_t key = 2) {
+      const uint32_t header = (fc & 0x80) ? 26 : 24;
+      std::vector<uint8_t> raw(header + 60, 0x44);
+      raw[0] = fc;
+      raw[1] = 0x42;   // from the distribution system, protected
+      std::memset(&raw[4], (info13 & kRxDescMcbc) ? 0xff : 0x02, 6);
+      std::memcpy(&raw[10], kAp, 6);
+      raw[15] = lastOfBssid;
+      raw[header + 3] = uint8_t(key << 6 | 0x20);
+      fillRx(rx, 22, raw, 2, info13, true, kRxDecapRaw);
+      uint8_t *r = dp.rel3.va + dp.rel3.ours * dp.rel3.words * 4;
+      put32(r, uint32_t(rx.refillBus[22]));
+      put32(r + 4, (uint32_t(rx.refillBus[22] >> 32) & 0xffu) | kDpRbmSw1 << 8 | 22u << 12);
+      put32(r + 8, kDpRelSrcRxdma | error << 19);
+      *dp.rel3.theirs = (dp.rel3.ours + 1) % dp.rel3.entries * dp.rel3.words;
+      const uint32_t missed = dp.st.groupMissed;
+      CHECK(dpPoll(dp, io, deliver) == 1);
+      return dp.st.groupMissed - missed;
+    };
+    CHECK(released(0x08, kDpRxdmaErrDecrypt, bad) == 1 && dp.st.groupMissedKey == 2);
+    CHECK(released(0x88, kDpRxdmaErrDecrypt, bad, kAp[5], 3) == 1 && dp.st.groupMissedKey == 3);   // QoS data
+    CHECK(released(0x08, kDpRxdmaErrDecrypt, 1u << 29) == 0);
+    CHECK(released(0x08, kDpRxdmaErrDecrypt, bad, kAp[5] ^ 1) == 0);
+    CHECK(released(0x08, 5, bad) == 0);   // an unencrypted one, which anybody can send
+    CHECK(dp.st.groupRead == 1 && got.size() == 1);
+    // while AWDL receives, a peer's group frame is not one read from the access point
+    fillRx(rx, 23, arp, 2, kRxDescMcbc);
+    put32(rx.refillVa[23] + kRxDescMpduInfo4, kRxMpduAddr2Valid);
+    std::memcpy(rx.refillVa[23] + kRxDescMpduAddr2, kOwn, 6);
+    fillRx(rx, 24, arp, 2, kRxDescMcbc);
+    put32(rx.refillVa[24] + kRxDescMpduInfo4, kRxMpduAddr2Valid);
+    std::memcpy(rx.refillVa[24] + kRxDescMpduAddr2, kAp, 6);
+    for (const uint32_t cookie : {23u, 24u}) {
+      uint8_t *r = dp.rel3.va + dp.rel3.ours * dp.rel3.words * 4;
+      put32(r, uint32_t(rx.refillBus[cookie]));
+      put32(r + 4, (uint32_t(rx.refillBus[cookie] >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+      put32(r + 8, kDpRelSrcReo);
+      *dp.rel3.theirs = (dp.rel3.ours + 1) % dp.rel3.entries * dp.rel3.words;
+      CHECK(dpPoll(dp, io, deliver) == 1);
+      CHECK(dp.st.groupRead == (cookie == 23 ? 1u : 2u));
+    }
   }
   // ---- the exception ring: counted, its push reason and error kept, passed over
   {
@@ -534,6 +581,67 @@ int main()
     CHECK(get32(slotLast + 4) == ((uint32_t(bus2 >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | index2 << 12));
     CHECK(get32(slotLast + 8) == 0x44u);
     for (uint32_t w = 3; w < dp.linkReturn.words; ++w) CHECK(get32(slotLast + w * 4) == 0);
+    *dp.linkReturn.theirs = 0;
+  }
+
+  // ---- an exception whose buffers fill two link descriptors: it waits until SW2WBM0 has room for both
+  {
+    const uint32_t idxA = 10, idxB = 11;
+    uint8_t *linkA = dp.linkVa + idxA * kDpLinkDescBytes;
+    uint8_t *linkB = dp.linkVa + idxB * kDpLinkDescBytes;
+    std::memset(linkA, 0, kDpLinkDescBytes);
+    std::memset(linkB, 0, kDpLinkDescBytes);
+    auto fillMsdu = [&](uint8_t *link, uint32_t slot, uint32_t cookie) {
+      uint8_t *info = link + kDpLinkMsduAt + slot * kDpLinkMsduBytes;
+      put32(info, uint32_t(rx.refillBus[cookie]));
+      put32(info + 4, (uint32_t(rx.refillBus[cookie] >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+    };
+    fillMsdu(linkA, 0, 40);
+    fillMsdu(linkA, 1, 41);
+    const uint64_t busA = dp.linkBus + idxA * kDpLinkDescBytes;
+    const uint64_t busB = dp.linkBus + idxB * kDpLinkDescBytes;
+    put32(linkA + kDpLinkNextAt + 0, uint32_t(busB));
+    put32(linkA + kDpLinkNextAt + 4, (uint32_t(busB >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxB << 12);
+    fillMsdu(linkB, 0, 42);
+
+    uint8_t *e = dp.reoExc.va + dp.reoExc.ours * dp.reoExc.words * 4;
+    put32(e + 0, uint32_t(busA));
+    put32(e + 4, (uint32_t(busA >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxA << 12);
+    put32(e + 28, kDpReoBufTypeLinkDesc | 2u << kDpReoPushShift | 7u << kDpReoErrShift);
+
+    // room for one of the two
+    const uint32_t excOursBefore = dp.reoExc.ours;
+    const uint32_t excEntriesBefore = dp.st.excEntries;
+    const uint32_t excLinksBefore = dp.st.excLinks;
+    const uint32_t excRetBefore = dp.st.excLinksReturned;
+    const uint32_t excFullBefore = dp.st.excLinkReturnFull;
+    const uint32_t excBufBefore = dp.st.excBufRecycled;
+    const uint32_t postedBefore = rx.refillPosted;
+    dp.linkReturn.ours = dp.linkReturn.entries - 2;
+    *dp.linkReturn.theirs = 0;
+    const uint32_t retStart = dp.linkReturn.ours;
+    *dp.reoExc.theirs = ((excOursBefore + 1) % dp.reoExc.entries) * dp.reoExc.words;
+    CHECK(!dpTrafficPending(dp) && dpWaitsForRoom(dp));
+    CHECK(dpPoll(dp, io, deliver) == 0);
+    CHECK(dp.reoExc.ours == excOursBefore && dp.st.excEntries == excEntriesBefore);
+    CHECK(dp.st.excLinkReturnFull == excFullBefore + 1 && dp.st.excLinksReturned == excRetBefore);
+    CHECK(dp.st.excBufRecycled == excBufBefore && rx.refillPosted == postedBefore);
+
+    // room for both
+    *dp.linkReturn.theirs = dp.linkReturn.words;
+    CHECK(dpTrafficPending(dp));
+    CHECK(dpPoll(dp, io, deliver) == 1);
+    CHECK(!dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+    CHECK(dp.reoExc.ours == (excOursBefore + 1) % dp.reoExc.entries);
+    CHECK(dp.st.excEntries == excEntriesBefore + 1);
+    CHECK(dp.st.excLinks == excLinksBefore + 2 && dp.st.excLinksReturned == excRetBefore + 2);
+    CHECK(dp.st.excBufRecycled == excBufBefore + 3 && rx.refillPosted == postedBefore + 3);
+    const uint8_t *cmdA = dp.linkReturn.va + retStart * dp.linkReturn.words * 4;
+    const uint8_t *cmdB = dp.linkReturn.va + ((retStart + 1) % dp.linkReturn.entries) * dp.linkReturn.words * 4;
+    CHECK(get32(cmdA + 0) == uint32_t(busA));
+    CHECK(get32(cmdA + 4) == ((uint32_t(busA >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxA << 12));
+    CHECK(get32(cmdB + 0) == uint32_t(busB));
+    CHECK(get32(cmdB + 4) == ((uint32_t(busB >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxB << 12));
     *dp.linkReturn.theirs = 0;
   }
 

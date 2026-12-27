@@ -15,7 +15,7 @@ static const std::vector<Range> granted = {
   {0xa3e80000, 0xb8000000}, {0xb81c0000, 0xbd930000}, {0xbe360000, 0xd4e23000}, {0xd5100000, 0xd8000000},
   {0xe3720000, 0xf3800000}, {0xfc800000, 0xff800000}, {0x880000000, 0x8af6fd000}, {0x8b0000000, 0x8b5500000},
   {0x8c0000000, 0xc00000000}};
-static const std::vector<Range> reserved = {{0xfc800000, 0xff300000}, {0xafff00000, 0xb00000000}};
+static const std::vector<Range> reserved = {{0xfc800000, 0xff300000}, {0x9fff00000, 0xa00000000}};
 
 static uint64_t walk(const std::vector<uint64_t> &pages, uint64_t pa0, uint64_t iova)
 {
@@ -63,7 +63,7 @@ int main()
   assert(n && buildTables(m, pages.data(), pa0, n) == n && buildTables(m, pages.data(), pa0, n - 1) == 0);
   for (const Range &r : granted)
     for (uint64_t pa = r.base; pa < r.end; pa += kPage) assert(walk(pages, pa0, pa) == (valid(pa) ? pa : ~0ull));
-  for (uint64_t pa : {0x0ull, 0x0a600000ull, 0x80000000ull, 0x81a00000ull, 0xafffa0000ull, 0x8af700000ull, 0xbffffffffull + 1,
+  for (uint64_t pa : {0x0ull, 0x0a600000ull, 0x80000000ull, 0x81a00000ull, 0x9fffa0000ull, 0x8af700000ull, 0xbffffffffull + 1,
                       0xfffffffffull})
     assert(walk(pages, pa0, pa) == ~0ull);
   assert(pages[0x8c0000000 >> 30] == (0x8c0000000 | kBlockDesc));   // a whole GiB: one block

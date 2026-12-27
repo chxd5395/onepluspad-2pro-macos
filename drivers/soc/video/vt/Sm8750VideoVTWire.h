@@ -253,6 +253,9 @@ private:
     int fail() { failed = true; return -1; }
 };
 
+// A tree and the message written from it, for one too large for a kernel stack (16 KiB in all).
+template <uint32_t N> struct PlistMessage : Plist { uint8_t bytes[N]; };
+
 // A message being written: the 'vtpv' header, then parameters. ok() is false once anything did not fit.
 class Writer {
 public:

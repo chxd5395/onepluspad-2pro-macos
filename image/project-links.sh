@@ -9,7 +9,9 @@
 # MTU of 517 bluetoothd hands HID only the first 516 bytes, while at 512 it reads the whole map. Screen Sharing's High
 # Performance mode needs an HEVC 4:4:4 encoder and the video encoder does Main and Main 10 only; with
 # preventHighPerformanceConnections set, screensharingd leaves High Performance out of what it offers viewers, which then
-# connect in Standard mode. AirPlay sends 4:4:4 to receivers that take it unless senderSupports4k60444 is 0.
+# connect in Standard mode. AirPlay's screen mirroring over AVConference always picks 4:4:4, so AVConferenceBasedScreenMirroring
+# is 0; the path that is left sends 4:4:4 to receivers that take it unless senderSupports4k60444 is 0, and asks for Apple's own
+# HEVC encoder by name unless wirelessdisplay_encoder_codec_type names a codec: avc1, which every receiver takes.
 # AirDrop's pairing codes are off unless the user turned them on: with them on, macOS 27 lists a device of the same Apple
 # Account only through Apple's device registration, which this tablet cannot have, and drops the way that recognizes it by the
 # account's certificate.
@@ -166,6 +168,13 @@ ss=/Library/Preferences/com.apple.ScreenSharingServer
 airplay=/Library/Preferences/com.apple.airplay
 [ "$(/usr/bin/defaults read "$airplay" senderSupports4k60444 2>/dev/null)" = 0 ] ||
     { /usr/bin/defaults write "$airplay" senderSupports4k60444 -int 0 && printf 'project-links: %s senderSupports4k60444\n' "$airplay"; }
+[ "$(/usr/bin/defaults read "$airplay" AVConferenceBasedScreenMirroring 2>/dev/null)" = 0 ] ||
+    { /usr/bin/defaults write "$airplay" AVConferenceBasedScreenMirroring -int 0 &&
+        printf 'project-links: %s AVConferenceBasedScreenMirroring\n' "$airplay"; }
+coremedia=/Library/Preferences/com.apple.coremedia
+[ "$(/usr/bin/defaults read "$coremedia" wirelessdisplay_encoder_codec_type 2>/dev/null)" = avc1 ] ||
+    { /usr/bin/defaults write "$coremedia" wirelessdisplay_encoder_codec_type -string avc1 &&
+        printf 'project-links: %s wirelessdisplay_encoder_codec_type\n' "$coremedia"; }
 # BlueTool takes a UART controller for one with a serial flash to update: it does not know this one, fails, and bluetoothd starts
 # over. This is Apple's own switch for that step; the controller's firmware is the driver's to load.
 skip=/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate

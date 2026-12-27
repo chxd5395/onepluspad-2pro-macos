@@ -3,7 +3,7 @@
 
 [English](AGENT-INSTALL.en.md)
 
-本页写给帮用户在一加平板 2 Pro（OPD2413）上构建、安装、升级或恢复 macOS 的 AI 助手，讲的是电脑路线。不需要预置文件的，不用构建：让用户按[安装](INSTALL.md#安装)在平板上操作，电脑只运行一次 `fastboot boot installer.img`，语言地区、管理员账户和各系统的大小都在平板上设。用平板安装器装的系统没有 `--work`，原厂 Android 的备份在平板的 ESP 上，更新、重装 macOS 和恢复 Android 也在平板上做。本页只给决策顺序：每一步先判断什么、运行哪条命令、看到什么算成功。事实、参数和出错处理都在[安装、升级与恢复](INSTALL.md)，下文链接到对应小节；出错时按[出错信息](BUILD.md#电脑路线的出错信息)处理，不要猜。
+本页写给帮用户在一加平板 2 Pro（OPD2413）、OPPO Pad 4 Pro（OPD2409）或 OnePlus Pad 3（OPD2415）上构建、安装、升级或恢复 macOS 的 AI 助手，讲的是电脑路线。不需要预置文件的，不用构建：让用户按[安装](INSTALL.md#安装)在平板上操作，电脑只运行一次 `fastboot boot installer.img`，语言地区、管理员账户和各系统的大小都在平板上设。用平板安装器装的系统没有 `--work`，原厂 Android 的备份在平板的 ESP 上，更新、重装 macOS 和恢复 Android 也在平板上做。本页只给决策顺序：每一步先判断什么、运行哪条命令、看到什么算成功。事实、参数和出错处理都在[安装、升级与恢复](INSTALL.md)，下文链接到对应小节；出错时按[出错信息](BUILD.md#电脑路线的出错信息)处理，不要猜。
 
 ## 做法
 
@@ -39,7 +39,7 @@
    - 只重装 macOS：保留 Android 和 Linux，清空 macOS；
    - 恢复：查看状态、续跑中断的安装、恢复原厂 Android。
 2. **型号和存储容量**：一加平板 2 Pro（OPD2413）、OPPO Pad 4 Pro（OPD2409）还是 OnePlus Pad 3（OPD2415），256 GB 还是 512 GB。OPD2409、OPD2415 构建时要加 `--model opd2409` 或 `--model opd2415`。256 GB 平板的扇区数不都一样：构建前让平板进 fastboot，用 Release 的 `installer.img` 运行只读的 `inspect`，读出 `Disk: N sectors`（见[容量与分区](BUILD.md#容量与分区)）；是 60817408 时构建加 `--disk-gib 256`，否则加 `--disk-sectors N`。
-3. **内存**：12 GB 或 16 GB 可以装，8 GB 不支持。
+3. **内存**：8 GB、12 GB 和 16 GB 都可以装，不用另外选择。
 4. **布局**：四种之一，见[构建安装包](BUILD.md#构建安装包)的表。`update` 和只重装 macOS 必须用已装的布局。
 5. **分区大小**：全新安装时是否用默认值；只重装 macOS 和 `update` 时，当初安装是否用过 `--android-gib`、`--linux-gib`，值是多少。
 6. **已装的版本、布局和备份**：平板上是否装过本项目，版本号多少，装的是哪种布局，当初安装的 `--work` 目录在哪。版本可以请用户在平板的“终端”里运行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` 查看；布局看开机菜单里列出了哪些系统（`macos` 布局开机时按住音量键才显示菜单）。`update` 读已装的系统盘，在预览里说明能否保留 macOS 上的文件升级，见[用 update 升级](BUILD.md#用-update-升级)。装过本项目的，执行时都要加 `--android-backup <上次的 --work>/backup/android`；那个目录丢了，见[先预览](BUILD.md#先预览)。
@@ -73,7 +73,7 @@ fastboot -s SERIAL getvar unlocked 2>&1
 | 看到 | 判断 | 下一步 |
 | --- | --- | --- |
 | `is-userspace: no`、`current-slot: a`、`unlocked: yes` | 可以继续 | 第 2 步 |
-| `is-userspace: yes` | 在 fastbootd | `fastboot -s SERIAL reboot bootloader` 后重新检查 |
+| `is-userspace: yes` | 在 fastbootd | `fastboot -s SERIAL reboot bootloader` 后重新检查，见[进入 fastboot](INSTALL.md#进入-fastboot)；回到 Android 就停止。确认 `is-userspace: no` 后再判断槽位 |
 | `current-slot: b` | 活动槽是 B | 没装过本项目的，按[平板](INSTALL.md#平板)里的办法回到 A 槽，不要用 `--set-active`；已经装好的，按[常见问题](FAQ.md#开机停在-fastboot或者没有启动菜单直接进了-android)恢复，不要安装 ColorOS 系统包 |
 | `unlocked: no` | 没解锁 | 让用户先解锁 Bootloader |
 | `fastboot devices` 没有输出 | 平板不在 fastboot，或数据线、USB 口有问题 | 让用户重新进入 fastboot |

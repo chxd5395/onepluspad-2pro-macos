@@ -287,8 +287,8 @@ static void testH4()
 static std::vector<uint8_t> leMaskStream()
 {
   // bluetoothd's own order on 11-20 (pklg): Set Event Mask 0x0c01 (also 8 bytes), Page 2, LE Set Event Mask 0x101f, an ACL packet
-  // whose payload looks like an LE Set Event Mask, an IBS byte, the sleep mask 0x61a7b (bits already there), a mask without LE
-  // Connection Complete, an LE Set Event Mask with a wrong length (left alone), a 300-byte ACL packet, a SCO and an ISO packet.
+  // whose payload looks like an LE Set Event Mask, an IBS byte, the sleep mask 0x61a7b (missing bit 2 -> 0x61a7f), a mask without
+  // LE Connection Complete, an LE Set Event Mask with a wrong length (left alone), a 300-byte ACL packet, a SCO and an ISO packet.
   std::vector<uint8_t> s = {0x01, 0x01, 0x0c, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f,
                             0x01, 0x63, 0x0c, 0x08, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
                             0x01, 0x01, 0x20, 0x08, 0x1f, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -308,7 +308,7 @@ static std::vector<uint8_t> leMaskStream()
 static void testLeMask()
 {
   const std::vector<uint8_t> in = leMaskStream();
-  // LE event mask normalization inside ErhaiBtHciShim: 0x101f -> 0x185f when bit 0 set, 0x61a7b/0x1002 untouched.
+  // LE event mask normalization inside ErhaiBtHciShim: 0x101f -> 0x185f and 0x61a7b -> 0x61a7f when bit 0 set, 0x1002 untouched.
   ErhaiBtHciShim shim;
   shim.resetController();
   size_t off = 0;
@@ -336,8 +336,8 @@ static void testLeMask()
     }
   }
   CHECK(shim.leMaskCount == 4);
-  CHECK(shim.leMaskPatched == 2 && froms[0] == 0x101f && tos[0] == 0x185f);
-  CHECK(tos[1] == 0x061a7b && tos[2] == 0x1002 && tos[3] == 0x185f);
+  CHECK(shim.leMaskPatched == 3 && froms[0] == 0x101f && tos[0] == 0x185f);
+  CHECK(froms[1] == 0x061a7b && tos[1] == 0x061a7f && tos[2] == 0x1002 && tos[3] == 0x185f);
 }
 
 // ------------------------------------------------------------------------------------------------------------ QCA codec

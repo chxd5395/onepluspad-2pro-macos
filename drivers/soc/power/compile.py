@@ -66,8 +66,8 @@ def main():
     drivers['compile_driver'](
         'ErhaiPower',
         [here / 'ErhaiPower.cpp', here / 'AppleSMCBridge.cpp', here / 'PowerSource.cpp', here / 'protocol/BatteryBattmgr.c'],
-        [here, here / 'protocol', work, here / 'Sm8750Power', limit, here.parents[1] / 'common/tlmm'],
-        descriptor=here / 'ErhaiPower.json')
+        [here, here / 'protocol', work, here / 'Sm8750Power', limit, here.parents[1] / 'common/tlmm', drivers['INCLUDE']],
+        ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=here / 'ErhaiPower.json')
 
 
 if __name__ == '__main__':

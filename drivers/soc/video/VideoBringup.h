@@ -847,7 +847,7 @@ class Bringup {
     }
     if (l.extSlots.window.count) {
       zcIova.give(l.extSlots.window.base, l.extSlots.window.size);
-      l.extSlots = zerocopy::Slots{};
+      l.extSlots.window = {};   // an empty window has no slots; configure() clears them for the next one
     }
     const int rc = unmapArena(l, true);
     (void)retune();
@@ -1212,6 +1212,15 @@ class Bringup {
     }
   }
 
+  // Not inlined: v3() reads the firmware through the file system, and its stack must not hold the test.
+  __attribute__((noinline)) int selfTest()
+  {
+    session::SelfTest<Bringup<Hw>> test(*this, ladder.layout);
+    const int rc = test.run();
+    v4 = test.r;
+    return rc;
+  }
+
   int v3()
   {
     if (opt.level == 5) hw.note("V4 image contract vid-v4a: same-bank one-AU bounded kernel self-test");
@@ -1269,10 +1278,8 @@ class Bringup {
     hw.note("V3 first-HFI PASS: INIT success version received cmd-consumed %u doorbells %u fsr %08x watchdog %u",
             mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead), doorbells, rep.fsr, unsigned(watchdogSeen != 0));
     if (opt.level == 5) {
-      session::SelfTest<Bringup<Hw>> test(*this, ladder.layout);
-      rc = test.run();
+      rc = selfTest();
       int outerStep = 0;
-      v4 = test.r;
       if (rc) {
         failureRaw(60 + int(v4.failedStage), rc);
         queueTrace("V4-error"); bankTrace("V4-error"); coreTrace("V4-error"); sfrTrace("V4-error");

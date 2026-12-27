@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:07:04 +0800
+Subject: [PATCH] vm: keep madvise and mincore to the pages their callers mean
+
+A 64-bit process has pages of 16 KiB here and the kernel has pages of 4 KiB,
+and user space knows both sizes.
+
+malloc() gives memory back in pages of the kernel's size. madvise() rounded
+the range out to the process's pages before mach_vm_behavior_set() could
+align it to the kernel's, and live data next to a freed piece was thrown
+away. adid, whose heap gives memory back at once, crashed at each start.
+
+mincore() answered one byte for each of the kernel's pages. A program sizes
+the vector by getpagesize(), and four times that was written into it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index d3d9993..a8f9dbb 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -1379,8 +1379,13 @@ madvise_sanitize(
+ 	addr_u = vm_sanitize_canonicalize_ut_addr(user_map, addr_u);
+ #endif /* HAS_MTE || HAS_MTE_EMULATION_SHIMS */
+ 
++	/*
++	 * malloc() gives back pages of the kernel's size. mach_vm_behavior_set()
++	 * aligns to what each behavior needs; no wider than that here.
++	 */
+ 	return vm_sanitize_addr_size(addr_u, len_u, VM_SANITIZE_CALLER_MADVISE,
+-	           user_map, VM_SANITIZE_FLAGS_SIZE_ZERO_FALLTHROUGH, start, end, size);
++	           MIN(vm_map_page_mask(user_map), PAGE_MASK), user_map,
++	           VM_SANITIZE_FLAGS_SIZE_ZERO_FALLTHROUGH, start, end, size);
+ }
+ 
+ int
+@@ -1538,19 +1543,9 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 		return vm_sanitize_get_kr(kr) ? EINVAL : 0;
+ 	}
+ 
+-	/*
+-	 * On systems with 4k kernel space and 16k user space, we will
+-	 * use the kernel page size to report back the residency information.
+-	 * This is for backwards compatibility since we already have
+-	 * processes that depend on this behavior.
+-	 */
+-	if (vm_map_page_shift(map) < PAGE_SHIFT) {
+-		effective_page_shift = vm_map_page_shift(map);
+-		effective_page_size = vm_map_page_size(map);
+-	} else {
+-		effective_page_shift = PAGE_SHIFT;
+-		effective_page_size = PAGE_SIZE;
+-	}
++	/* One byte for each page of the process, as its vector was sized. */
++	effective_page_shift = vm_map_page_shift(map);
++	effective_page_size = vm_map_page_size(map);
+ 
+ 	/*
+ 	 * We are going to loop through the whole 'req_vec_size' pages

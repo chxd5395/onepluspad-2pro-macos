@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of PMF (802.11w), BIP-CMAC-128 (WifiBip.h), PSK-SHA256, protected management frames
 // (WifiDot11.h / WifiSta.h), and host-software IGTK key tracking (WifiNet.h).
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -1014,6 +1015,340 @@ static void testStaSaeJoinAndEdgeCases()
   }
 }
 
+// An associated station with management frame protection, the owner's loop around it, and an access point that answers
+// SA Query requests when it is told to.
+struct SaQueryRig {
+  Sta s;
+  std::vector<uint8_t> window = std::vector<uint8_t>(kAssocFrameBuffers * kAssocFrameBytes, 0);
+  uint64_t now = 100000, apPn = 10;
+  std::vector<std::vector<uint8_t>> sent;   // every action frame that went out
+  std::vector<std::array<uint32_t, 3>> reports;
+  int64_t answerMs = -1;                    // the access point's answer to each request comes this much later; -1: none
+  uint32_t busyTurns = 0;                   // the transport refuses the next command this often
+  std::vector<std::pair<uint64_t, std::vector<uint8_t>>> air;
+
+  explicit SaQueryRig(uint8_t akm = kRsnAkmSae)
+  {
+    s.env.ownMac = kOwn;
+    for (unsigned i = 0; i < kAssocFrameBuffers; ++i)
+      s.env.frame[i] = StaDma{window.data() + i * kAssocFrameBytes, 0x10000000ull + i * kAssocFrameBytes, kAssocFrameBytes};
+    std::memcpy(s.bssid, kAp, 6);
+    s.choice.found = s.rsn = s.vdevUp = s.authorized = s.assocAnswered = true;
+    s.akm = akm;
+    s.options.holdMs = 0;
+    s.step = kStaAssociated;
+    s.associatedAt = 1000;   // long ago: its step's deadline has passed
+    s.ctx = this;
+    s.report = [](void *ctx, uint32_t what, uint32_t a, uint32_t b) {
+      static_cast<SaQueryRig *>(ctx)->reports.push_back({what, a, b});
+    };
+    staKeyInstalled(s, false);
+  }
+  void hear(const std::vector<uint8_t> &frame)
+  {
+    const auto ev = buildWmiMgmtRxEvent(frame.data(), uint32_t(frame.size()));
+    staOnEvent(s, kWmiEvtMgmtRx, ev.data(), uint32_t(ev.size()), now);
+  }
+  static std::vector<uint8_t> openEnd(uint16_t reason, uint8_t subtype = kDot11Deauth)
+  {
+    std::vector<uint8_t> f(kDot11HeaderBytes + 2, 0);
+    f[0] = subtype;
+    std::memcpy(f.data() + 4, kOwn, 6);
+    std::memcpy(f.data() + 10, kAp, 6);
+    std::memcpy(f.data() + 16, kAp, 6);
+    f[24] = uint8_t(reason);
+    f[25] = uint8_t(reason >> 8);
+    return f;
+  }
+  static std::vector<uint8_t> query(uint8_t action, uint16_t id, uint64_t pn)
+  {
+    std::vector<uint8_t> f(kSaQueryBytes, 0);
+    CHECK(dot11BuildSaQuery(f.data(), uint32_t(f.size()), kAp, kOwn, 1, action, id, --pn) == kSaQueryBytes);
+    std::memcpy(f.data() + 16, kAp, 6);
+    return f;
+  }
+  void run(uint32_t ms)
+  {
+    for (const uint64_t until = now + ms; now < until; now += 2) {
+      for (size_t i = 0; i < air.size();) {
+        if (air[i].first > now) {
+          ++i;
+          continue;
+        }
+        const auto frame = air[i].second;
+        air.erase(air.begin() + long(i));
+        hear(frame);
+      }
+      staRun(s, now);
+      if (!s.outLength) continue;
+      if (busyTurns) {
+        --busyTurns;
+        continue;
+      }
+      uint32_t size = 0;
+      const uint8_t *c = wmiFind(s.out + 4, s.outLength - 4, kWmiTagMgmtTxSendCmd, &size);
+      if (c && s.step == kStaAssociated) {
+        CHECK(s.lastFrameCheck == kStaFrameCheckAll);
+        const uint8_t *f = window.data() + (wmiGet(c, 3) - 0x10000000u);
+        sent.emplace_back(f, f + wmiGet(c, 5));
+        if (answerMs >= 0 && f[33] == kSaQueryRequest)
+          air.push_back({now + uint64_t(answerMs), query(kSaQueryResponse, uint16_t(f[34] | f[35] << 8), ++apPn)});
+      }
+      staSent(s, now);
+    }
+  }
+  uint32_t count(uint32_t what, uint32_t a) const
+  {
+    uint32_t n = 0;
+    for (const auto &r : reports) n += r[0] == what && r[1] == a;
+    return n;
+  }
+  bool stays() const { return s.step == kStaAssociated && !s.disconnect; }
+};
+
+static void testSaQuery()
+{
+  // the access point's request is answered, protected, with its identifier and a packet number of its own each time
+  {
+    SaQueryRig r;
+    r.hear(r.query(kSaQueryRequest, 0xbeef, 20));
+    r.run(10);
+    r.hear(r.query(kSaQueryRequest, 0xbef0, 21));
+    r.run(10);
+    CHECK(r.sent.size() == 2 && r.stays());
+    for (uint32_t i = 0; i < r.sent.size(); ++i) {
+      const auto &f = r.sent[i];
+      uint64_t pn = 0;
+      CHECK(f.size() == kSaQueryBytes && f[0] == kDot11Action && f[1] == 0x40u && !std::memcmp(f.data() + 4, kAp, 6));
+      CHECK(dot11CcmpReadPn(f.data() + 24, pn) && pn == i + 1);
+      CHECK(f[32] == kSaQueryCategory && f[33] == kSaQueryResponse && f[34] == 0xef + i && f[35] == 0xbe);
+    }
+    // replayed, unprotected, to somebody else, from somebody else: no answer
+    r.hear(r.query(kSaQueryRequest, 1, 21));
+    auto f = r.query(kSaQueryRequest, 2, 30);
+    f[1] = 0;
+    r.hear(f);
+    f = r.query(kSaQueryRequest, 3, 31);
+    f[9] ^= 1;
+    r.hear(f);
+    f = r.query(kSaQueryRequest, 4, 32);
+    f[15] ^= 1;
+    r.hear(f);
+    r.run(10);
+    CHECK(r.sent.size() == 2 && r.stays());
+  }
+  // no answer before the pairwise key is there, and none on an association without protection
+  {
+    SaQueryRig r;
+    r.s.pmf.txProtected = false;
+    r.hear(r.query(kSaQueryRequest, 1, 20));
+    SaQueryRig plain(kRsnAkmPsk);
+    plain.hear(plain.query(kSaQueryRequest, 1, 20));
+    r.run(10);
+    plain.run(10);
+    CHECK(r.sent.empty() && plain.sent.empty());
+  }
+  // an access point that forgot us: five requests 206 ms apart, then the end as if it had ended the association, and our
+  // deauthentication in case it had not
+  for (const uint8_t subtype : {uint8_t(kDot11Deauth), uint8_t(kDot11Disassoc)}) {
+    SaQueryRig r;
+    r.hear(r.openEnd(7, subtype));
+    r.run(1000);
+    CHECK(r.sent.size() == kSaQueryTries && r.stays());
+    for (uint32_t i = 1; i < r.sent.size(); ++i) CHECK(r.sent[i][34] == uint8_t(r.sent[0][34] + i));
+    r.run(60);
+    CHECK(r.s.step == kStaTeardown && r.s.disconnect == kStaDiscSaQuery && r.s.disconnectReason == 7 && r.s.deauthSent);
+    CHECK(r.count(kStaRepDisconnect, kStaDiscSaQuery) == 1 && r.count(kStaRepSaQuery, kStaSaQueryUnanswered) == 1);
+  }
+  // a forged one: the access point still knows us and answers, late as to a station that dozes or shares the radio with AWDL
+  for (const int64_t late : {3, 300, 900}) {
+    SaQueryRig r;
+    r.answerMs = late;
+    r.hear(r.openEnd(6));
+    r.run(3000);
+    CHECK(r.stays() && !r.s.saQuery.active && r.count(kStaRepSaQuery, kStaSaQueryAnswered) == 1);
+    const size_t asked = r.sent.size();
+    // repeated within 10 s it asks nothing; after that it may again
+    r.hear(r.openEnd(6));
+    r.run(6000);
+    CHECK(r.sent.size() == asked && r.stays());
+    r.run(2000);
+    r.hear(r.openEnd(6));
+    r.run(3000);
+    CHECK(r.sent.size() > asked && r.stays() && r.count(kStaRepPmfRefused, kStaRefusedNotKnown) == 1);
+  }
+  // other reasons and other refused frames ask nothing, and each kind is logged once
+  {
+    SaQueryRig r;
+    for (int i = 0; i < 3; ++i) {
+      r.hear(r.openEnd(uint16_t(1 + i)));
+      r.hear(buildProtectedDeauth(0, 7));
+      auto all = r.openEnd(7);
+      std::memcpy(all.data() + 4, kBcast, 6);
+      r.hear(all);
+    }
+    r.run(2000);
+    CHECK(r.stays() && r.sent.empty() && r.s.pmfDropped == 9);
+    for (const uint32_t why : {kStaRefusedOpen, kStaRefusedReplay, kStaRefusedGroup}) CHECK(r.count(kStaRepPmfRefused, why) == 1);
+    // one that did not decrypt is logged too: a receive status with the decryption error
+    auto ev = buildWmiMgmtRxEvent(buildProtectedDeauth(50, 7).data(), kDot11HeaderBytes + 18);
+    ev[4 + 4 * 5] = uint8_t(kWmiRxStatusErrDecrypt);
+    CHECK(!staOnEvent(r.s, kWmiEvtMgmtRx, ev.data(), uint32_t(ev.size()), r.now));
+    CHECK(r.stays() && r.count(kStaRepPmfRefused, kStaRefusedUnread) == 1);
+  }
+  // without protection the same frame ends the association at once, as before
+  {
+    SaQueryRig r(kRsnAkmPsk);
+    r.hear(r.openEnd(7));
+    CHECK(r.s.disconnect == kStaDiscDeauth && r.s.step == kStaTeardown);
+  }
+  // answers that do not count: an old packet number, an identifier we did not send, an unprotected one
+  for (int bad = 0; bad < 3; ++bad) {
+    SaQueryRig r;
+    r.hear(r.query(kSaQueryRequest, 9, 50));
+    r.run(10);
+    r.hear(r.openEnd(7));
+    r.run(10);
+    CHECK(r.sent.size() == 2);
+    const uint16_t id = uint16_t(r.sent[1][34] | r.sent[1][35] << 8);
+    auto f = r.query(kSaQueryResponse, uint16_t(id + (bad == 1 ? kSaQueryTries : 0)), bad == 0 ? 50 : 60);
+    if (bad == 2) f[1] = 0;
+    r.hear(f);
+    r.run(1100);
+    CHECK(r.s.disconnect == kStaDiscSaQuery);
+  }
+  // an answer to the last query's request does not answer the next one
+  {
+    SaQueryRig r;
+    r.answerMs = 3;
+    r.hear(r.openEnd(7));
+    r.run(kSaQueryQuietMs + 10);
+    const uint16_t old = uint16_t(r.sent[0][34] | r.sent[0][35] << 8);
+    r.answerMs = -1;
+    r.hear(r.openEnd(7));
+    r.run(10);
+    r.hear(r.query(kSaQueryResponse, old, 1000));
+    r.run(1100);
+    CHECK(r.s.disconnect == kStaDiscSaQuery);
+  }
+  // a scan stops the clock: nothing is asked and nothing runs out until the radio is back
+  {
+    SaQueryRig r;
+    r.hear(r.openEnd(7));
+    r.run(10);
+    r.s.scanning = true;
+    r.run(5000);
+    CHECK(r.stays() && r.sent.size() == 1);
+    r.s.scanning = false;
+    r.answerMs = 3;
+    r.run(300);
+    CHECK(r.stays() && !r.s.saQuery.active && r.sent.size() == 2);
+  }
+  // a transport without credits, long after the step's own deadline, delays the frames and ends nothing
+  {
+    SaQueryRig r;
+    r.answerMs = 150;
+    r.busyTurns = 2000;
+    r.hear(r.openEnd(7));
+    r.run(5000);
+    CHECK(r.stays() && !r.s.saQuery.active && r.sent.size() == 1);
+  }
+}
+
+// `count` group frames of the access point's that do not decrypt, one every `everyMs`.
+static void missGroup(SaQueryRig &r, uint32_t count, uint32_t everyMs)
+{
+  for (uint32_t i = 0; i < count && r.stays(); ++i) {
+    r.run(everyMs);
+    staGroupFrames(r.s, 0, 1, 2, r.now);
+  }
+}
+
+static void testStaleGroupKey()
+{
+  // the group key changed without us: the end after 5 s and 16 frames, not before either, with or without frame protection
+  for (const uint8_t akm : {uint8_t(kRsnAkmSae), uint8_t(kRsnAkmPsk)}) {
+    SaQueryRig r(akm);
+    staKeyInstalled(r.s, true);
+    staGroupFrames(r.s, 3, 0, 0, r.now);
+    missGroup(r, 50, 100);
+    CHECK(r.stays());
+    missGroup(r, 1, 100);
+    CHECK(r.s.disconnect == kStaDiscGroupKey && r.s.disconnectReason == kDot11ReasonGroupKeyTimeout);
+    r.run(10);
+    CHECK(r.s.deauthSent && r.count(kStaRepGroupMissed, 2) == 1 && r.count(kStaRepGroupLost, 51) == 1);
+    SaQueryRig few(akm);
+    staKeyInstalled(few.s, true);
+    staGroupFrames(few.s, 3, 0, 0, few.now);
+    missGroup(few, 15, 1000);
+    CHECK(few.stays());
+    few.run(60000);   // no frame at all, as while dozing, scanning or on AWDL's channel, says nothing
+    CHECK(few.stays());
+    missGroup(few, 1, 10);
+    CHECK(!few.stays());
+  }
+  // the frames before the group key is installed, and under a key that has read nothing yet
+  {
+    SaQueryRig r;
+    missGroup(r, 200, 100);
+    CHECK(r.stays() && !r.count(kStaRepGroupMissed, 2));
+    staKeyInstalled(r.s, true);
+    missGroup(r, 200, 100);
+    CHECK(r.stays());
+  }
+  // a key change that reaches us late: the frames missed until the new key is in do not count, and the new key is watched
+  {
+    SaQueryRig r;
+    for (int hour = 0; hour < 24; ++hour) {
+      staKeyInstalled(r.s, true);
+      staGroupFrames(r.s, 1, 0, 0, r.now);
+      missGroup(r, 45, 100);
+      CHECK(r.stays());
+    }
+    staKeyInstalled(r.s, true);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 60, 100);
+    CHECK(r.s.disconnect == kStaDiscGroupKey);
+  }
+  // forged frames beside the real ones, or another VLAN's: one read between them, in the same turn too, starts the count again
+  {
+    SaQueryRig r;
+    staKeyInstalled(r.s, true);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 15, 1000);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 15, 1000);
+    staGroupFrames(r.s, 1, 1, 2, r.now);
+    CHECK(r.stays());
+    // by now it is plain that this access point sends frames we never could read: they end nothing any more, nor after a
+    // change of the key
+    missGroup(r, 500, 100);
+    CHECK(r.stays());
+    staKeyInstalled(r.s, true);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 500, 100);
+    CHECK(r.stays());
+  }
+  // one end holds the next one off for ten minutes, over the rejoin
+  {
+    SaQueryRig r;
+    staKeyInstalled(r.s, true);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 60, 100);
+    CHECK(!r.stays());
+    const StaEnv env = r.s.env;
+    staBegin(r.s, r.s.options, env, r.now);
+    r.s.rsn = r.s.vdevUp = r.s.authorized = true;
+    r.s.step = kStaAssociated;
+    staKeyInstalled(r.s, true);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 590, 1000);
+    CHECK(r.stays());
+    missGroup(r, 20, 1000);
+    CHECK(r.s.disconnect == kStaDiscGroupKey);
+  }
+}
+
 int main()
 {
   testRfc4493Cmac();
@@ -1027,6 +1362,8 @@ int main()
   testRsnxeParseAndMerge();
   testSaeWireAndRelay();
   testStaSaeJoinAndEdgeCases();
+  testSaQuery();
+  testStaleGroupKey();
   if (failures) {
     std::printf("pmf_sae_host: %d failure(s)\n", failures);
     return 1;

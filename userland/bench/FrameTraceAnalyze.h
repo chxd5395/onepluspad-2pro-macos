@@ -95,9 +95,8 @@ static inline int erhaiTraceDecode(const uint8_t *buf, size_t len, ErhaiTraceHea
         return -2;
     }
     if (hdr_out) *hdr_out = h;
+    if (h.capacity > (len - sizeof(h)) / sizeof(ErhaiTraceEntry)) return -3;
     if (h.capacity == 0 || h.next == 0) return 0;
-    size_t need = sizeof(ErhaiTraceHeader) + (size_t)h.capacity * sizeof(ErhaiTraceEntry);
-    if (len < need) return -3;
     const ErhaiTraceEntry *slots = (const ErhaiTraceEntry *)(buf + sizeof(ErhaiTraceHeader));
     size_t count = h.next < (uint64_t)h.capacity ? (size_t)h.next : (size_t)h.capacity;
     int wrapped = h.next > (uint64_t)h.capacity;

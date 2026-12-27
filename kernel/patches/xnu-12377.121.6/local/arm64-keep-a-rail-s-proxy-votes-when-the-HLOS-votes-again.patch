@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 05:29:36 +0800
+Subject: [PATCH] arm64: keep a rail's proxy votes when the HLOS votes again
+
+sm8750_rpmh_proxy_arc() sent the maximum of the proxy's level and the
+HLOS's own vote once, so the next own vote for the rail, such as the
+GPU's when it first goes idle, put the rail back below the proxy. The
+proxies now have slots of their own, one per voter and rail, and every
+active write for the rail goes out at least at their level. Level 0
+takes a proxy back, and two voters on one rail no longer end each
+other's vote.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 19d2a82..0018156 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -473,7 +473,12 @@ sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint
+ 			}
+ 			bool rec = (off == 0u && !sm8750_rpmh_first_logged);
+ 			struct sm8750_rpmh_tx_diag diag = { 0 };
+-			kr = sm8750_rpmh_amc_send_chunk_locked(&cmds[off], chunk, &diag);
++			struct sm8750_rpmh_cmd sent[SM8750_RPMH_MAX_NCPT];
++			for (uint32_t c = 0; c < chunk; c++) {
++				sent[c] = cmds[off + c];
++				sent[c].data = sm8750_rpmh_raised(&sm8750_rpmh_cache, sent[c].addr, sent[c].data);
++			}
++			kr = sm8750_rpmh_amc_send_chunk_locked(sent, chunk, &diag);
+ 			if (kr != KERN_SUCCESS) {
+ 				sm8750_rpmh_tx_err++;
+ 				break;
+@@ -537,11 +542,12 @@ sm8750_soccp_dstate(void)
+ }
+ 
+ /*
+- * A remote processor's proxy vote on an ARC while it starts (Linux's proxy power domains): level at least, over the
+- * HLOS's own vote, then (level UINT32_MAX) that vote again; neither enters the cache (sm8750_rpmh_proxy_word).
++ * A vote on an ARC besides the HLOS's own (sm8750_rpmh_raised): a processor's while it starts, a PHY's while its rate
++ * asks for it. Level 0 takes it back, which its voter does before the system sleeps: the sleep and wake sets know only
++ * the HLOS's own votes.
+  */
+ kern_return_t
+-sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level)
++sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level)
+ {
+ 	sm8750_rpmh_ensure_init();
+ 	if (sm8750_rsc_drv2 == NULL) {
+@@ -551,17 +557,24 @@ sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level)
+ 	if (!sm8750_rpmh_lock_acquire(&istate)) {
+ 		return KERN_OPERATION_TIMED_OUT;
+ 	}
+-	const struct sm8750_rpmh_cmd cmd = {
+-		.addr = addr,
+-		.data = sm8750_rpmh_proxy_word(&sm8750_rpmh_cache, addr, level),
+-		.wait = 1u,
+-	};
+-	struct sm8750_rpmh_tx_diag diag = { 0 };
+-	const kern_return_t kr = sm8750_rpmh_amc_send_chunk_locked(&cmd, 1u, &diag);
+-	if (kr != KERN_SUCCESS) {
+-		sm8750_rpmh_tx_err++;
+-	} else {
+-		sm8750_rpmh_tx_count++;
++	kern_return_t kr = KERN_RESOURCE_SHORTAGE;
++	struct sm8750_rpmh_proxy *slot = sm8750_rpmh_proxy_slot(&sm8750_rpmh_cache, voter, addr);
++	if (slot != NULL) {
++		const struct sm8750_rpmh_proxy before = *slot;
++		*slot = (struct sm8750_rpmh_proxy){ voter, addr, level };
++		const struct sm8750_rpmh_cmd cmd = {
++			.addr = addr,
++			.data = sm8750_rpmh_raised(&sm8750_rpmh_cache, addr, sm8750_rpmh_own_vote(&sm8750_rpmh_cache, addr)),
++			.wait = 1u,
++		};
++		struct sm8750_rpmh_tx_diag diag = { 0 };
++		kr = sm8750_rpmh_amc_send_chunk_locked(&cmd, 1u, &diag);
++		if (kr != KERN_SUCCESS) {
++			*slot = before;
++			sm8750_rpmh_tx_err++;
++		} else {
++			sm8750_rpmh_tx_count++;
++		}
+ 	}
+ 	sm8750_rpmh_lock_release(istate);
+ 	return kr;
+@@ -3587,7 +3600,7 @@ sm8750_soccp_dstate(void)
+ }
+ 
+ kern_return_t
+-sm8750_rpmh_proxy_arc(uint32_t addr __unused, uint32_t level __unused)
++sm8750_rpmh_proxy_arc(uint32_t voter __unused, uint32_t addr __unused, uint32_t level __unused)
+ {
+ 	return KERN_FAILURE;
+ }
+diff --git a/osfmk/arm64/sm8750_rpmh.h b/osfmk/arm64/sm8750_rpmh.h
+index 02c9f78..cf4a95d 100644
+--- a/osfmk/arm64/sm8750_rpmh.h
++++ b/osfmk/arm64/sm8750_rpmh.h
+@@ -62,7 +62,7 @@ kern_return_t sm8750_rpmh_write(uint32_t state, uint32_t addr, uint32_t data);
+ kern_return_t sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
+ void sm8750_rpmh_adsp_handover(void);
+ uint32_t sm8750_soccp_dstate(void);
+-kern_return_t sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);
++kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level);
+ #endif
+ 
+ /* sm8750.dtsi apps_rsc@16500000 reg "drv-2", aop_cmd_db_mem@81c60000 */
+@@ -82,6 +82,7 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);
+ #define SM8750_RPMH_WAKE_TCS_CNT     2u
+ #define SM8750_RPMH_TOTAL_TCS        7u
+ #define SM8750_RPMH_MAX_NCPT         16u
++#define SM8750_RPMH_MAX_PROXIES      8u
+ #define SM8750_RPMH_SLEEP_SLOTS_MAX  (SM8750_RPMH_SLEEP_TCS_CNT * SM8750_RPMH_MAX_NCPT)
+ 
+ /*
+@@ -192,7 +193,15 @@ struct sm8750_rpmh_name {
+ 	char     name[9];
+ };
+ 
++/* A voter's level on an ARC besides the HLOS's own vote (sm8750_rpmh_proxy_arc); level 0: free. */
++struct sm8750_rpmh_proxy {
++	uint32_t voter;
++	uint32_t addr;
++	uint32_t level;
++};
++
+ struct sm8750_rpmh_cache {
++	struct sm8750_rpmh_proxy       proxies[SM8750_RPMH_MAX_PROXIES];
+ 	struct sm8750_rpmh_bcm_meta    bcms[SM8750_RPMH_MAX_BCMS];
+ 	uint32_t                      bcm_count;
+ 	struct sm8750_rpmh_cache_entry entries[SM8750_RPMH_MAX_CACHE];
+@@ -1797,21 +1806,46 @@ sm8750_rpmh_emit_boot_votes(const struct sm8750_rpmh_cache *c, sm8750_rpmh_line_
+ }
+ 
+ /*
+- * What a proxy vote on an ARC sends through the AMC (sm8750_rpmh_proxy_arc): at least level over the HLOS's own awake
+- * vote in the cache, or with level UINT32_MAX that vote again (0 when no one named it). Linux's proxy power domains
+- * are one more vote rpmhpd aggregates with the others; DRV-2 keeps one word per ARC, so the proxy is the maximum
+- * with the cache's word and never enters the cache, and taking it back sends the cache's word.
++ * Linux's rpmhpd aggregates every consumer's vote on a rail; DRV-2 keeps one word per ARC. A proxy vote is one more
++ * consumer's: what goes out for the ARC is at least its level, whatever the HLOS's own vote is or becomes.
+  */
+ static inline uint32_t
+-sm8750_rpmh_proxy_word(const struct sm8750_rpmh_cache *c, uint32_t addr, uint32_t level)
++sm8750_rpmh_raised(const struct sm8750_rpmh_cache *c, uint32_t addr, uint32_t own)
++{
++	for (uint32_t i = 0; i < SM8750_RPMH_MAX_PROXIES; i++) {
++		if (c->proxies[i].addr == addr && c->proxies[i].level > own) {
++			own = c->proxies[i].level;
++		}
++	}
++	return own;
++}
++
++/* The HLOS's own awake vote on an ARC as the cache has it, 0 when no one named it. */
++static inline uint32_t
++sm8750_rpmh_own_vote(const struct sm8750_rpmh_cache *c, uint32_t addr)
+ {
+-	uint32_t own = 0u;
+ 	for (uint32_t i = 0; i < c->count; i++) {
+ 		if (c->entries[i].addr == addr && c->entries[i].wake_val != UINT32_MAX) {
+-			own = c->entries[i].wake_val;
++			return c->entries[i].wake_val;
++		}
++	}
++	return 0u;
++}
++
++/* The voter's slot for an ARC, or a free one; NULL when none is left. */
++static inline struct sm8750_rpmh_proxy *
++sm8750_rpmh_proxy_slot(struct sm8750_rpmh_cache *c, uint32_t voter, uint32_t addr)
++{
++	struct sm8750_rpmh_proxy *free_slot = NULL;
++	for (uint32_t i = 0; i < SM8750_RPMH_MAX_PROXIES; i++) {
++		struct sm8750_rpmh_proxy *p = &c->proxies[i];
++		if (p->level == 0u) {
++			free_slot = free_slot != NULL ? free_slot : p;
++		} else if (p->voter == voter && p->addr == addr) {
++			return p;
+ 		}
+ 	}
+-	return level == UINT32_MAX || level < own ? own : level;
++	return free_slot;
+ }
+ 
+ /*

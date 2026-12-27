@@ -98,40 +98,6 @@ static void asynchronousRegression() {
   stream::Completion syncFailure;syncFailure.begin(0,71,0);assert(syncFailure.claimEmit());syncFailure.sent(false);
   assert(!syncFailure.needsErrorEmit()&&syncFailure.claimReply(false,1)==71&&!syncFailure.claimReply(false,2));
   assert(vtcontract::completionInfo(0,true,0)==0&&vtcontract::completionInfo(2,false,0)==2);
-  // Held async dfrm cleanup: verify wire ,err / ,inf encoding and Demt eligibility across
-  // (a) decoder failure + delivered admission, (b) decoder failure + failed send (no orphan Demt),
-  // and (c) invalidation (error reply + ,inf=0, no Demt).
-  struct HeldCase { bool invalidated; bool sendOk; int32_t wantErr; int32_t wantInf; bool wantHeldDemt; };
-  for (const auto &tc : {
-      HeldCase{false, true, 0, 1, true},
-      HeldCase{false, false, 0, 1, false},
-      HeldCase{true, true, -12911, 0, false},
-  }) {
-    stream::Ledger hl;
-    for(unsigned i=1;i<=stream::PublishedWindow;++i){auto *f=hl.accept(i,1,false);assert(f&&hl.publish(i));f->completion.begin(1,10+i,0);}
-    auto *held5=hl.accept(5,1,false);assert(held5&&held5->phase==stream::Phase::Admitting);
-    held5->completion.begin(1,15,0);
-    const auto plan=stream::heldCleanupPlan(tc.invalidated,-12911);
-    uint8_t b[128]={},uuid[16]={};
-    vtwire::Writer w(b,sizeof b);
-    w.header(vtwire::cc("dfrm"),vtwire::FlagReply,uuid,15);
-    w.s32(vtwire::cc(",err"),plan.error);
-    w.u32(vtwire::cc(",inf"),plan.info);
-    assert(w.ok());
-    int32_t wireErr=99,wireInf=99;
-    assert(vtwire::paramS32(b,w.size(),vtwire::cc(",err"),wireErr)&&wireErr==tc.wantErr);
-    assert(vtwire::paramS32(b,w.size(),vtwire::cc(",inf"),wireInf)&&wireInf==tc.wantInf);
-    stream::completeHeldReply(*held5,plan,tc.sendOk);
-    bool heldDemt=false;
-    unsigned totalDemts=0;
-    for(auto &f:hl.frames)if(stream::exitEmit(f,false,tc.invalidated)){
-      if(f.token==5)heldDemt=true;
-      ++totalDemts;
-      f.phase=stream::Phase::Emitted;
-    }
-    assert(heldDemt==tc.wantHeldDemt);
-    assert(totalDemts==(tc.invalidated?0u:(tc.wantHeldDemt?5u:4u)));
-  }
 }
 // A tile session as the worker drives it: the guest (ParavirtualizedVideoDecoder_DecodeTile, 26C5035r 0x196e1275c) emits a
 // tile itself only when its dtil send fails (0x196e12f04), never on a reply, and VideoToolbox ignores DecodeTile's status, so
@@ -159,46 +125,41 @@ struct TileSession {
     if(f.completion.synchronous)assert(f.completion.claimReply(true,clock));
     assert(ledger.retire(f.token));
   }
-  // The worker's exit, in its order: owed TDems, synchronous error replies, held async replies.
-  void exit(bool invalidated) {
+  // The worker's exit, in its order: owed TDems, synchronous error replies.
+  void exit() {
     stopping=true;
-    for(auto &f:ledger.frames)if(stream::exitEmit(f,true,invalidated))++tdem[f.token];
+    for(auto &f:ledger.frames)if(stream::exitEmit(f,true))++tdem[f.token];
     for(auto &f:ledger.frames)if(f.phase!=stream::Phase::Free&&f.completion.synchronous){
       if(f.completion.claimReply(false,clock))++errorReply[f.token];
       f.phase=stream::Phase::Emitted;
     }
-    for(auto &f:ledger.frames)if(f.phase==stream::Phase::Admitting){
-      const auto plan=stream::heldCleanupPlan(invalidated,-12911);if(plan.error)++errorReply[f.token];
-      stream::completeHeldReply(f,plan,true);
-    }
-    for(auto &f:ledger.frames)assert(!stream::exitEmit(f,true,invalidated));
+    for(auto &f:ledger.frames)assert(!stream::exitEmit(f,true));
     ledger.cancel();
   }
   void once(std::initializer_list<uint64_t> tokens) {for(auto t:tokens)assert(tdem[t]+selfEmit[t]==1);}
 };
 static void tiles() {
-  {TileSession t;t.dtil(1,1,true);t.exit(false);t.once({1});}                                   // refused by the handler
-  {TileSession t;auto *f=t.dtil(1,1);assert(t.emit(*f));t.acknowledge(*f);t.exit(false);t.once({1});}  // async decoded
-  {TileSession t;auto *f=t.dtil(1,0);assert(t.emit(*f));t.acknowledge(*f);t.exit(false);t.once({1});}  // sync decoded
-  {TileSession t;t.dtil(1,1,false,false,true);t.exit(false);t.once({1});}                       // its reply lost
-  for(bool invalidated:{false,true}){
-    {TileSession t;t.dtil(1,1,false,true);t.exit(invalidated);t.once({1});}                     // held reply, decoder failed
-    {TileSession t;t.dtil(1,0);t.exit(invalidated);t.once({1});assert(t.errorReply[1]==1);}     // sync, decoder failed
-    {TileSession t;auto *f=t.dtil(1,1);t.exit(invalidated);assert(!t.emit(*f));t.once({1});}    // async, no picture yet
-  }
-  {TileSession t;auto *f=t.dtil(1,0);assert(t.emit(*f));t.exit(false);t.once({1});assert(t.errorReply[1]==1);} // ACK never came
-  {TileSession t;auto *f=t.dtil(1,1);assert(!t.emit(*f,true));t.exit(false);t.once({1});}       // copy into the canvas failed
-  {TileSession t;auto *f=t.dtil(1,0);t.clock+=stream::Completion::SyncDeadlineMs;assert(!t.emit(*f));t.exit(false);t.once({1});}
+  {TileSession t;t.dtil(1,1,true);t.exit();t.once({1});}                                   // refused by the handler
+  {TileSession t;auto *f=t.dtil(1,1);assert(t.emit(*f));t.acknowledge(*f);t.exit();t.once({1});}  // async decoded
+  {TileSession t;auto *f=t.dtil(1,0);assert(t.emit(*f));t.acknowledge(*f);t.exit();t.once({1});}  // sync decoded
+  {TileSession t;t.dtil(1,1,false,false,true);t.exit();t.once({1});}                       // its reply lost
+  {TileSession t;t.dtil(1,1,false,true);t.exit();t.once({1});}                                  // held reply, decoder failed
+  {TileSession t;t.dtil(1,0);t.exit();t.once({1});assert(t.errorReply[1]==1);}                  // sync, decoder failed
+  {TileSession t;auto *f=t.dtil(1,1);t.exit();assert(!t.emit(*f));t.once({1});}                 // async, no picture yet
+  {TileSession t;auto *f=t.dtil(1,1);assert(f->completion.claimEmit());f->completion.sent(false);t.exit();t.once({1});} // its TDem was not sent
+  {TileSession t;auto *f=t.dtil(1,0);assert(t.emit(*f));t.exit();t.once({1});assert(t.errorReply[1]==1);} // ACK never came
+  {TileSession t;auto *f=t.dtil(1,1);assert(!t.emit(*f,true));t.exit();t.once({1});}       // copy into the canvas failed
+  {TileSession t;auto *f=t.dtil(1,0);t.clock+=stream::Completion::SyncDeadlineMs;assert(!t.emit(*f));t.exit();t.once({1});}
   // A full window: four published, one held, one sync, then two more admitted before the decoder fails.
   {
     TileSession t;std::vector<stream::Record *> r;
     for(uint64_t i=1;i<=4;++i)r.push_back(t.dtil(i,1));
     r.push_back(t.dtil(5,1,false,true));r.push_back(t.dtil(6,0));
     assert(t.emit(*r[0]));t.acknowledge(*r[0]);assert(t.emit(*r[1]));
-    t.exit(false);t.once({1,2,3,4,5,6});
+    t.exit();t.once({1,2,3,4,5,6});
   }
-  // A frame session keeps its rules: a synchronous frame completes with its reply, an invalidated one sends nothing.
-  {stream::Record f;f.phase=stream::Phase::Submitted;f.completion.begin(0,9,0);assert(!stream::exitEmit(f,false,false));}
-  {stream::Record f;f.phase=stream::Phase::Submitted;f.completion.begin(1,9,0);assert(!stream::exitEmit(f,false,true)&&stream::exitEmit(f,false,false));}
+  // A frame session: a synchronous frame completes with its reply, any other with a Demt.
+  {stream::Record f;f.phase=stream::Phase::Submitted;f.completion.begin(0,9,0);assert(!stream::exitEmit(f,false));}
+  {stream::Record f;f.phase=stream::Phase::Submitted;f.completion.begin(1,9,0);assert(stream::exitEmit(f,false));}
 }
 int main(){success(0);success(2);failures();asynchronousRegression();tiles();std::puts("V9 sync host PASS selector-release reentry ACK-before-reply single-owner cancel send-failure deadline async-window4 one-TDem-per-dtil");}

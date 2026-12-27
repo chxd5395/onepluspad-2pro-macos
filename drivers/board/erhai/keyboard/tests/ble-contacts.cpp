@@ -180,9 +180,44 @@ void subsets() {
     }
     assert(total == 6885);
 }
+
+// The pad samples every 8 ms; its frames are read as they come over the radio.
+void frameTimes() {
+    Decoder d{};
+    erhaimt::FrameClock clock{};
+    uint16_t scan = 65000;   // wraps within the touch
+    auto read = [&](uint64_t now, unsigned passed, bool down = true) {
+        Frame f;
+        if (down) f.point(0, 1, 100, 100);
+        scan = uint16_t(scan + passed);
+        f.bytes[26] = uint8_t(scan);
+        f.bytes[27] = uint8_t(scan >> 8);
+        auto next = d;
+        assert(next.update(f.bytes, 30));
+        clock.sampled(now, next.scanSince(d));
+        d = next;
+        return clock.next(now);
+    };
+    uint64_t last = read(500, 0);
+    assert(last == 500);
+    for (unsigned i = 1; i <= 30; ++i) {   // three at a time
+        const uint64_t at = read(500 + 24 * ((i + 2) / 3), 80);
+        assert(at == last + 8);
+        last = at;
+    }
+    assert(clock.next(740) == 741);        // a frame split in two
+    assert(read(748, 80, false) == 748);   // the lift
+    // The next touch, sooner than its clock says, and one after a pause within the touch.
+    assert(read(800, 50000) == 800 && read(801, 80) == 808 && read(3000, 21920) == 3000);
+    // A clock that stands still leaves the times of reading.
+    assert(read(3008, 0) == 3008 && read(3016, 0) == 3016 && read(3016, 0) == 3017);
+    // Never back in time.
+    assert(read(3016, 80) == 3024 && read(3017, 0, false) == 3025 && read(3018, 80) == 3026);
+}
 }
 
 int main() {
+    frameTimes();
     malformed();
     liftsAndButtons();
     replacement();

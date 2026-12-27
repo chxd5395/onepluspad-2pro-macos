@@ -95,13 +95,37 @@ static void testMath()
   }
   CHECK(worst < 0.005);
   // a Night Shift diagonal, linear 1.0 / 0.73 / 0.45 -> encoded 1.0 / 0.867 / 0.696, exact
-  bool approximate = true;
-  const Matrix e = encode(diagonal(kOne, fromMilli(730), fromMilli(450)), &approximate);
-  CHECK(!approximate && e.m[0][0] == kOne && std::abs(milli(e.m[1][1]) - 867) <= 1 && std::abs(milli(e.m[2][2]) - 696) <= 1);
-  const Matrix f = encode(p, &approximate);
-  CHECK(approximate && same(f, p));
-  encode(identity(), &approximate);
-  CHECK(!approximate);
+  const Matrix e = encode(diagonal(kOne, fromMilli(730), fromMilli(450)));
+  CHECK(e.m[0][0] == kOne && std::abs(milli(e.m[1][1]) - 867) <= 1 && std::abs(milli(e.m[2][2]) - 696) <= 1);
+  CHECK(same(encode(p), p) && same(encode(identity()), identity()));   // rows that sum to 1 or more
+  // Near-unity Bradford ramp (t = 0.05 of harmony toward identity, max |offdiag| <= kOne / 256): must not snap
+  // to diagonal and drop off-diagonals (which would dip gray red below 1.000).
+  Matrix tinyOff{{{kOne - fromMilli(3) - fromMilli(1), fromMilli(3), fromMilli(1)},
+                  {0, fromMilli(992), 0},
+                  {0, -fromMilli(1), fromMilli(986)}}};
+  const Matrix tinyEnc = encode(tinyOff);
+  CHECK(tinyEnc.m[0][1] == fromMilli(3));
+  CHECK(tinyEnc.m[0][0] + tinyEnc.m[0][1] + tinyEnc.m[0][2] == kOne);
+  // Grayscale (row sums = 1.0) passes through unchanged; grayscale composed with a warm white point keeps all
+  // three rows proportional (warm gray) at exact gamma-2.2 encoded white-point ratios.
+  const Matrix gray{{{fromMilli(213), fromMilli(715), fromMilli(72)},
+                     {fromMilli(213), fromMilli(715), fromMilli(72)},
+                     {fromMilli(213), fromMilli(715), fromMilli(72)}}};
+  CHECK(same(encode(gray), gray));
+  const Matrix warmGray = multiply(diagonal(kOne, fromMilli(700), fromMilli(400)), gray);
+  const Matrix warmGrayEnc = encode(warmGray);
+  CHECK(std::abs((warmGrayEnc.m[0][0] + warmGrayEnc.m[0][1] + warmGrayEnc.m[0][2]) - kOne) <= 2);
+  CHECK(std::abs((warmGrayEnc.m[1][0] + warmGrayEnc.m[1][1] + warmGrayEnc.m[1][2]) - encodeGain(fromMilli(700))) <= 2);
+  CHECK(std::abs((warmGrayEnc.m[2][0] + warmGrayEnc.m[2][1] + warmGrayEnc.m[2][2]) - encodeGain(fromMilli(400))) <= 2);
+  for (unsigned c = 0; c < 3; ++c) {
+    CHECK(std::abs(milli(warmGrayEnc.m[1][c]) - int32_t(std::lround(milli(gray.m[1][c]) * std::pow(0.7, 1.0 / 2.2)))) <= 1);
+    CHECK(std::abs(milli(warmGrayEnc.m[2][c]) - int32_t(std::lround(milli(gray.m[2][c]) * std::pow(0.4, 1.0 / 2.2)))) <= 1);
+  }
+  // Near-unity row with negative off-diagonals scales cleanly (gray sum exact, slight >1.0 diagonal).
+  const Matrix nearOneNeg{{{kOne, 0, 0}, {0, kOne, 0}, {-fromMilli(5), -fromMilli(15), fromMilli(990)}}};
+  const Matrix nearOneNegEnc = encode(nearOneNeg);
+  CHECK(std::abs((nearOneNegEnc.m[2][0] + nearOneNegEnc.m[2][1] + nearOneNegEnc.m[2][2]) - encodeGain(fromMilli(970))) <= 2);
+  CHECK(nearOneNegEnc.m[2][2] > kOne && nearOneNegEnc.m[2][2] < fromMilli(1010));
 }
 
 static void testWords()
@@ -225,11 +249,11 @@ static void testNightShift()
   CHECK(neutral.m[0][0] == kOne && neutral.m[1][1] == kOne && neutral.m[2][2] == kOne);
   std::puts("Night Shift neutral gains: 1000 1000 1000");
   CHECK(state.setMatrix(warm) == NightShift::Input::accepted && !state.neutral());
-  CHECK(state.corrected().m[1][0] == -kOne / 4 && state.corrected().m[0][1] == kOne / 8);
+  CHECK(state.corrected().m[1][0] == -23912 && state.corrected().m[0][1] == kOne / 8 && state.corrected().m[2][2] == 47824);
   warm[3] = signMagnitude(-0.25);
-  CHECK(state.setMatrix(warm) == NightShift::Input::invalid && state.corrected().m[1][0] == -kOne / 4);
+  CHECK(state.setMatrix(warm) == NightShift::Input::invalid && state.corrected().m[1][0] == -23912);
   warm[3] = s3132(-0.25);
-  CHECK(state.setMatrix(blank) == NightShift::Input::blank && state.corrected().m[1][0] == -kOne / 4);
+  CHECK(state.setMatrix(blank) == NightShift::Input::blank && state.corrected().m[1][0] == -23912);
 
   const auto words = pccWords(diagonal(-4 * kOne, 0, 4 * kOne), true);
   CHECK(words.w[0][0] == 0x20000 && words.w[2][2] == 0x1ffff && words.saturated == 1);
@@ -254,7 +278,7 @@ static void testNightShift()
   for (unsigned d = 0; d < 2; ++d) {
     const uint32_t *pcc = io.pccActive[d];
     CHECK(pcc[0] == 1 && pcc[4] == 0x8000 && pcc[7] == 0x1000);
-    CHECK(pcc[5] == 0x3e000 && pcc[8] == 0x6000 && pcc[12] == 0x4000);
+    CHECK(pcc[5] == 0x3d14c && pcc[8] == 0x8c1c && pcc[12] == 0x5d68);
   }
 
   // A slider operation with no callbacks leaves the last colour in place. A repeat also needs no stores.
@@ -266,18 +290,18 @@ static void testNightShift()
   // Slot 314 alone updates the existing matrix. A later slot 309 update uses the retained correction.
   state.setCorrection(kOne / 2);
   CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, false).result.ok);
-  CHECK(io.pccActive[0][4] == 0x4000 && io.pccActive[1][5] == 0x3f000);
+  CHECK(io.pccActive[0][4] == 0x4000 && io.pccActive[1][5] == 0x3e8a6);
   warm[8] = s3132(0.75);
   CHECK(state.setMatrix(warm) == NightShift::Input::accepted);
   wanted = nightShiftPrograms(base, state);
-  CHECK(updateNightShift(io, path, wanted, last, false).result.ok && io.pccActive[1][12] == 0x3000);
+  CHECK(updateNightShift(io, path, wanted, last, false).result.ok && io.pccActive[1][12] == 0x3828);
 
   // Power blanking keeps the colour. Both wake and mode-set replay it after a hardware reset.
   CHECK(state.setMatrix(blank) == NightShift::Input::blank);
   for (unsigned event = 0; event < 2; ++event) {
     for (unsigned d = 0; d < 2; ++d) io.pccShadow[d][0] = io.pccActive[d][0] = 0;
     CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, true).result.ok);
-    CHECK(io.pccActive[0][0] == 1 && io.pccActive[1][12] == 0x3000);
+    CHECK(io.pccActive[0][0] == 1 && io.pccActive[1][12] == 0x3828);
   }
   CHECK(state.setMatrix(unity) == NightShift::Input::accepted && state.neutral());
   CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, false).result.ok && same(last, base));
@@ -371,7 +395,7 @@ static void testNightShiftQuadLm()
     CHECK(io.storesTo(ctlReg(0, kCtlDspp0Flush + 4 * d)) == 1);
     const uint32_t *pcc = io.pccActive[d];
     CHECK(pcc[0] == 1 && pcc[4] == 0x8000 && pcc[7] == 0x1000);
-    CHECK(pcc[5] == 0x3e000 && pcc[8] == 0x6000 && pcc[12] == 0x4000);
+    CHECK(pcc[5] == 0x3d14c && pcc[8] == 0x8c1c && pcc[12] == 0x5d68);
   }
 
   // Deduplication must detect changes that affect only high DSPPs (DSPP2/DSPP3).
@@ -400,7 +424,7 @@ static void testNightShiftQuadLm()
   io.dropCount = 1;
   const NightShiftApply fail = updateNightShift(io, path, next, last, false);
   CHECK(fail.attempted && !fail.result.ok && fail.restored && same(last, highOnly));
-  CHECK(io.pccActive[0][12] == 0x4000 && io.pccActive[1][12] == 0x4000 && io.pccActive[2][12] == 0x4000 &&
+  CHECK(io.pccActive[0][12] == 0x5d68 && io.pccActive[1][12] == 0x5d68 && io.pccActive[2][12] == 0x5d68 &&
         io.pccActive[3][12] == 0x3000);
 
   // Brightness correction, blanking, wake/mode replay across all four DSPPs, and neutral restore.
@@ -408,13 +432,13 @@ static void testNightShiftQuadLm()
   wanted = nightShiftPrograms(base, state);
   CHECK(updateNightShift(io, path, wanted, last, false).result.ok);
   for (unsigned d = 0; d < kDsppCount; ++d)
-    CHECK(io.pccActive[d][4] == 0x4000 && io.pccActive[d][5] == 0x3f000 && io.pccActive[d][12] == 0x2000);
+    CHECK(io.pccActive[d][4] == 0x4000 && io.pccActive[d][5] == 0x3e8a6 && io.pccActive[d][12] == 0x2eb4);
 
   CHECK(state.setMatrix(blank) == NightShift::Input::blank);
   for (unsigned d = 0; d < kDsppCount; ++d) io.pccShadow[d][0] = io.pccActive[d][0] = 0;
   CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, true).result.ok);
   for (unsigned d = 0; d < kDsppCount; ++d)
-    CHECK(io.pccActive[d][0] == 1 && io.pccActive[d][12] == 0x2000);
+    CHECK(io.pccActive[d][0] == 1 && io.pccActive[d][12] == 0x2eb4);
 
   CHECK(state.setMatrix(unity) == NightShift::Input::accepted && state.neutral());
   CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, false).result.ok && same(last, base));
@@ -440,12 +464,12 @@ static void testNightShiftRegisterWords()
   };
   const uint64_t unity[9] = {1ull << 32, 0, 0, 0, 1ull << 32, 0, 0, 0, 1ull << 32};
   const uint32_t identityWords[9] = {0x8000, 0, 0, 0, 0x8000, 0, 0, 0, 0x8000};
-  // Physical order +0x10..+0x30, independent of kPccCoef.
+  // Physical order +0x10..+0x30, independent of kPccCoef: expected S3.15 words after gamma-2.2 row-sum encoding.
   const uint32_t firstWords[9] = {
-    0x074a0, 0x3ff8a, 0x3ff14, 0x009af, 0x06c84, 0x3fca7, 0x001b2, 0x00039, 0x05ba9,
+    0x074a0, 0x3ff7f, 0x3fede, 0x009af, 0x076e3, 0x3fbe0, 0x001b2, 0x0003f, 0x070df,
   };
   const uint32_t strongerWords[9] = {
-    0x05349, 0x3fe15, 0x3fdb0, 0x027d9, 0x030d5, 0x3f8c3, 0x004de, 0x00067, 0x01125,
+    0x05349, 0x3fcb3, 0x3f534, 0x027d9, 0x05409, 0x3de37, 0x004de, 0x000b2, 0x05007,
   };
   const uint32_t oldWords[9] = {
     0x05349, 0x027d9, 0x004de, 0x201eb, 0x030d5, 0x00067, 0x20250, 0x2073d, 0x01125,
@@ -533,7 +557,8 @@ static void testNightShiftBootReference(const char *outputDirectory)
   };
   auto expectedGray = [](const uint64_t (&raw)[9], unsigned output) {
     const Matrix m = decodeS3132(raw, false).m;
-    return (m.m[output][0] + m.m[output][1] + m.m[output][2]) / double(kOne);
+    const double linear = (m.m[output][0] + m.m[output][1] + m.m[output][2]) / double(kOne);
+    return linear > 0.0 && linear < 1.0 ? std::pow(linear, 1.0 / 2.2) : linear;
   };
 
   model::Dpu io;
@@ -611,22 +636,36 @@ static void testNightShiftBootReference(const char *outputDirectory)
     CHECK(mHarmony.m[o][o] < mCall1.m[o][o] && mCall1.m[o][o] < mNear.m[o][o]);
     CHECK(mNear.m[o][o] <= kOne);
   }
-  CHECK(std::abs(milli(mNear.m[2][2]) - 980) <= 1);
+  CHECK(std::abs(milli(mNear.m[2][2]) - 992) <= 1);
   // An invalid matrix while non-neutral must not disturb the active matrix.
   const uint64_t negOutOfRange[9] = {s3132(-4.5), 0, 0, 0, s3132(1), 0, 0, 0, s3132(1)};
   CHECK(state.setMatrix(negOutOfRange) == NightShift::Input::invalid);
   CHECK(same(state.corrected(), mNear));
   CHECK(state.setMatrix(unity) == NightShift::Input::accepted && state.neutral());
 
-  // Non-diagonal shear, permutation, and maximum valid S31.32 inputs pass through directly.
+  // Non-diagonal shear, permutation, grayscale+dimming, and maximum valid S31.32 inputs.
   NightShift direct;
   const uint64_t shear[9] = {s3132(1), s3132(.25), s3132(.03125), s3132(-.25), s3132(.71875), s3132(.1875), 0, 0, s3132(.5)};
   CHECK(direct.setMatrix(shear) == NightShift::Input::accepted);
-  CHECK(direct.corrected().m[0][1] == kOne / 4 && direct.corrected().m[1][0] == -kOne / 4);
-  CHECK(direct.corrected().m[1][1] == 23 * kOne / 32 && direct.corrected().m[0][2] == kOne / 32 && direct.corrected().m[1][2] == 3 * kOne / 16);
+  CHECK(direct.corrected().m[0][1] == kOne / 4 && direct.corrected().m[1][0] == -20616);
+  CHECK(direct.corrected().m[1][1] == 59270 && direct.corrected().m[0][2] == kOne / 32 && direct.corrected().m[1][2] == 15462);
+  CHECK(direct.corrected().m[2][2] == 47824);
   const uint64_t scaledSwap[9] = {0, s3132(.5), 0, s3132(.75), 0, 0, 0, 0, s3132(1)};
   CHECK(direct.setMatrix(scaledSwap) == NightShift::Input::accepted);
-  CHECK(same(direct.corrected(), decodeS3132(scaledSwap, false).m));
+  CHECK(direct.corrected().m[0][1] == 47824 && direct.corrected().m[1][0] == 57503 && direct.corrected().m[2][2] == kOne);
+  const uint64_t grayRaw[9] = {s3132(0.2126), s3132(0.7152), s3132(0.0722),
+                               s3132(0.2126), s3132(0.7152), s3132(0.0722),
+                               s3132(0.2126), s3132(0.7152), s3132(0.0722)};
+  const Matrix grayDecoded = decodeS3132(grayRaw, false).m;
+  CHECK(direct.setMatrix(grayRaw) == NightShift::Input::accepted);
+  direct.setCorrection(kOne / 2);
+  const Matrix dimmedGray = direct.corrected();
+  for (unsigned o = 0; o < 3; ++o)
+    for (unsigned c = 0; c < 3; ++c) {
+      CHECK(dimmedGray.m[o][c] == dimmedGray.m[0][c]);
+      CHECK(std::abs(dimmedGray.m[o][c] - grayDecoded.m[0][c] / 2) <= 1);
+    }
+  direct.setCorrection(kOne);
   const uint64_t four[9] = {s3132(4), 0, 0, 0, s3132(4), 0, 0, 0, s3132(4)};
   CHECK(direct.setMatrix(four) == NightShift::Input::accepted);
   CHECK(same(direct.corrected(), diagonal(4 * kOne, 4 * kOne, 4 * kOne)));

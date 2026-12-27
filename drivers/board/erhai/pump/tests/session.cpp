@@ -1438,6 +1438,267 @@ void temperature() {
     }
     printf("  temperature: one session across 21 C, cold and warm by their own SOC row, a source that ignores requests\n");
 }
+
+// 33. SUPERVOOC at the charge limit: the request follows the battery current between codes 10 and 35, and every
+// protection of a normal session stays.
+void plcBypass() {
+    auto code = [](Sim &sim) { return msbFirst(sim.frame(svooc(AskCurrent))); };
+    {   // The handshake asks for the ceiling, 35, then for 10; from there one step per reading.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4400;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        assert(code(sim) == 10);
+        // Discharging at 2000 mA: up by the most of one step, 5.
+        sim.in.gauge.ma = -2000;
+        sim.flow(600);
+        const unsigned up = code(sim);
+        assert(up == 15 && sim.s.rehandshakes == 0);
+        sim.flow(600);
+        const unsigned up2 = code(sim);
+        assert(up2 == 20 && sim.s.rehandshakes == 0);
+        // A reading from before the last step changes nothing.
+        sim.in.gauge.ageMs = 600;
+        sim.flow(550);
+        assert(code(sim) == up2);
+        sim.in.gauge.ageMs = 0;
+        // Nor does one within 100 mA of zero.
+        sim.in.gauge.ma = 95;
+        sim.flow(1000);
+        assert(code(sim) == up2);
+        sim.in.gauge.ma = -95;
+        sim.flow(1000);
+        assert(code(sim) == up2);
+        // Charging: down, to 10 and not below.
+        sim.in.gauge.ma = 2000;
+        sim.flow(600);
+        assert(code(sim) == 15);
+        sim.flow(600);
+        assert(code(sim) == 10);
+        sim.flow(600);
+        assert(code(sim) == 10);
+        // The undercurrent protection stays armed on both pumps (bit 7 clear).
+        sim.pump[0].ibusMa = 1000;
+        sim.pump[1].ibusMa = 1000;
+        sim.in.gauge.ma = 0;
+        sim.flow(600);
+        assert(!(sim.pump[0].r[sc8547a::kIbusOcpUcp] & 0x80) && !(sim.pump[1].r[sc8547a::kIbusOcpUcp] & 0x80));
+        // A source that gives nothing is still handshaken again.
+        sim.pump[0].ibusMa = 150;
+        sim.pump[1].ibusMa = 0;
+        sim.flow(1500);
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "no-load"));
+    }
+    {   // From a normal charge into the bypass within the session.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 5000;
+        sim.deliver(0x4b, 73);
+        const unsigned normalCode = code(sim);
+        assert(normalCode > 10);
+        sim.in.want.bypass = true;
+        sim.flow(600);
+        assert(sim.s.rehandshakes == 0 && code(sim) < normalCode);
+        sim.flow(6000);
+        assert(sim.s.rehandshakes == 0 && code(sim) == 10);
+    }
+    {   // One reading over the limit at code 10 ends the session: there is no lower code.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        assert(code(sim) == 10);
+        sim.pump[0].ibusMa = 8000;
+        sim.flow(300);
+        assert(!sim.pump[0].on() && !strcmp(sim.s.lastExit, "adc-limit-or-io"));
+    }
+    {   // A source that never comes to ask for the lower request.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.in.gauge.ma = -3000;
+        sim.flow(600);
+        assert(code(sim) == 15);
+        // Its 1700 mA of bus fit the 15 it was told with the margin of 400 mA, not the 10 it did not ask for. At one
+        // frame in 180 ms the prompt after seven samples must not start the count again.
+        sim.in.gauge.ma = 3400;
+        for (int i = 0; i < 120 && sim.out.status.delivering; i++) {
+            sim.frame(svooc(GetBattVol));
+            sim.run(180);
+        }
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "above-request"));
+    }
+    {   // Leaving the bypass at 44.5 C: the warm table's 3200 mA are below the ceiling, so the session goes on.
+        Sim sim;
+        sim.in.gauge.soc = 55;
+        sim.in.gauge.mv = 3900;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.in.gauge.temp = 445;
+        sim.in.want.bypass = false;
+        sim.flow(600);
+        assert(sim.s.rehandshakes == 0 && sim.out.status.delivering && code(sim) == 32);
+    }
+    {   // A normal charge that had to go below 1000 mA cannot go on in the bypass.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 1000;
+        sim.deliver(0x4b, 73);
+        sim.pump[0].vbatMv = 4500;
+        sim.pump[0].vbusMv = 2 * 4500 + 150;
+        sim.flow(3000);
+        while (sim.out.status.delivering && code(sim) >= 10) {
+            sim.pump[0].ibusMa = 8000;
+            sim.flow(250);
+            sim.pump[0].ibusMa = 1000;
+            sim.flow(250);
+        }
+        assert(sim.out.status.delivering && code(sim) < 10);
+        sim.in.want.bypass = true;
+        sim.flow(300);
+        assert(!sim.pump[0].on() && !strcmp(sim.s.lastExit, "cell-envelope-or-adc"));
+    }
+    {   // Crossing 44 C, the warm table's row for 4125 mV, 1000 mA, applies at once.
+        Sim sim;
+        sim.in.gauge.soc = 55;
+        sim.in.gauge.mv = 4125;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.pump[0].vbatMv = 4125;
+        sim.pump[0].vbusMv = 2 * 4125 + 150;
+        sim.in.gauge.ma = -4000;
+        sim.flow(600); code(sim);
+        sim.flow(600); code(sim);
+        sim.flow(600);
+        assert(code(sim) >= 20);
+        sim.in.gauge.temp = 445;
+        sim.flow(500);
+        assert(code(sim) == 10 && sim.s.rehandshakes == 0);
+    }
+    {   // The low-current full (at 25 C 4505 mV and up to 1550 mA for more than 6 s) does not count in the bypass, and
+        // starts anew after it.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.temp = 250;
+        sim.in.gauge.mv = 4400;
+        sim.in.gauge.ma = 2000;
+        sim.deliver(0x4b, 73);
+        sim.pump[0].vbatMv = 4450;
+        sim.pump[0].vbusMv = 2 * 4450 + 150;
+        sim.in.gauge.mv = 4520;
+        sim.in.gauge.ma = 1000;
+        sim.flow(4500);
+        assert(sim.out.status.delivering && sim.out.status.end == PumpStatus::Running);
+        sim.in.want.bypass = true;
+        sim.in.gauge.ma = 0;
+        sim.flow(8000);
+        assert(sim.out.status.delivering && sim.out.status.end == PumpStatus::Running);
+        sim.in.want.bypass = false;
+        sim.in.gauge.ma = 1000;
+        sim.flow(4500);
+        assert(sim.out.status.delivering && sim.out.status.end == PumpStatus::Running);
+        sim.flow(4000);
+        assert(!sim.out.status.delivering && sim.out.status.end == PumpStatus::Tail &&
+               !strcmp(sim.s.lastExit, "low-current-full"));
+    }
+    {   // Leaving the bypass at 4400 mV: the curve's 2900 mA are below the ceiling, so the session goes on.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4400;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.pump[0].vbatMv = 4400;
+        sim.pump[0].vbusMv = 2 * 4400 + 150;
+        sim.flow(1000);
+        sim.in.want.bypass = false;
+        sim.flow(1000);
+        assert(sim.s.rehandshakes == 0 && sim.out.status.delivering && code(sim) == 29);
+    }
+    {   // At 3900 mV the curve allows 7300 mA: a new handshake for them.
+        Sim sim;
+        sim.in.gauge.soc = 55;
+        sim.in.gauge.mv = 3900;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.flow(1000);
+        sim.in.want.bypass = false;
+        sim.flow(600);
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "bypass-exit-ceiling"));
+    }
+    {   // A voltage limit in the bypass is no end of a charge: the pump path stays open for the attachment.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.temp = 250;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.pump[0].vbatMv = 4560;
+        sim.pump[0].vbusMv = 2 * 4560 + 150;
+        sim.flow(4000);
+        assert(!sim.out.status.delivering && sim.out.status.end == PumpStatus::Failed &&
+               !strcmp(sim.s.lastExit, "cp-voltage-full"));
+
+        Sim bt;
+        bt.in.gauge.soc = 80;
+        bt.in.gauge.temp = 250;
+        bt.in.gauge.mv = 4300;
+        bt.in.gauge.ma = 0;
+        bt.in.want.bypass = true;
+        bt.deliver(0x4b, 35);
+        bt.in.gauge.mv = 4600;
+        bt.flow(1000);
+        assert(!bt.out.status.delivering && bt.out.status.end == PumpStatus::Failed &&
+               !strcmp(bt.s.lastExit, "buck-tail"));
+    }
+    {   // A source that does not lower its current is asked for 1000 mA from the start.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.in.gauge.ma = -3000;
+        sim.flow(600);
+        assert(code(sim) == 15);
+        sim.in.gauge.ma = 3400;
+        for (int i = 0; i < 20 && sim.out.status.delivering; i++) {
+            sim.frame(svooc(GetBattVol));
+            sim.flow(1000);
+        }
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "above-request"));
+        sim.in.gauge.ma = 0;
+        sim.flow(500);
+        sim.negotiate(0x4b, 10);
+        assert(code(sim) == 10);
+    }
+    {   // A latched OVP or OCP ends the pump path as ever.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.pump[0].r[sc8547a::kFlags] = 0x80;
+        sim.flow(500);
+        assert(sim.out.status.faulted && sim.out.status.end == PumpStatus::Failed &&
+               !sim.pump[0].on() && !strcmp(sim.s.lastExit, "hw-ovp-ocp"));
+    }
+    printf("  charge limit: the request follows the load, ceilings, protections and the way back to a normal charge\n");
+}
 }  // namespace
 
 int main() {
@@ -1474,5 +1735,6 @@ int main() {
     suspendStatus();
     eightyWatts();
     temperature();
-    puts("pump session: 32 scenarios ok");
+    plcBypass();
+    puts("pump session: 33 scenarios ok");
 }

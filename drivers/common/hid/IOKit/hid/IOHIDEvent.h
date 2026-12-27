@@ -7,9 +7,13 @@
 
 typedef uint32_t IOHIDEventType;
 typedef uint32_t IOHIDBiometricEventType;
+typedef uint32_t IOHIDPowerType;
+typedef uint32_t IOHIDPowerSubType;
 
 enum {
     kIOHIDEventTypeAmbientLightSensor = 12,
+    kIOHIDEventTypeTemperature = 15,
+    kIOHIDEventTypePower = 25,
 };
 
 enum {
@@ -40,6 +44,16 @@ public:
         UInt32 ch3 = 0,
         IOOptionBits options = 0);
 
+    static IOHIDEvent *temperatureEvent(
+        AbsoluteTime timeStamp,
+        IOFixed temperature,
+        IOOptionBits options = 0);
+    static IOHIDEvent *powerEvent(
+        AbsoluteTime timeStamp,
+        int64_t measurement,
+        IOHIDPowerType powerType,
+        IOHIDPowerSubType powerSubType = 0,
+        IOOptionBits options = 0);
     static IOHIDEvent *vendorDefinedEvent(
         AbsoluteTime timeStamp,
         UInt32 usagePage,

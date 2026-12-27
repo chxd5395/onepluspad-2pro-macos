@@ -46,7 +46,7 @@ private:
     uint64_t retry_=UINT64_MAX,armed_=UINT64_MAX;      /* when a vote that failed is tried again; when later_ comes */
     Report report_{};
     Sm8750RpmhHost host_{};
-    A830Call *now_=nullptr,*later_=nullptr;            /* two: a delayed entry takes the place of an immediate one still pending */
+    GpuCall *now_=nullptr,*later_=nullptr;            /* two: a delayed entry takes the place of an immediate one still pending */
 
     Sm8750BandwidthRate wanted(const Sm8750BandwidthRate (&of)[SM8750_BANDWIDTH_USERS]) const;
     static Sm8750BandwidthRate most(Sm8750BandwidthRate a,Sm8750BandwidthRate b)

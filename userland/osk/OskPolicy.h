@@ -15,15 +15,18 @@ static inline bool erhai_osk_streq(const char *a, const char *b) {
 
 // USB HID Usage Tables 1.4: Generic Desktop Page (0x01), Keyboard (0x06); Keyboard Page (0x07), "a" (0x04).
 #define ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP 0x01u
+#define ERHAI_OSK_HID_USAGE_GD_MOUSE 0x02u
 #define ERHAI_OSK_HID_USAGE_GD_KEYBOARD 0x06u
 #define ERHAI_OSK_HID_PAGE_KEYBOARD 0x07u
+#define ERHAI_OSK_HID_PAGE_LED 0x08u
 #define ERHAI_OSK_HID_USAGE_A 0x04u
 
-// Whether a report descriptor (HID 1.11, 6.2.2) has an input for the letter "a". A pen's button is sent as a key of a keyboard
-// that has no other.
+// Whether a report descriptor (HID 1.11, 6.2.2) is that of a keyboard one types on: it has an input for the letter "a". A pen's
+// button is sent as a key of a keyboard that has no other. A mouse whose buttons can send any key (Logitech's M585) has a whole
+// keyboard beside its pointer, but not the lock lights of a real one.
 static inline bool erhai_osk_types_letters(const uint8_t *d, size_t length) {
-    uint32_t page = 0, first = 0;
-    bool letter = false;
+    uint32_t page = 0, first = 0, usage = 0;
+    bool letter = false, letters = false, lights = false, mouse = false;
     for (size_t i = 0; i < length;) {
         const uint8_t item = d[i++];
         const size_t size = (item & 3u) == 3u ? 4u : item & 3u;
@@ -32,16 +35,20 @@ static inline bool erhai_osk_types_letters(const uint8_t *d, size_t length) {
         for (size_t k = 0; k < size; ++k) value |= (uint32_t)d[i + k] << 8 * k;
         i += size;
         switch (item & 0xfcu) {
-            case 0x04: page = value; break;
-            case 0x08: letter |= value == ERHAI_OSK_HID_USAGE_A; break;
-            case 0x18: first = value; break;
-            case 0x28: letter |= first <= ERHAI_OSK_HID_USAGE_A && value >= ERHAI_OSK_HID_USAGE_A; break;
-            case 0x80: if (letter && page == ERHAI_OSK_HID_PAGE_KEYBOARD) return true;   // fall through
-            case 0x90: case 0xa0: case 0xb0: case 0xc0: letter = false; first = 0; break;
-            default: break;
+            case 0x04: page = value; continue;
+            case 0x08: usage = value; letter |= value == ERHAI_OSK_HID_USAGE_A; continue;
+            case 0x18: first = value; continue;
+            case 0x28: letter |= first <= ERHAI_OSK_HID_USAGE_A && value >= ERHAI_OSK_HID_USAGE_A; continue;
+            case 0x80: letters |= letter && page == ERHAI_OSK_HID_PAGE_KEYBOARD; break;
+            case 0x90: lights |= page == ERHAI_OSK_HID_PAGE_LED; break;
+            case 0xa0: mouse |= page == ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP && usage == ERHAI_OSK_HID_USAGE_GD_MOUSE; break;
+            case 0xb0: case 0xc0: break;
+            default: continue;
         }
+        letter = false;   // a main item ends the local ones
+        first = usage = 0;
     }
-    return false;
+    return letters && (lights || !mouse);
 }
 
 // Classify an IOHIDDevice as an external physical keyboard. The tablet's own HID services publish Built-In, software
@@ -82,9 +89,15 @@ static inline bool erhai_osk_starts_touch(enum ErhaiTouchKeyboard *touch, bool w
 typedef struct {
     bool switchControl;  // it draws a keyboard of its own
     bool keyboard;       // the cover's or an external one
+    bool coverUnknown;   // ErhaiKeyboard has not said yet whether the cover is there
     bool loginOrLocked;  // no input method runs there, the system's keyboard does
     enum ErhaiTouchKeyboard touchKeyboard;
 } ErhaiOskFacts;
+
+// The menu bar icon still raises or hides ErhaiTouchKeyboard while a physical keyboard is present.
+static inline bool erhai_osk_wants_touch_app(ErhaiOskFacts now) {
+    return !now.switchControl && !now.loginOrLocked;
+}
 
 enum ErhaiOskState { ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF };
 
@@ -95,7 +108,7 @@ typedef struct {
 
 static inline ErhaiOskTarget erhai_osk_target(ErhaiOskFacts now) {
     ErhaiOskTarget target = {ERHAI_OSK_LEAVE, ERHAI_OSK_LEAVE};
-    if (now.switchControl) return target;
+    if (now.switchControl || (now.coverUnknown && !now.keyboard)) return target;
     if (now.keyboard) {
         target.touch = target.system = ERHAI_OSK_OFF;
     } else {

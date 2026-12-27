@@ -33,15 +33,15 @@
 #include "NativeAdrenoGmuMemory.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoKernelTime.h"
-#include "NativeAdrenoRing.h"
+#include "A830Rings.h"
 #include "Sm8750AossQmp.h"
 #include "Sm8750Tsens.h"
 #include <string.h>
-#ifdef ADRENO830_HOST_TEST
+#ifdef GPU_HOST_TEST
 #include <new>
 #endif
 
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
@@ -143,6 +143,7 @@ struct Adreno830Device {
     /* S9 */
     GpuDevice gpu;
     uint64_t budget_bytes;
+    uint32_t fuses;                     /* CX_MISC SW_FUSE_VALUE, read once in S2 */
     bool published;
     /* S10 */
     A830PowerIo power_win;
@@ -184,7 +185,7 @@ void qmpGive()
 namespace {
 Adreno830Device g830;
 /* The cmd-db snapshot: 128 KiB, static storage (never a stack object: XNU kernel stacks are 16 KiB, ARCHITECTURE 4.1.1). */
-#if !defined(ADRENO830_HOST_TEST)
+#if !defined(GPU_HOST_TEST)
 /* UniXNU-piano (k27 native kext): a one-time heap allocation instead (Sm8750Rpmh.h allows either). The k27 kernel collection places a
  * native kext's __DATA in the gaps of the collection's __DATA, and the largest one is about 166 KiB: the snapshot would not fit with the
  * rest of the driver. adreno830_start allocates it before S0; it is never freed. */
@@ -195,7 +196,7 @@ Sm8750CmdDb cmdDbSnapshot;
 #endif
 
 /* ===== Kernel services ============================================================================================== */
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 
 uint64_t kNowUs()
 {
@@ -324,7 +325,7 @@ bool traceLive() {return __atomic_load_n(&traceDepth,__ATOMIC_RELAXED)!=0;}
  * tables) and never from a quiet window. */
 bool traceHere()
 {
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
     if(ml_at_interrupt_context())return false;
 #endif
     return !__atomic_load_n(&traceQuiet,__ATOMIC_RELAXED);
@@ -491,7 +492,7 @@ void traceRecoveryGate(uint8_t gate)
         if(!traceRecovering) {traceRecovering=true;traceRecoveryBegin=traceOpOpen("recovery");}
     } else if(traceRecovering) {
         traceRecovering=false;
-        traceOpClose("recovery",traceRecoveryBegin,gate==A830GateOpen?kIOReturnSuccess:A830ReturnNotResponding);
+        traceOpClose("recovery",traceRecoveryBegin,gate==A830GateOpen?kIOReturnSuccess:kIOReturnNotResponding);
     }
 }
 /* A timing-critical window (the CX timer seed measures its own writes with interrupts off): a note, no lines inside, a
@@ -635,7 +636,7 @@ int scmTraceSmc(void *cookie,uint64_t regs[8])
     traceValue(token,regs[0],regs[1],regs[2]);
     return failed;
 }
-#ifdef ADRENO830_HOST_TEST
+#ifdef GPU_HOST_TEST
 /* Host tests: the next adreno830_start begins without a trace. */
 void traceReset()
 {
@@ -1199,10 +1200,10 @@ IOReturn stageSecureCx(Adreno830Device *d,Adreno830Failure *f)
     recordTcs(d->host.last);
     if(rc!=Sm8750RpmhOk)
         return refuse(f,A830S2StepDdr,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),kbps,kIOReturnIOError);
-    /* The software fuses, recorded only (a non-zero value also shows TZ ran INIT_REGS, 4.4.2). TCM_RET_CNTL read only. */
+    /* The software fuses (a non-zero value also shows TZ ran INIT_REGS, 4.4.2). TCM_RET_CNTL read only. */
     adreno830_status_step(A830S2StepFuse);
-    const uint32_t fuse=dwordOr(A8XX_CX_MISC_SW_FUSE_VALUE,0);   /* in this order (the trace shows it) */
-    s.aux[4]=fuse|uint64_t(dwordOr(A8XX_CX_MISC_SW_FUSE_FREQ_LIMIT_STATUS,0))<<32;
+    d->fuses=dwordOr(A8XX_CX_MISC_SW_FUSE_VALUE,0);              /* in this order (the trace shows it) */
+    s.aux[4]=d->fuses|uint64_t(dwordOr(A8XX_CX_MISC_SW_FUSE_FREQ_LIMIT_STATUS,0))<<32;
     (void)dwordOr(A8XX_CX_MISC_TCM_RET_CNTL,0);
     return kIOReturnSuccess;
 }
@@ -1446,7 +1447,7 @@ IOReturn gmuStartOnce(Adreno830Device *d,uint8_t level,uint8_t bus,bool ifpc,Adr
         return hfiFailure(f,r);
     }
     d->acd_running=(options.flags&A830HfiStartAcd)!=0;
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
     /* The ACD outcome once per boot (the first GMU start): what the AOSS answered to the QMP message (S1), whether the table has ACD
      * levels and whether the GMU took the table (FEATURE_CTRL ACD + ACD_TBL acknowledged). Without it the DCVS ceiling is the fastest
      * level without an ACD value (A830Dcvs::setAcd). */
@@ -1533,7 +1534,7 @@ IOReturn stageGmu(Adreno830Device *d,Adreno830Failure *f)
         if(!fatal && d->acd_ready && d->hfi.failure().step==A830S5StepM1+2) {
             d->acd_ready=false;
             const int rc=resendAcdState(d,0);
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
             IOLog("Sm8750Gpu: gpu acd: the GMU refused the ACD table (value %#x): AOP told val 0 (rc %d), the next start runs without ACD\n",
                   unsigned(d->hfi.failure().value),rc);
 #endif
@@ -1603,7 +1604,7 @@ IOReturn stageZap(Adreno830Device *d,Adreno830Failure *f)
 {
     const Adreno830Board *b=d->board;
     adreno830_status_step(A830S7StepZapInit);
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
     const A830ZapMemoryOps *memory=A830ZapKernelMemory();
 #else
     const A830ZapMemoryOps *memory=nullptr;
@@ -1772,7 +1773,7 @@ IOReturn pairClocks(A830ClockPair *pair)
 {
     constexpr size_t at=GpuPageSize-sizeof(uint64_t);      /* past what the self-test used */
     auto *slot=reinterpret_cast<volatile uint64_t *>(static_cast<volatile uint8_t *>(const_cast<void *>(g830.buffers[GpuBufferScratch].cpu))+at);
-    return a830PairClocks(g830.rings[A830Rings::Desktop],slot,GpuScratchIova+at,a830NsToAbs(10000000),a830Now,pair);
+    return a830PairClocks(g830.rings[A830Rings::Desktop],slot,GpuScratchIova+at,GpuNsToAbs(10000000),GpuNow,pair);
 }
 IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
 {
@@ -1780,16 +1781,16 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
     adreno830_status_step(A830S9StepPublish);
     GpuInfo info{};
     info.chip_id=b->chip_id;info.flags=GpuInfoCached;
+    if(d->fuses&A8XX_CX_MISC_SW_FUSE_RAYTRACING)info.flags|=GpuInfoRayTracing;
     info.gmem_base=A830_GMEM_BASE;info.gmem_bytes=A830_GMEM_BYTES;info.uche_trap_base=A830_UCHE_TRAP_ADDR;
     info.highest_bank_bit=b->highest_bank_bit;info.ubwc_swizzle=A830_UBWC_SWIZZLE;info.ubwc_version=b->ubwc_mode;
-    info.macrotile_mode=A830_UBWC_MACROTILE_MODE;
+    info.macrotile_mode=A830_UBWC_MACROTILE_MODE;info.cores=A830_SHADER_PROCESSORS;
     info.max_bo_bytes=GpuMemoryMaxBytes;info.budget_bytes=d->budget_bytes=uint64_t(b->memory_mib)<<20;
-    d->gpu_context.space().setPower({nullptr,gpuAwake,gpuAwakeEnd,gpuStill});
+    d->gpu_context.setPower({nullptr,gpuAwake,gpuAwakeEnd,gpuStill});
     GpuDeviceConfig config{};
     config.rings=&d->rings;config.space=&d->gpu_context.space();config.info=info;config.output_bits=d->gpu_context.outputBits();
     config.render_reserve=uint64_t(b->render_reserve_mib)<<20;
-    config.services={nullptr,gpuAcquire,gpuRelease,gpuReady,gpuPlaced,gpuPolled,gpuRingFailed,boot_progress_gpu_event,
-                     nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};
+    config.power={nullptr,gpuAcquire,gpuRelease,gpuReady,gpuPlaced,gpuPolled,gpuRingFailed,boot_progress_gpu_event};
     A830ClockPair clocks{};
     IOReturn r=pairClocks(&clocks);
     if(r!=kIOReturnSuccess)return refuse(f,A830S8StepTimer,A830ReasonTimeout,A8XX_CP_ALWAYS_ON_COUNTER,r,0,r);
@@ -2171,7 +2172,7 @@ void bindPower(Adreno830Device *d)
 }
 /* The DCVS's GX_BW_PERF_VOTE. An error answer of the GMU (HFI status) comes back as it is, with a line (the first 8, then every
  * 10th, 100th, ...): the DCVS keeps the level and votes again with its next decision. No answer, or a GMU fault or NMI while
- * waiting for it, is A830ReturnNotResponding: the GMU failed, the DCVS hands it to the recovery. */
+ * waiting for it, is kIOReturnNotResponding: the GMU failed, the DCVS hands it to the recovery. */
 uint32_t gVoteRefusals;
 IOReturn dcvsPerfVote(void *,uint8_t level,uint32_t bw)
 {
@@ -2184,9 +2185,9 @@ IOReturn dcvsPerfVote(void *,uint8_t level,uint32_t bw)
     } else r=g830.hfi.perfVote(level,bus);
     if(r==kIOReturnSuccess)return r;
     const A830HfiFailure &why=g830.hfi.failure();
-    if(why.reason!=A830ReasonHfiStatus)return A830ReturnNotResponding;
+    if(why.reason!=A830ReasonHfiStatus)return kIOReturnNotResponding;
     const uint32_t count=++gVoteRefusals;
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
     uint64_t mark=1;
     while(mark<count)mark*=10;
     if(count<=8 || mark==count)
@@ -2255,7 +2256,7 @@ void dcvsPollFaults(void *)
     g830.smmu.poll();
     if(g830.fence.polling())g830.power_state.noteRetired();   /* no fence interrupt does */
     if(g830.rings.failed())gpuRingFailed(nullptr);
-    else if(g830.rings.overdue(a830Now()))g830.recovery.report(A830FaultWatchdog,g830.rings.current());
+    else if(g830.rings.overdue(GpuNow()))g830.recovery.report(A830FaultWatchdog,g830.rings.current());
 }
 void dcvsEverySecond(void *)
 {
@@ -2289,7 +2290,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     /* machdep.sm8750_gpu_max_available_mhz: the ceiling in effect, not the table top (they differ when ACD is off). */
     const uint8_t top=d->dcvs.knobCeiling();
     d->oppMax.publishKhz(d->dcvs.khz(top));
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
     IOLog("Sm8750Gpu: gpu dcvs: ceiling %u MHz (GMU level %u of %u, table top %u MHz)%s\n",unsigned(d->dcvs.khz(top)/1000),
           unsigned(top),unsigned(table.count),unsigned(table.levels[table.count-1].khz/1000),
           (d->dcvs.stats().ceilingWhy&A830DcvsCeilingAcdOff)?": ACD off, the fastest level without an ACD value":"");
@@ -2353,7 +2354,7 @@ IOReturn runStages(const Adreno830Board *board)
 extern "C" IOReturn adreno830_start(const Adreno830Board *board)
 {
     if(__atomic_exchange_n(&g830.started,true,__ATOMIC_ACQ_REL))return kIOReturnBusy;
-#if !defined(ADRENO830_HOST_TEST)
+#if !defined(GPU_HOST_TEST)
     if(!cmdDbHeap)cmdDbHeap=IONewZeroData(Sm8750CmdDb,1);
     if(!cmdDbHeap)return kIOReturnNoMemory;
 #endif
@@ -2377,7 +2378,7 @@ extern "C" IOReturn adreno830_start(const Adreno830Board *board)
 const Adreno830Os *adreno830_os(void) {return osTable;}
 const Adreno830Mmio *adreno830_window(unsigned id) {return id<A830WinCount?&g830.win[id]:nullptr;}
 const Adreno830Board *adreno830_board(void) {return g830.board;}
-#if !defined(ADRENO830_HOST_TEST)
+#if !defined(GPU_HOST_TEST)
 const Sm8750CmdDb *adreno830_cmd_db(void) {return cmdDbHeap && cmdDbSnapshot.bytes?&cmdDbSnapshot:nullptr;}
 #else
 const Sm8750CmdDb *adreno830_cmd_db(void) {return cmdDbSnapshot.bytes?&cmdDbSnapshot:nullptr;}
@@ -2427,7 +2428,7 @@ extern "C" int32_t adreno830_suspend_gpu(A830SuspendReport *report)
     for(;;) {
         /* A reported recovery runs first (on the DCVS thread; it brings the GPU up again): the GPU goes down after it, idle. */
         while(g830.recovery.pending() || g830.recovery.busy())suspendSleepUs(1000);
-        if(g830.recovery.lost()) {result=A830ReturnNotResponding;break;}
+        if(g830.recovery.lost()) {result=kIOReturnNotResponding;break;}
         result=g830.power_state.suspend(&info);
         if(result!=kIOReturnSuccess || !g830.recovery.pending())break;
         /* A hang reported while the GPU went down: up again for its recovery, then down once more. */
@@ -2525,7 +2526,7 @@ extern "C" const A830RsccSnap *adreno830_last_rscc_snap(void)
     return s.valid?&s:nullptr;
 }
 
-#ifdef ADRENO830_HOST_TEST
+#ifdef GPU_HOST_TEST
 /* Host tests: a fresh device (the static object is rebuilt in place) and the host's kernel services. */
 extern "C" void adreno830_start_reset(void)
 {

@@ -165,14 +165,14 @@ struct Speaker {
     void cleaned() { clockHeld=false; }
     void lost() { clockHeld=acquiring=releasing=false; }
     unsigned fill(void *slot,const Sm8750OutputSink &sink,uint64_t hostTime) {
-        int16_t stereo[periodFrames*2];
+        // The device's stereo goes into the slot's second half and is spread from the front: each frame is read before it is overwritten.
+        auto *dst=static_cast<int16_t *>(slot), *stereo=dst+2*periodFrames;
         const unsigned pulled=sink.pull(sink.context,stereo,periodFrames,hostTime);
         const unsigned n=pulled<periodFrames?pulled:periodFrames;
         IOLockLock(lock);
         const int32_t gain=mute?0:erhai_output_volume_q15(int(volume));
         IOLockUnlock(lock);
         const unsigned *route=erhai_speaker_route_for(__atomic_load_n(&speakerDegrees,__ATOMIC_ACQUIRE));
-        auto *dst=static_cast<int16_t *>(slot);
         for(unsigned j=0;j<n;++j,dst+=4)
             erhai_speaker_frame(dst,erhai_output_scale_sample(stereo[2*j],gain),erhai_output_scale_sample(stereo[2*j+1],gain),route);
         return n;

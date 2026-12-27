@@ -33,11 +33,10 @@ enum : uint64_t {
 };
 enum : unsigned {GpuInputBits=39};
 enum : size_t {GpuSqeBytes=0x1C000, GpuAqeBytes=0x7000, GpuRingBytes=0x8000};
-enum : unsigned {GpuRings=4};
 enum NativeAdrenoGpuBufferIndex : unsigned {
     GpuBufferSqe,GpuBufferAqe,GpuBufferPwrup,GpuBufferScratch,GpuBufferSmmuInfo,GpuBufferPostamble,
-    GpuBufferRing,GpuBufferMemptrs=GpuBufferRing+GpuRings,GpuBufferRecord=GpuBufferMemptrs+GpuRings,   /* one per ring each */
-    GpuBufferCount=GpuBufferRecord+GpuRings
+    GpuBufferRing,GpuBufferMemptrs=GpuBufferRing+GpuRings::Count,GpuBufferRecord=GpuBufferMemptrs+GpuRings::Count,   /* one per ring each */
+    GpuBufferCount=GpuBufferRecord+GpuRings::Count
 };
 struct NativeAdrenoGpuBuffer {uint64_t physical,bytes,iova;volatile void *cpu;};
 struct NativeAdrenoGpuContextConfig {
@@ -62,6 +61,7 @@ public:
     /* physical, bytes, iova and the CPU (write-combined) view of every kernel buffer, only after Ready. */
     IOReturn buffers(NativeAdrenoGpuBuffer out[GpuBufferCount]) const;
     GpuSpace &space() {return space_;}
+    void setPower(const NativeAdrenoSmmuPower &power) {smmu_.setPower(power);}
     unsigned outputBits() const {return output_bits_;}
     uint64_t ttbr0() const {return smmu_.programReport()->want.ttbr0;}
 };

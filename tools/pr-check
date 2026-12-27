@@ -818,8 +818,8 @@ def doc_findings(head):
                                + ' vs ' + (f'{english.rel}:{b[0]} "{b[2]}"' if b else 'the end')))
                 break
         for image in (False, True):
-            ours = Counter(re.sub(r'\.en\.md$', '.md', (resolve(rel, t) or (t,))[0]) for _, i, t in doc.links if i == image)
-            theirs = Counter(re.sub(r'\.en\.md$', '.md', (resolve(english.rel, t) or (t,))[0])
+            ours = Counter(re.sub(r'\.(en|zh-CN)\.(md|jpg|png)$', r'.\2', (resolve(rel, t) or (t,))[0]) for _, i, t in doc.links if i == image)
+            theirs = Counter(re.sub(r'\.(en|zh-CN)\.(md|jpg|png)$', r'.\2', (resolve(english.rel, t) or (t,))[0])
                              for _, i, t in english.links if i == image)
             if ours != theirs:
                 errors.append((where, f'{"images" if image else "link targets"} differ; only Chinese: '
@@ -920,11 +920,6 @@ def check_patch_series(head):
             by_version[version].add(rel)
     for version in sorted(versions):
         _check_series_dir(head, f'kernel/patches/{version}', by_version[version])
-    prefix = 'userland/metal/mesa'
-    items = (git('ls-tree', '-r', '--name-only', head, prefix, check=False) or '').splitlines()
-    files = {p[len(prefix) + 1:] for p in items if p.startswith(prefix + '/') and p.endswith('.patch')}
-    if files or git('cat-file', '-e', f'{head}:{prefix}/series', check=False) is not None:
-        _check_series_dir(head, prefix, files)
 
 
 def design_issue_value(text):
@@ -1019,11 +1014,8 @@ HEREDOC = re.compile(r'<<-?\s*([\'"]?)(\w+)\1')
 # release does.
 INPUTS = {
     'APFSPROGS': {'pin': ('pins/image-tools.lock.toml', 'apfsprogs'), 'about': 'a git store of the apfsprogs commit'},
-    'METAL_MESA_SOURCE': {'pin': ('pins/mesa.lock.toml', 'source'), 'about': "a git store of TurnipMetal's Mesa commit"},
-    'MACOS_SHARED_CACHE': {'about': 'the directory of dyld_shared_cache_arm64e in the macOS this project installs'},
-    'METAL_DRIVER': {'about': 'TurnipMetal as tools/build-support/metal_driver.py links it from the tested commit'},
+    'TURNIPMETAL': {'pin': ('pins/turnipmetal.lock.toml', 'source'), 'about': "a git store of the TurnipMetal commit"},
     'KERNEL_COLLECTION': {'about': 'the kernel collection tools/build links from the tested commit, with its .natives.json beside it'},
-    'METAL_COMPILER_LAB': {'about': 'what tests/metal/compiler/build.py builds from the tested commit'},
 }
 
 

@@ -8,16 +8,10 @@ Adreno830 (github.com/Shad0w23333/Adreno830; local unixnu-research/Adreno830), m
   history has each change, and the upstream file is at the revision above. In short:
     - only the macOS half is kept: no iPadOS IOAcceleratorES shell (NativeAdrenoAccelerator), no host-only NativeAdrenoClient and
       NativeAdrenoBoard, no archive recipe;
-    - the layers above the ring and the contexts are this repository's own, in core/ (MIT): memory, address space, jobs, clients.
+    - the layers above the ring and the contexts are TurnipMetal's kernel/ (MIT): memory, address space, jobs, clients.
       They replace NativeAdrenoMemory, SmmuMemory, Vm, Submit, UserClient, Publish and the wire layout of NativeAdrenoABI.h;
     - A830Idle.h and A830Suspend.h (MIT, this repository's): the GPU's idle power and the system suspend;
     - A830Recovery runs every job but the one that hung again, and its watchdog tells a long computation from a hang.
-
-ArmSmmu4K (github.com/UniXNU/ArmSmmu4K), 3ba92451bd44bb742d11758fbfcd3a446ecad685, MIT (kits/ArmSmmu4K/LICENSE, sha256
-7a730b868c1ff986cdfc210a7b140ab4e0a31bf7db1d15db901427973efaa70f). The revision Adreno830 1a13210 was built and tested against
-(its docs/PROGRESS.md: "ArmSmmu4K 3ba9245"). Taken from
-GitHub's archive of that commit. Kept: ArmSmmu4K.h, ArmSmmu4KContext and the TLB maintenance of ArmSmmu4KProgram. ArmSmmu4KPaged is this
-repository's (MIT).
 
 AdrenoPM4 (github.com/UniXNU/AdrenoPM4; local unixnu-research/AdrenoPM4), main 282606b528b2595bc4274ea7490b62b323f35a5f, MIT
 (kits/AdrenoPM4/LICENSE, sha256 199298ccf9aba4cfe9d364199ff19b9d0688b07d83b770b313cf80a6a3924c69): AdrenoPM4.c/.h (the PM4 packet
@@ -44,7 +38,7 @@ IOAccelerator subclass carrying MetalPluginName/MetalPluginClassName) and its pe
 vtable check, in board/PianoA830.cpp and tooling/k27/kext/PianoA830.json. Removed: the starter class, the virtio-gpu hooks and the
 weak NativeAdreno 805c7e4 stubs. The source kext is not linked (the native kext rule, docs/PROJECT-MAP.md rule 8).
 
-This repository's own, not from upstream: board/ (BSD-2-Clause-Patent, but for the derived files above), core/ and gpu_abi.h.
+This repository's own, not from upstream: board/ (BSD-2-Clause-Patent, but for the derived files above).
 
 Data (facts, not code):
   piano's boot DT out/inputs/piano-boot.dtb (sha256 50636effb5f54306ec0ab9a3061cd163d7f003d8797e04585a33205918856840, the DT ABL

@@ -16,8 +16,8 @@ Developers who want to build a bundle on a computer and install from there, see 
 
 | Item | Requirement |
 | --- | --- |
-| Model | OnePlus Pad 2 Pro, model OPD2413. The same tablet flashed with the global OxygenOS, whose project ID becomes 24976, also works. The OPPO Pad 4 Pro (OPD2409) and OnePlus Pad 3 (OPD2415) are community ports, not verified by the maintainer on a device. The installer recognises the model from the partition table; there is nothing to choose |
-| Memory and storage | 12 GB or 16 GB of RAM, 256 GB or 512 GB of storage. The 8 GB RAM version is not supported |
+| Model | OnePlus Pad 2 Pro (OPD2413), OPPO Pad 4 Pro (OPD2409) or OnePlus Pad 3 (OPD2415). An OPD2413 flashed with the global OxygenOS, whose project ID becomes 24976, also works. All three models use the same `installer.img`; the installer recognises the model from the partition table, and there is nothing to choose |
+| Memory and storage | 8 GB, 12 GB or 16 GB of RAM, 256 GB or 512 GB of storage |
 | Bootloader | Unlocked |
 | Active slot | A: `fastboot getvar current-slot` shows `a` |
 | Stock system | Development and testing use ColorOS 16 `OPD2413_11.C.34_1340_202607031844`, the update package the bundled stock firmware comes from; installation on ColorOS 15 (`A.25`) has also worked. Do not move to ColorOS 17, for the reason in [Do not take Android system updates](#do-not-take-android-system-updates) |
@@ -34,7 +34,7 @@ If slot B is active before installation (common on a tablet that has taken a sys
 | Computer | Windows, macOS or Linux; it only runs `fastboot boot` once |
 | Programs | `fastboot` from Google's [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) |
 | Connection | A USB-C data cable |
-| Network | A Wi‑Fi network with internet access (open, WPA2 or WPA3 Personal). The tablet downloads this release's prebuilt archives and `installer.img` from GitHub (`github.com`, `objects.githubusercontent.com`), about 120 MiB, and from Apple the system files (`updates.cdn-apple.com`) and their decryption keys (`wkms-public.apple.com`), about 13 GiB. The Wi‑Fi screen states how much this installation downloads. For networks that cannot reach GitHub, see [The tablet cannot reach GitHub or downloads slowly](FAQ.en.md#what-if-the-tablet-cannot-reach-github-or-downloads-slowly) |
+| Network | A Wi‑Fi network with internet access (open, WPA2 or WPA3 Personal). The tablet downloads this release's prebuilt archives and `installer.img` from GitHub (`github.com`, `objects.githubusercontent.com`), about 110 MiB, and from Apple the system files (`updates.cdn-apple.com`) and their decryption keys (`wkms-public.apple.com`), about 13 GiB. The Wi‑Fi screen states how much this installation downloads. For networks that cannot reach GitHub, see [The tablet cannot reach GitHub or downloads slowly](FAQ.en.md#what-if-the-tablet-cannot-reach-github-or-downloads-slowly) |
 | Charger | Connected throughout the installation |
 
 ### Entering fastboot
@@ -55,7 +55,9 @@ fastboot -s SERIAL getvar current-slot 2>&1
 fastboot -s SERIAL getvar unlocked 2>&1
 ```
 
-`SERIAL` is the serial number in the first column of `fastboot devices`; replace it with yours in the commands below. The three values must be `is-userspace: no` (bootloader fastboot), `current-slot: a` and `unlocked: yes`. If it shows `is-userspace: yes`, the tablet is in fastbootd: run `fastboot -s SERIAL reboot bootloader`.
+`SERIAL` is the serial number in the first column of `fastboot devices`; replace it with yours in the commands below. The three values must be `is-userspace: no` (bootloader fastboot), `current-slot: a` and `unlocked: yes`. If `is-userspace: yes` appears, the tablet is in fastbootd. Run `fastboot -s SERIAL reboot bootloader` and check all three values again.
+
+**Stop if the fastboot screen flashes briefly and the tablet returns to Android.** An `OKAY` response only confirms that the tablet accepted the reboot request. Continue only after all three checks pass in bootloader fastboot. Never flash `installer.img` to any partition from fastbootd.
 
 ## Installation
 
@@ -79,15 +81,15 @@ The interface is touch-driven; the "English" or "中文" button on the welcome s
 2. **Choose a layout**: a card for each of the four layouts, its bar drawn to the systems' sizes; see [Layouts](#layouts) below. The row underneath is "Language and region": 简体中文 · 中国大陆, 繁體中文 · 台灣, English · US, English · UK, 日本語 · 日本 and 한국어 · 대한민국. It sets the installed system's language, region and time zone, and the country whose rules Wi‑Fi follows. Then tap "Continue", or first "Adjust sizes" to give the systems other sizes.
 3. **macOS administrator**: enter your own username and password (the password twice), or tap "Use default account" for the public `erhai` / `yzddmr6`. A username starts with a lowercase letter and has up to 31 lowercase letters, digits and underscores.
 4. **Connect to Wi‑Fi**: choose a network from the list on the left, type the password on the on-screen keyboard and tap "Connect". When it fails the screen says "The password is not correct.", "Joined, but no network address was assigned." or "The connection timed out.".
-5. **Confirm installation**: "Will be erased", in amber, lists what is erased, "Kept" what stays, and below them the size each system gets and "About N minutes"; layouts with Linux add a line saying that Ubuntu only gets its partitions reserved and is installed later with the OnePlus Linux project. Read it, then **hold "Hold 2 s to start" for two seconds** to begin; "Back" goes back to change something.
-6. **Installing**: on the left the percentage, the time left and a progress bar; on the right the steps: Check the tablet, Partition storage, Download (with the amount downloaded, the total and the rate), Assemble the system disk and Install the boot files. Keep the charger connected and do not power off.
+5. **Confirm installation**: "Will be erased", in amber, lists what is erased, "Kept" what stays, and below them the size each system gets and "About N min"; layouts with Linux add a line saying that Ubuntu only gets its partitions reserved and is installed later with the OnePlus Linux project. Read it, then **hold "Hold 2 s to start" for two seconds** to begin; "Back" goes back to change something.
+6. **Installing**: on the left the percentage, the time left, a progress bar, and the battery level and whether power is connected; on the right the steps: Check the tablet, Partition storage, Download (with the amount downloaded, the total and the rate), Assemble the system disk and Install the boot files. Keep the charger connected and do not power off. When the download is too slow, tap "Change network or proxy": the download stops and the Wi‑Fi screen comes back; confirm again after the change and the installation goes on with what it has already downloaded.
 7. **Installation complete**: tap "Restart into macOS", or wait 10 seconds for the automatic restart. Layouts with Linux repeat here that Ubuntu is installed later with the OnePlus Linux project.
 
 The installed system logs in to the account of step 3 automatically, in the language of the region chosen in step 2. Automatic login makes the system keep the password in a recoverable form, so do not use one you use elsewhere. Nothing is written before "Confirm installation"; left on any screen for 15 minutes without a touch, the tablet restarts normally into the system it had.
 
 ### Layouts
 
-The installer shrinks Android's `userdata` to 16 GiB; layouts with Linux split the remaining space evenly between Linux and macOS.
+By default the installer shrinks Android's `userdata` to 16 GiB; layouts with Linux split the remaining space evenly between Linux and macOS.
 
 | Layout | Systems | 512 GB model | 256 GB model |
 | --- | --- | --- | --- |
@@ -109,7 +111,7 @@ These are the defaults, and a clean installation can change them. On the tablet,
 | `macos_esp` | Formatted FAT32; receives the boot files, the device identity, the sensor calibration pack, the installation environment and the installer's backup (see [Recovery](#recovery)) |
 | `macos_nvram` | Zeroed |
 | `macos` | The system disk is assembled directly on the partition |
-| `linux_rootfs`, `linux_data` | Layouts with Linux: created, nothing written into them |
+| `linux_rootfs`, `linux_data` | Layouts with Linux: created again and erased, so an existing Ubuntu is lost; no system is written into them |
 | `boot_a` | Written last, then the whole partition is read back and compared; then marked as started successfully in the partition table of the disk that holds it: only the A/B attribute bits of the `boot_a` entry and the checksums change, and the sectors before the change are kept on the ESP |
 | `init_boot_a`, `vendor_boot_a` | Not written. Layouts with Android require them to be stock, or the installation is refused |
 | Stock bootloaders and firmware (xbl, abl, tz, hyp, aop, devcfg, uefi), Android system partitions, slot B, vbmeta, persist and calibration partitions, dtbo, recovery, misc | Not written |
@@ -139,7 +141,7 @@ If the welcome screen does not offer the stopped operation (it stopped right aft
 | --- | --- |
 | Update to N | Keeps all data; replaces the boot files and kernel. See [Upgrade](#upgrade) |
 | Reinstall macOS | Erases macOS; Android and Ubuntu stay. See [Reinstalling macOS only](#reinstalling-macos-only) |
-| Clean install | Choose a layout again; erases what the layout replaces |
+| Clean install | Choose a layout again; erases all data of Android, Ubuntu and macOS |
 | Restore Android | Removes macOS and returns to the stock Android layout. See [Restoring Android](#restoring-android) |
 
 The environment `fastboot boot installer.img` starts offers the same options.
@@ -166,7 +168,7 @@ On the tablet:
 2. When there is a new version, "Update installer to N" is shown; hold to start. The tablet downloads the new version's `installer.img` (96 MiB), checks it and writes it to the ESP in the place of the installation environment there. This step does not touch macOS, Android, Ubuntu or `boot_a`; if the network or the power goes, the environment there still works, and doing it again takes the download up where it stopped. When it does not fit on the ESP, nothing is written and the screen says how much it takes and how much is free.
 3. Tap "Restart". The tablet stops at the boot menu; choose "Install and update" again, which now starts the new version's environment, then "Update to N", and hold to start. Without a choice the tablet starts the default system after a while as usual, and this step can be done from the boot menu at any later time.
 
-With the same macOS version, "Update to N" downloads only the one Apple file the kernel collection needs and this version's prebuilt archives, and builds the new boot payload in memory:
+With the same macOS version, "Update to N" downloads only the one Apple file the kernel collection needs and this version's prebuilt archives, about 45 MiB together, and `installer.img` (96 MiB) when the ESP does not hold this version's environment yet, and builds the new boot payload in memory:
 
 | Item | On update |
 | --- | --- |
@@ -174,11 +176,12 @@ With the same macOS version, "Update to N" downloads only the one Apple file the
 | `VERSION`, `Ext4Dxe.efi` and the installation environment on the ESP | Replaced |
 | `boot_a` | Unchanged when it equals the new version's; otherwise the new one is written and read back, and on failure the original `boot_a` and ESP files are restored. Either way it is marked as started successfully, as on a fresh installation |
 | Menu configuration, device identity, sensor calibration pack | Kept |
-| The macOS system disk (your files and settings), Android, Ubuntu, the partition layout | Not touched |
+| The macOS system with your files and settings, Android, Ubuntu, the partition layout | Not touched |
+| The iBoot system container (on the `macos` partition, with none of your files) | Given the iSCPreboot volume when it lacks it |
 
 The project's own components (graphics driver, Wi‑Fi and Bluetooth services, camera app, command line tools, peripheral firmware) are all in `BOOT.BIN`, so an update replaces them too; see [Architecture](ARCHITECTURE.en.md#project-image). When the new version fails to boot repeatedly, the boot firmware falls back to the previous `BOOT.PREV.BIN` by itself.
 
-The system disk stays as it is, and so do the accounts, passwords and files on it. On a system updated from 0.14.x or earlier where another administrator was created in Users & Groups, the account created during installation still cannot pass the password checks of Find My Mac and Open Anyway; that administrator can enable it in Terminal: `sysadminctl -secureTokenOn INSTALLED_ACCOUNT -password - -adminUser ADMINISTRATOR -adminPassword -`.
+The macOS system and its data stay as they are, and so do the accounts, passwords and files on it. On a system updated from 0.14.x or earlier where another administrator was created in Users & Groups, the account created during installation still cannot pass the password checks of Find My Mac and Open Anyway; that administrator can enable it in Terminal: `sysadminctl -secureTokenOn INSTALLED_ACCOUNT -password - -adminUser ADMINISTRATOR -adminPassword -`.
 
 The new boot payload is made from the scan of the system on the ESP (`EFI/DARWIN/scan/`). Every system installed with the tablet installer on this page has it; one installed from a computer has it once a computer has installed or upgraded it with 0.16.0 or later. Without it, "Update" puts the system on the disk anew, as it does for [another macOS version](#changing-the-macos-version).
 
@@ -193,7 +196,7 @@ For a new version that brings another macOS version, "Update to N" also replaces
 - **Space**: the new system is assembled in the free space of the macOS partition, which takes two pieces of 24 GiB, each unbroken. Without them the installer stops before it writes anything and says how much is free and how large the two largest pieces are. With too little free in all, free some space in macOS or upgrade with `tools/install update` on a computer; with enough, but not in such pieces, upgrade on a computer. That takes about 20 GiB, not in one piece (see [Building: upgrading from a computer](BUILD.en.md#upgrading-from-a-computer)).
 - **Download**: about 13 GiB, the same system files as for an installation.
 - **Stopped midway**: the new system is written completely, its metadata and the store's bitmap are read back and compared, and the last write switches from one to the other; until then the installed macOS stays as it is. Stopped before that, the tablet starts the old macOS; choose "Update to N" again. If it stopped while downloading or assembling, choose "Install and update" in the boot menu before macOS starts: what has been downloaded is still used. Once macOS has run, or the new system has begun to be written to its place, it is downloaded again. Stopped after it, choose "Install and update" and "Update to N": only the boot files are left to do.
-- **Going back**: run `fastboot boot` on the earlier version's `installer.img` and choose "Update to N", which puts the earlier macOS back in the same way. Versions before 0.16.0 cannot do this on the tablet; use `tools/install update` with their installation bundle. Your files stay, but what applications of the newer macOS have upgraded, such as the Photos or Mail library, may not open in the earlier one, so back up first.
+- **Going back**: run `fastboot boot` on the earlier version's `installer.img` and choose "Update to N", which puts the earlier macOS back in the same way. Versions before 0.16.0 cannot do this on the tablet; run `update` from a computer with their installation bundle and the `tools/install` of the same version. Your files stay, but what applications of the newer macOS have upgraded, such as the Photos or Mail library, may not open in the earlier one, so back up first.
 
 ## Multi-boot
 
@@ -201,7 +204,9 @@ For a new version that brings another macOS version, "Update to N" also replaces
 
 Multi-boot layouts show the UniXNU boot menu at power-on and start the default system (macOS after installation) after a 5-second countdown. Tap an entry to start it, or move with the volume keys and select with the power key; the menu also has "Install and update", `Restart`, `Power off` and `Fastboot`. The macOS-only layout boots straight into macOS; hold a volume key while powering on to open the menu.
 
-In Ubuntu, `boot-switch list` shows the entries and `sudo boot-switch default macos|linux|android` changes the default. The countdown is `timeout` in the `[boot]` section of `EFI/UniXNU/unixnu.toml` on the ESP (seconds, 0 for none); to change it, mount `/dev/disk/by-partlabel/macos_esp` in Ubuntu and edit the file. Updates keep it. macOS cannot see this partition, so on a layout without Ubuntu the default and the countdown cannot be changed after installation: choose in the menu at each boot, or use `boot-switch next` below.
+To change the default, open “Install and update” from the boot menu. Under “This tablet” → “Default system”, the current choice is highlighted. Tap another system to save it. This row appears after installation when the boot menu detects at least two available systems.
+
+In Ubuntu, `boot-switch list` shows the entries and `sudo boot-switch default macos|linux|android` changes the default. The countdown is `timeout` in the `[boot]` section of `EFI/UniXNU/unixnu.toml` on the ESP (seconds, 0 for none); to change it, mount `/dev/disk/by-partlabel/macos_esp` in Ubuntu and edit the file. Updates keep it. macOS cannot access the ESP, so changing the countdown still requires Ubuntu.
 
 ### Switching from a running system
 
@@ -227,7 +232,7 @@ Do not move to ColorOS 17 either. The community reports that its bootloader cann
 
 ## Recovery
 
-The stock bootloaders are never changed, so the tablet can always [enter fastboot](#entering-fastboot) and can always run `fastboot boot installer.img` again.
+This project leaves the stock bootloaders unchanged. For recovery from a computer, follow [Entering fastboot](#entering-fastboot) and confirm that the tablet is in bootloader fastboot before running `fastboot -s SERIAL boot installer.img`.
 
 ### The tablet does not boot
 
@@ -252,10 +257,10 @@ The installer stops at an error and shows "Installation did not finish":
 
 - **Stopped at**: the step that failed (Check the tablet, Partition storage, Download, Assemble the system disk or Install the boot files);
 - a line with the reason, such as `Battery at 20% and not charging: connect a charger (at least 30% without one)` for a low battery or `HTTP 404 …` for a failed download;
-- where to open an issue and, once the ESP exists, the log file `EFI/erhai-installer/install.log`;
+- where to open an issue and, when the log with this error was saved on the ESP, its file `EFI/erhai-installer/install.log`;
 - "Try again" returns to the confirmation, and holding to start again carries on from where it stopped (to the Wi‑Fi screen when the network is needed and gone); "Power off" turns the tablet off.
 
-For network and battery reasons, fix the cause and tap "Try again". When the "Check the tablet" step reports `Only active slot A is supported` or `Unlock the tablet before installation`, meet the [tablet](#tablet) requirements; when it does not recognise the partition table, nothing has been written: do not change the partition table yourself, open an issue.
+For network and battery reasons, fix the cause and tap "Try again". For `macos_esp is read-only`, tap "Try again" too: the installer repairs a damaged file system on the ESP before it first writes there. When the "Check the tablet" step reports `Only active slot A is supported` or `Unlock the tablet before installation`, meet the [tablet](#tablet) requirements; when it does not recognise the partition table, nothing has been written: do not change the partition table yourself, open an issue.
 
 ### Opening an issue
 
@@ -267,4 +272,4 @@ cp /mnt/EFI/erhai-installer/install.log ~/
 sudo umount /mnt
 ```
 
-When the error screen names no log file, the ESP does not exist yet; put the reason on the screen into the issue. More ways to collect logs are in [How to collect logs](FAQ.en.md#how-to-collect-logs).
+When the error screen names no log file, the log was not saved: the ESP does not exist yet or could not be written, and a log file there does not hold this error. Put the reason on the screen into the issue. More ways to collect logs are in [How to collect logs](FAQ.en.md#how-to-collect-logs).

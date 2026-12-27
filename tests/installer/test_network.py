@@ -198,6 +198,14 @@ class ReleaseAssets(unittest.TestCase):
         self.assertEqual(self.progress.done, len(self.server.content))
         self.assertEqual([p.name for p in self.dir.iterdir()], ['asset'])
 
+    def test_interrupted_asset_is_left_for_resume(self):
+        progress = ASSEMBLY['Progress'](lambda *args: False, 'download', len(self.server.content))
+        with self.assertRaises(InterruptedError):
+            ASSEMBLY['_get'](self.url, self.dir / 'asset', progress)
+        self.assertFalse((self.dir / 'asset').exists())
+        self.assertTrue((self.dir / 'asset.part').exists())
+        self.assertEqual(self.get().read_bytes(), self.server.content)
+
     def test_a_closed_connection_is_taken_up_where_it_stopped(self):
         self.server.each = 300 << 10
         self.fetched([0, 300 << 10, 600 << 10, 900 << 10])
@@ -354,15 +362,15 @@ class SessionProxy(unittest.TestCase):
         self.addCleanup(subprocess.run, ['rm', '-rf', str(self.dir)])
         self.calls = self.dir / 'calls'
         net = self.dir / 'erhai-net'
-        net.write_text(f'#!/bin/sh\necho "$@" >>{self.calls}\n[ "$2" = no-dns ] && {{ echo dns; exit 1; }}\nexit 0\n')
+        net.write_text(f'#!/bin/sh\necho "$@" >>{self.calls}\n[ "$3" = no-dns ] && {{ echo dns; exit 1; }}\nexit 0\n')
         net.chmod(0o755)
         self.sent = []
         self.server = setup.Server(self.sent.append, net=str(net), release={}, reboot=lambda action: None,
                                    installer_options={}, mark=lambda: None)
         self.server.confirm = lambda: dict(screen='confirm')
 
-    def join(self, proxy, ssid='home'):
-        self.server.handle(dict(action='wifi_connect', ssid=ssid, psk='secret', proxy=proxy))
+    def join(self, proxy, ssid='home', psk='secret'):
+        self.server.handle(dict(action='wifi_connect', ssid=ssid, psk=psk, proxy=proxy))
         message = json.loads(self.sent[-1])
         return message.get('error') or message['screen']
 
@@ -413,7 +421,19 @@ class SessionProxy(unittest.TestCase):
         port = closed.getsockname()[1]
         closed.close()
         self.assertEqual(self.join(f'127.0.0.1:{port}'), 'proxy')
-        self.assertEqual(self.calls.read_text().split(), ['connect', 'home', 'secret'])
+        self.assertEqual(self.calls.read_text().split(), ['connect', '--', 'home', 'secret'])
+
+    def test_hyphen_prefixed_wifi_credentials_use_end_of_options(self):
+        self.assertEqual(self.join('', ssid='-Home', psk='-example01'), 'confirm')
+        self.assertEqual(self.calls.read_text().split(), ['connect', '--', '-Home', '-example01'])
+        net = erhai_net()
+        connected = []
+        with mock.patch.object(net, 'interface', return_value='wlan0'), \
+                mock.patch.object(net, 'Supplicant', return_value=object()), \
+                mock.patch.object(net, 'connect', side_effect=lambda w, s, p: connected.append((s, p))), \
+                mock.patch.object(sys, 'argv', ['erhai-net', 'connect', '--', '-Home', '-example01']):
+            net.main()
+        self.assertEqual(connected, [('-Home', '-example01')])
 
     def test_a_network_without_dns_is_reported(self):
         self.assertEqual(self.join('', ssid='no-dns'), 'dns')

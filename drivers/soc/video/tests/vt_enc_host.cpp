@@ -7,10 +7,12 @@
 //   - Annex-B -> AVCC conversion & avcC cross-checked by Sm8750VideoAVC.h
 //   - sbuf (=sbf) serialization cross-checked by Sm8750VideoVTContract.h
 //   - NV12 (420v / 420f) IOSurface -> HFI RAW active-plane copy
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 #include "vt/Sm8750VideoVTEncoder.h"
 #include "vt/Sm8750VideoAVC.h"
@@ -93,8 +95,10 @@ void testInventoryAndProperties()
     assert(pv.parse(buf, len));
     unsigned props = 0;
     bool sawProfileEnum = false;
+    std::vector<std::string> names;
     assert(pv.forEachDict(pv.topObject, [&](const char *k, uint64_t v) {
       ++props;
+      names.push_back(k);
       if (!strcmp(k, "ProfileLevel")) {
         bool isEnum = false; uint32_t valCount = 0;
         assert(pv.forEachDict(v, [&](const char *pk, uint64_t pvRef) {
@@ -111,7 +115,10 @@ void testInventoryAndProperties()
       }
       return true;
     }));
-    assert(props == 18 && sawProfileEnum);
+    assert(props == 21 && sawProfileEnum);
+    // VideoToolbox does not pass on a property that is missing here, and the low-latency rate control goes on without it.
+    for (const char *k : {"EnableUserRefForFacetime", "UseLongTermReference", "NumberOfTemporalLayers"})
+      assert(std::find(names.begin(), names.end(), k) != names.end());
   }
 
   // 3. Epba source pixel buffer attributes declare both 420v and 420f.
@@ -362,7 +369,7 @@ void testAnnexBAndAvccAndSbuf()
   EncSettings settings;
   settings.width = 320; settings.height = 240;
   const Time pts{0, 90000, 1, 0}, dur{3000, 90000, 1, 0};
-  uint8_t sbuf[4096];
+  uint8_t sbuf[16384];
   const uint32_t sbufLen = serializeSampleBuffer(
     avcc, avccLen, avcC, avcCLen, 320, 240, pts, dur, true, true, &settings, sbuf, sizeof sbuf);
   assert(sbufLen > avccLen);
@@ -401,6 +408,165 @@ void testAnnexBAndAvccAndSbuf()
   assert(bp.parse(attVal.body, attVal.size) && bp.asBool(bp.topObject, notSync) && notSync);
   assert(vtcontract::dictionaryEntry(dictAtom.body, dictAtom.size, 4, "DependsOnOthers", attVal));
   assert(bp.parse(attVal.body, attVal.size) && bp.asBool(bp.topObject, dep) && dep);
+
+  // What the low-latency rate control reads of the coded pictures.
+  auto number = [&](const Atom &d, const char *name) {
+    Atom v; int64_t n = -1;
+    assert(vtcontract::dictionaryEntry(d.body, d.size, 0xffff, name, v) && v.type == cc("nmbv"));
+    assert(bp.parse(v.body, v.size) && bp.asInt(bp.topObject, n));
+    return n;
+  };
+  using Pictures = std::vector<std::pair<int64_t, int64_t>>; // number, type
+  auto reported = [&](const PictureReport &report) {
+    const uint32_t n = serializeSampleBuffer(avcc, pLen, avcC, avcCLen, 320, 240, pts, dur, false, false, nullptr,
+                                             sbuf, sizeof sbuf, false, &report);
+    Atom held, frames, list;
+    assert(n && vtcontract::unique(sbuf, n, cc("sbuf"), sbufAtom));
+    assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("sary"), saryAtom));
+    assert(vtcontract::unique(saryAtom.body, saryAtom.size, cc("aray"), arayAtom));
+    assert(vtcontract::unique(arayAtom.body, arayAtom.size, cc("dict"), dictAtom));
+    assert(vtcontract::dictionaryEntry(dictAtom.body, dictAtom.size, 0xffff, "DecodedPictureBuffer", held) && held.type == cc("dict"));
+    assert(vtcontract::dictionaryEntry(held.body, held.size, 0xffff, "DPBReferenceFrames", list) && list.type == cc("aray"));
+    Pictures out;
+    const uint8_t *at = list.body, *end = at + list.size;
+    while (next(at, end, frames)) {
+      assert(frames.type == cc("dict"));
+      out.push_back({number(frames, "FrameNumber"), number(frames, "ReferenceType")});
+      // The guest refuses a sample with an empty dictionary.
+      for (const char *k : {"SWRCMetaData", "OriginalBuffer", "RVRABuffer"})
+        assert(vtcontract::dictionaryEntry(frames.body, frames.size, 0xffff, k, attVal) && attVal.type == cc("dict") && attVal.size);
+    }
+    // The reader takes one picture more than this number says.
+    assert(number(held, "NumberOfReferenceFrames") == int64_t(out.size()) - 1);
+    return out;
+  };
+  struct PictureSet { int64_t index; std::vector<int> back; }; // one of the sequence, or how far back each picture is
+  auto options = [&](std::initializer_list<std::pair<const char *, int64_t>> set, std::initializer_list<int64_t> refs,
+                     const PictureSet &held = {-1, {}}) {
+    Plist p; uint8_t b[2048]; int k[12], v[12], l0[4]; unsigned n = 0, r = 0;
+    for (const auto &e : set) {
+      k[n] = p.string(e.first);
+      const bool flag = !strcmp(e.first, "AttachDPB") || !strcmp(e.first, "RequestNonReferenceFrame") ||
+                        !strcmp(e.first, "MarkCurrentFrameAsLTR");
+      v[n++] = flag ? p.boolean(e.second) : p.integer(e.second);
+    }
+    const int name = p.string("ReferenceFrameNumDriver");
+    for (int64_t ref : refs) { const int val = p.integer(ref); l0[r++] = p.dict(&name, &val, 1); }
+    if (r) { k[n] = p.string("ReferenceL0"); v[n++] = p.array(l0, r); }
+    if (held.index >= 0) {
+      const int sk[] = {p.string("ShortTermRefPicSetIdx"), p.string("ShortTermRefPicSetSPSFlag")};
+      const int sv[] = {p.integer(held.index), p.boolean(true)};
+      k[n] = p.string("RPSInfo"); v[n++] = p.dict(sk, sv, 2);
+    } else if (held.back.size()) {
+      int deltas[16], at = 0;
+      for (unsigned i = 0; i < 16; ++i) {
+        deltas[i] = p.integer(i < held.back.size() ? held.back[i] - at - 1 : 0);
+        if (i < held.back.size()) at = held.back[i];
+      }
+      const int sk[] = {p.string("DeltaPOCS0Minus1"), p.string("NumNegativePics"), p.string("UsedByCurrPicS0Flag")};
+      const int sv[] = {p.array(deltas, 16), p.integer(int64_t(held.back.size())), p.integer(1)};
+      const int name = p.string("RPSData"), data = p.dict(sk, sv, 3);
+      k[n] = p.string("RPSInfo"); v[n++] = p.dict(&name, &data, 1);
+    }
+    PlistView pv;
+    assert(pv.parse(b, p.write(p.dict(k, v, n), b, sizeof b)));
+    FrameOptions o;
+    o.parse(pv);
+    return o;
+  };
+  {
+    ReferencePictures pictures;
+    PictureReport report;
+    auto code = [&](const FrameOptions &o) { session::EncFrame f; assert(pictures.code(o, 2, f, report)); return f; };
+    FrameOptions o = options({{"UserFrameType", 3}, {"SliceQP", 28}, {"AttachDPB", 1}}, {});
+    assert(o.key && o.qp == 28 && o.reportPictures);
+    code(o);
+    assert((reported(report) == Pictures{{0, 1}}));
+    o = options({{"UserFrameType", 1}}, {0});
+    assert(!o.key);
+    code(o);
+    assert((reported(report) == Pictures{{1, 1}, {0, 1}}));
+
+    // A picture that is no reference, or of the upper layer, leaves the one before it usable.
+    code(options({{"UserFrameType", 1}, {"RequestNonReferenceFrame", 1}, {"TemporalID", 1}}, {1}));
+    assert((reported(report) == Pictures{{2, 0}, {1, 1}, {0, 1}}));
+    session::EncFrame f;
+    assert(!pictures.code(options({{"UserFrameType", 1}}, {2}), 2, f, report));
+    code(options({{"UserFrameType", 1}, {"TemporalID", 1}}, {1}));
+    assert((reported(report) == Pictures{{3, 1}, {1, 1}, {0, 1}}));
+    assert(!pictures.code(options({{"UserFrameType", 1}}, {3}), 2, f, report));
+    code(options({{"UserFrameType", 3}}, {}));
+    assert((reported(report) == Pictures{{4, 1}}));
+
+    // Long-term pictures: marked, predicted from after the last picture was lost, replaced by number.
+    const std::pair<const char *, int64_t> p{"UserFrameType", 1}, longTerm{"MarkCurrentFrameAsLTR", 1};
+    assert(code(options({p, longTerm}, {4})).markLtr == 0);
+    assert((reported(report) == Pictures{{5, 2}, {4, 1}}));
+    assert(code(options({p, longTerm}, {5})).markLtr == 1);
+    assert((reported(report) == Pictures{{6, 2}, {5, 2}, {4, 1}}));
+    f = code(options({p}, {5}));
+    assert(f.useLtr == 1 && f.markLtr == -1);
+    assert((reported(report) == Pictures{{7, 1}, {6, 2}, {5, 2}, {4, 1}}));
+    f = code(options({p, longTerm, {"FrameNumForLTRToReplace", 5}}, {7}));
+    assert(!f.useLtr && f.markLtr == 0);
+    assert((reported(report) == Pictures{{8, 2}, {6, 2}, {7, 1}, {4, 1}}));
+
+    // More of them than slots: each stays listed until it is replaced, the newest two are held.
+    assert(code(options({p, longTerm}, {8})).markLtr == 1);
+    assert((reported(report) == Pictures{{9, 2}, {8, 2}, {6, 2}, {7, 1}, {4, 1}}));
+    code(options({p}, {9}));
+    assert(!pictures.code(options({p}, {6}), 2, f, report));
+    assert(code(options({p}, {8})).useLtr == 1 && code(options({p}, {9})).useLtr == 2);
+
+    // A long-term key frame, and a session without long-term slots.
+    assert(code(options({{"UserFrameType", 3}, longTerm}, {})).markLtr == 0);
+    assert((reported(report) == Pictures{{13, 2}}));
+    code(options({p}, {13}));
+    assert(code(options({p}, {13})).useLtr == 1);
+    assert(pictures.code(options({{"UserFrameType", 3}, longTerm}, {}), 0, f, report) && f.markLtr == -1);
+    assert((reported(report) == Pictures{{16, 2}}));
+
+    // The list never outgrows a picture buffer, and drops the oldest short-term picture first.
+    for (int i = 0; i < 20; ++i) code(options({p}, {}));
+    const Pictures full = reported(report);
+    assert(full.size() == 16 && full[0] == (std::pair<int64_t, int64_t>{36, 1}) && full[1] == (std::pair<int64_t, int64_t>{16, 2}) && full.back().first == 22);
+
+    // A key frame empties the buffer.
+    code(options({{"UserFrameType", 3}}, {}));
+    assert((reported(report) == Pictures{{37, 1}}));
+  }
+  {
+    // HEVC: the list is what the reference picture set of the frame names, however old, and nothing else.
+    ReferencePictures pictures;
+    PictureReport report;
+    session::EncFrame f;
+    auto code = [&](int64_t order, std::initializer_list<int64_t> refs, const PictureSet &held, int64_t layer = 0) {
+      const FrameOptions o = options({{"UserFrameType", order ? 1 : 3}, {"POCLsb", order}, {"TemporalID", layer}}, refs, held);
+      assert(o.hasSet == (order != 0));
+      return pictures.code(o, 2, f, report);
+    };
+    assert(code(0, {}, {-1, {}}));
+    for (int i = 1; i <= 5; ++i) assert(code(i, {i - 1}, {i - 1, {}}));
+    assert((reported(report) == Pictures{{5, 1}, {4, 1}, {3, 1}, {2, 1}, {1, 1}, {0, 1}}));
+    for (int i = 6; i <= 40; ++i) assert(code(i, {i - 1}, {-1, {1, 2, 3, 4, i}}));
+    assert((reported(report) == Pictures{{40, 1}, {39, 1}, {38, 1}, {37, 1}, {36, 1}, {0, 1}}));
+    assert(!code(41, {0}, {-1, {1, 41}})); // listed for the rate control, but not held to predict from
+    assert(code(41, {40}, {1, {}}));
+    assert((reported(report) == Pictures{{41, 1}, {40, 1}, {39, 1}}));
+
+    // Two layers, output order from the key frame on: the lower layer keeps its last 8 pictures, the upper none.
+    assert(code(0, {}, {-1, {}}));
+    for (int i = 1; i <= 18; ++i) {
+      PictureSet held{-1, {}};
+      for (int back = i & 1 ? 1 : 2; back <= i && held.back.size() < 8; back += 2) held.back.push_back(back);
+      assert(code(i, {42 + i - (i & 1 ? 1 : 2)}, held, i & 1));
+      if (i == 16) assert((reported(report) == Pictures{{58, 1}, {56, 1}, {54, 1}, {52, 1}, {50, 1}, {48, 1}, {46, 1}, {44, 1}, {42, 1}}));
+    }
+    assert(report.count == 9 && report.picture[8].number == 44);
+
+    assert(!options({}, {}, {16, {}}).hasSet);
+    assert(!options({}, {}, {-1, {}}).hasSet);
+  }
 
   // Reject malformed Annex-B (forbidden bit set, truncated, no start code, zero capacity).
   const uint8_t badForbidden[] = {0, 0, 0, 1, 0xe5, 0x00};
@@ -450,6 +616,11 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(EncSettings::autoHevcLevel(1920, 1080, 30) == sm8750video::hevc::level(120));
     assert(EncSettings::autoHevcLevel(1920, 1080, 60) == sm8750video::hevc::level(123));
     assert(EncSettings::autoHevcLevel(3840, 2160, 30) == sm8750video::hevc::level(150));
+    assert(EncSettings::autoHevcLevel(3840, 2160, 120) == sm8750video::hevc::level(156));
+    assert(EncSettings::autoHevcLevel(4480, 2520, 30) == sm8750video::hevc::level(180));
+    assert(EncSettings::autoHevcLevel(7680, 4320, 30) == sm8750video::hevc::level(180));
+    assert(EncSettings::autoHevcLevel(7680, 4320, 60) == sm8750video::hevc::level(183));
+    assert(EncSettings::autoHevcLevel(8192, 256, 30) == sm8750video::hevc::level(150)); // 8192 > sqrt(8 * 2228224)
 
     auto setStr = [&](const char *k, const char *val) {
       Plist p; uint8_t b[256]; const uint32_t n = p.write(p.string(val), b, sizeof b);
@@ -459,17 +630,23 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(setStr("H264EntropyMode", "CABAC") == -12900);
     assert(setStr("ProfileLevel", "HEVC_Main12_AutoLevel") == -12902);
     assert(setStr("ProfileLevel", "HEVC_Main444_AutoLevel") == -12902);
-    assert(setStr("ProfileLevel", "HEVC_Main_1_0") == -12902);
-    assert(setStr("ProfileLevel", "HEVC_Main10_6_2") == -12902);
+    assert(setStr("ProfileLevel", "HEVC_Main_7_0") == -12902);
+    assert(setStr("ProfileLevel", "HEVC_Main_1_0") == 0 && st.toHfiParams().level == sm8750video::hevc::level(30));
+    assert(setStr("ProfileLevel", "HEVC_Main10_6_2") == 0 && st.toHfiParams().level == sm8750video::hevc::level(186));
     assert(setStr("ProfileLevel", "HEVC_Main10_5_1") == 0);
     assert(st.bitDepth == 10 && st.toHfiParams().profile == 2 && st.toHfiParams().bitDepth == 10 &&
            st.toHfiParams().level == sm8750video::hevc::level(153));
     assert(setStr("ProfileLevel", "HEVC_Main_4_1") == 0);
     assert(st.bitDepth == 8 && st.toHfiParams().profile == 0 && st.toHfiParams().level == sm8750video::hevc::level(123));
+    st.width = 7680; st.height = 4320;
+    assert(setStr("ProfileLevel", "HEVC_Main10_AutoLevel") == -12902 && st.bitDepth == 8);
+    assert(setStr("ProfileLevel", "HEVC_Main_AutoLevel") == 0);
     // Verify H.264 autoLevel (up to 6.0 for 4K120) and exact macOS SDK ProfileLevel acceptance/rejection.
     {
       assert(EncSettings::autoLevel(3840, 2160, 60) == 16);
       assert(EncSettings::autoLevel(3840, 2160, 120) == 17);
+      assert(EncSettings::autoLevel(7680, 4320, 30) == 17);
+      assert(EncSettings::autoLevel(4096, 128, 30) == 11); // 256 macroblocks > sqrt(8 * 3600)
       EncSettings avcSt; avcSt.width = 1920; avcSt.height = 1080; avcSt.fps = 30;
       auto setAvc = [&](const char *val) {
         Plist p; uint8_t b[256]; const uint32_t n = p.write(p.string(val), b, sizeof b);

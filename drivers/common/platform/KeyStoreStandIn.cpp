@@ -2637,7 +2637,12 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         const uint64_t oldLen = args->scalarInput[4], newLen = args->scalarInput[6];
         if (!oldLen || !newLen || oldLen > kMaxSecretBytes || newLen > kMaxSecretBytes)
             return kIOReturnBadArgument;
-        uint8_t oldSecret[kMaxSecretBytes], newSecret[kMaxSecretBytes];
+        // Not on the stack: readShadowHash goes down into the file system.
+        const size_t secretBytes = static_cast<size_t>(oldLen + newLen);
+        uint8_t *oldSecret = static_cast<uint8_t *>(IOMallocData(secretBytes));
+        if (!oldSecret)
+            return kIOReturnNoMemory;
+        uint8_t *newSecret = oldSecret + oldLen;
         IOReturn rc = kIOReturnBadArgument;
         if (copyin(static_cast<user_addr_t>(args->scalarInput[3]), oldSecret, static_cast<size_t>(oldLen)) == 0 &&
             copyin(static_cast<user_addr_t>(args->scalarInput[5]), newSecret, static_cast<size_t>(newLen)) == 0) {
@@ -2653,8 +2658,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
                 IOLog("AppleKeyStore: device keybag password change for uid %u refused: %s\n", uid,
                       found ? "neither password matches" : "no usable password record");
         }
-        wipe(oldSecret, sizeof(oldSecret));
-        wipe(newSecret, sizeof(newSecret));
+        wipe(oldSecret, secretBytes);
+        IOFreeData(oldSecret, secretBytes);
         if (rc == kIOReturnSuccess)
             args->scalarOutput[0] = 0;
         return rc;

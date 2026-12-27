@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "A830Hfi.h"
 #include "Adreno830Status.h"
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #endif
@@ -613,7 +613,7 @@ IOReturn A830Hfi::drainDebug()
 
 /* ---- kernel services ------------------------------------------------------------------------------------------------ */
 
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 namespace {
 IOLock *hfiLock;
 void kernelSleep(void *,uint32_t microseconds) {IODelay(microseconds);}   /* blocks above the platform spin threshold */

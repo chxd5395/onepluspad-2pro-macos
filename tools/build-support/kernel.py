@@ -280,6 +280,7 @@ def compile_platform_object(name, source, obj_name='native-obj'):
         index += 1
     command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
                 '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+                '-Wframe-larger-than=2048',   # as in drivers.py
                 '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers']
     env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers')
     result = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True, env=env)

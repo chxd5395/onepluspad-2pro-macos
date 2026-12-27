@@ -2,7 +2,7 @@
 #include "A830Dcvs.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
-#if !defined(ADRENO830_HOST_TEST)
+#if !defined(GPU_HOST_TEST)
 #include "FrameTrace.h"   /* erhai: the frame timeline ring (Sm8750Gpu.cpp), off by default */
 extern "C" ErhaiTraceRing erhai_trace_gpu;
 #endif
@@ -252,7 +252,7 @@ void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t peri
     if(since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE))return;   /* worked on at two clocks */
     const uint32_t ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
     governor_.frame(ran,khz(ceiling()),since,done,due,period);
-#if !defined(ADRENO830_HOST_TEST)
+#if !defined(GPU_HOST_TEST)
     if(done>since && due>since)
         erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFrame,ran/1000,uint32_t((done-since)/1000),uint32_t((due-since)/1000));
 #endif
@@ -515,7 +515,7 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
         bw=abQuantize(uint32_t(uint64_t(ddr)*A830_DDR_CHANNELS*busyPermille/1000),table_.ddrKbps[table_.ddrLevels-1])|bus;
     }
     power_->lock();
-    IOReturn result=A830ReturnNotResponding;
+    IOReturn result=kIOReturnNotResponding;
     /* Under the mutex no power transition runs; only an Active GMU takes a vote (asleep: target recorded above). */
     const bool active=power_->phase()==A830PowerActive;
     if(active)result=ops_.perfVote(ops_.context,level,bw);
@@ -526,9 +526,9 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
         ++stats_.voteFailures;
         adreno830_status_add32(&adreno830_status.vote_failures,1);
         /* The GPU stays at the level the GMU acknowledged last (Linux a6xx_gmu_set_freq: dev_err, gmu->freq unchanged). No answer
-         * at all (no ACK, a GMU fault: A830ReturnNotResponding from the perfVote op) is a GMU failure: the recovery's. An error
+         * at all (no ACK, a GMU fault: kIOReturnNotResponding from the perfVote op) is a GMU failure: the recovery's. An error
          * answer is logged by the op; the next window's decision votes again. */
-        if(result==A830ReturnNotResponding && recovery_) {
+        if(result==kIOReturnNotResponding && recovery_) {
             ++stats_.voteTimeouts;
             recovery_->report(A830FaultHfi,uint32_t(result));
             return;
@@ -541,7 +541,7 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     bus_=bus;
     __atomic_store_n(&level_,level,__ATOMIC_RELEASE);
     __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
-#if !defined(ADRENO830_HOST_TEST)
+#if !defined(GPU_HOST_TEST)
     erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
 #endif
     ++stats_.votes;
@@ -607,7 +607,7 @@ void A830Dcvs::periodic(uint64_t now)
     if(thermal_.ever_valid)adreno830_status_temperature(stats_.tempDeci);   /* " <t>C" at the end of the RUN row */
     adreno830_status_dcvs(khz(level_)/1000,stats_.busyPermille,level_,bus_,khz(floor_)/1000,khz(ceiling())/1000,1,table_.count,
                           residency);
-#if !defined(ADRENO830_HOST_TEST)
+#if !defined(GPU_HOST_TEST)
     erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level_)/1000,stats_.busyPermille,uint32_t(level_)|uint32_t(bus_)<<8);
 #endif
 }

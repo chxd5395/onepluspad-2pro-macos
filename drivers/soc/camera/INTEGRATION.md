@@ -22,7 +22,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 该命令只生成主机上的镜像与安装文件。相机相关流程如下，`output` 指 `--output` 指定的仓库外目录：
 
 1. `tools/build:extra_drivers()` 直接使用仓内公共头、SPMI/CmdDb 头与 `drivers/common/kext/NativeKextGlue.cpp`。
-2. `tools/build-support/drivers.py:extra_driver('camera')` 从板级 TOML 生成 `ErhaiCameraBoard.h`，调用 `build-kext.py`，输出至 `output/native-kexts/Sm8750Camera/` 并发布描述文件。
+2. `tools/build-support/drivers.py:extra_driver('camera')` 从板级 TOML 生成 `ErhaiCameraBoard.h`，用 `compile_driver` 编译 kext，输出至 `output/native-kexts/Sm8750Camera/` 并发布描述文件。
 3. `tools/build-support/collection.py` 已将 `Sm8750Camera` 纳入 `MODULES`；bundle 为 `org.erhai.driver.Sm8750Camera`，依赖 `ARMPlatformStandIn` 和 `Sm8750Gpu`，沿用集合读回的依赖校验。
 4. `tools/build-support/utilities.py` 调用 `userland/camera/build.py` 与 `userland/camera-extension/build.py`，编译、签名 App、CLI 与 `ErhaiCameraExtension.systemextension`，生成 `output/utilities/install/` 与 `output/utilities/install.tar`。
 5. `tools/build-support/desktop.py` 自动将安装清单纳入只读项目映像，并通过 `utilities.py:trust()` 把最终签名程序的 CDHash 合入桌面 TrustCache。
@@ -31,7 +31,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 
 ## 驱动运行方式
 
-编译使用当前 XNU C++ 配方、arm64e、`-Wframe-larger-than=6144 -Werror -fstack-usage`；公共锁头来自 `drivers/common/smmu/Sm8750SmmuLock.h`，共享锁与 multimedia vote 数组沿用已有提供者。
+编译使用当前 XNU C++ 配方、arm64e、与其他 kext 相同的警告选项（`-Werror`）；公共锁头来自 `drivers/common/smmu/Sm8750SmmuLock.h`，共享锁与 multimedia vote 数组沿用已有提供者。
 
 DMA 使用受管、物理连续的内存，每页检查 `pmap_valid_address`；启动时可预留内存，但不触碰相机 MMIO。当前实现不直接映射 board.toml 的 `camera`/`camera-2` 保留区，不需要新增保留内存条目。ISP 在用户态执行，内核不使用浮点。
 

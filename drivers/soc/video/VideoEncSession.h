@@ -25,7 +25,7 @@ constexpr uint32_t kCmdBuffer = 0x01000009u;
 constexpr uint32_t kPropDebugConfig = 0x0300000au;
 constexpr uint32_t kPropDebugLogLevel = 0x0300000bu;
 constexpr uint32_t kDebugConfigDefault = 0u;
-constexpr uint32_t kDebugLogErrFatalHigh = 0x0000000bu; // ERROR | FATAL | HIGH
+constexpr uint32_t kDebugLogFatalErrHigh = 0x0000001cu; // FATAL 0x10 | ERROR 0x8 | HIGH 0x4; MEDIUM is 0x2, LOW 0x1
 
 // HFI Gen2 property IDs (Linux iris_hfi_gen2_defines.h).
 constexpr uint32_t kPropCodec = 0x03000100u;
@@ -44,8 +44,14 @@ constexpr uint32_t kPropCabacSession = 0x03000121u;
 constexpr uint32_t kPropBufHostMaxCount = 0x03000123u;
 constexpr uint32_t kPropRateControl = 0x0300012au;
 constexpr uint32_t kPropTimeDeltaRc = 0x0300012bu;
+constexpr uint32_t kPropQpPacked = 0x0300012eu;
 constexpr uint32_t kPropMinQpPacked = 0x0300012fu;
 constexpr uint32_t kPropMaxQpPacked = 0x03000130u;
+constexpr uint32_t kPropLtrCount = 0x03000134u;
+constexpr uint32_t kPropLtrMark = 0x03000135u;
+constexpr uint32_t kPropLtrUse = 0x03000136u;
+constexpr uint32_t kPropLayerEncodingType = 0x03000138u;
+constexpr uint32_t kPropLayerCount = 0x03000139u;
 constexpr uint32_t kPropTotalBitrate = 0x0300013bu;
 constexpr uint32_t kPropRequestSyncFrame = 0x03000145u;
 constexpr uint32_t kPropMaxGopFrames = 0x03000146u;
@@ -72,6 +78,7 @@ constexpr uint32_t kColorFmtNv12 = 1;
 constexpr uint32_t kColorFmtP010 = 3;
 constexpr uint32_t kSeqHeaderPrefixWithSyncFrame = 4;
 constexpr uint32_t kSyncFrameWithPrefixSeqHdr = 2;
+constexpr uint32_t kHierPSlidingWindow = 1;
 constexpr uint32_t kBufFlagHostHold = 0x200u;
 constexpr uint32_t kPortNone = 0, kPortBitstream = 1, kPortRaw = 2;
 
@@ -105,6 +112,20 @@ struct EncParams {
   bool hevc = false;
   bool stage1 = false;
   bool qpValid = false;
+  uint32_t ltrCount = 0;       // long-term reference pictures the client may mark
+  uint32_t layers = 0;         // temporal layers, 0 = none
+};
+
+// What one input frame changes. The firmware applies a property on the RAW port to the next input buffer.
+struct EncFrame {
+  bool key = false;
+  uint32_t bitrate = 0;
+  int32_t gop = -1;
+  uint32_t colorInfo = 0;
+  uint32_t qp = 0;             // with rate control off; 10-bit counts from -12
+  int32_t markLtr = -1;        // long-term slot this picture goes into
+  uint32_t useLtr = 0;         // mask of the long-term slots to predict from
+  uint32_t layers = 0;
 };
 
 struct EncOutput {
@@ -135,6 +156,12 @@ public:
   EncStats stats;
   uint32_t sessionId = 0;
   bool cleanup = false;
+  bool coreFatal = false;
+  bool recoverCleanup = false;
+  int cleanupError = 0;
+  uint32_t stopPending = 0;
+  bool rawStartSent = false, bsStartSent = false;
+  bool closeSent = false;
   uint64_t deadline = UINT64_MAX;
   uint32_t pendingOutputs = 0;
 
@@ -156,6 +183,18 @@ public:
   static int routed(void *self, const uint32_t *b, uint32_t bytes)
   {
     return static_cast<EncSession *>(self)->handleMessage(b, bytes);
+  }
+
+  // The firmware refused this session's stream and the core still answers: STOP and CLOSE are enough.
+  bool sessionRecoverable() const
+  {
+    return !coreFatal && !o.watchdogSeen && !o.rep.fsr && !o.router.fatal;
+  }
+
+  int fatalFail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0)
+  {
+    coreFatal = true;
+    return fail(code, type, flags, port);
   }
 
   void dumpFwDiag()
@@ -194,21 +233,25 @@ public:
 
   int txDebugConfig()
   {
-    if (o.ids.header == 0xffffffffu || o.ids.packet >= 0xfffffffeu) return fail(kErrHfi);
-    // Match SM8750 Iris VPU 3.5 session-open debug enable (ERROR | FATAL | HIGH on Q2).
+    if (o.ids.header == 0xffffffffu || o.ids.packet >= 0xfffffffeu) return fatalFail(kErrHfi);
+    // Match SM8750 Iris VPU 3.5 session-open debug enable (FATAL | ERROR | HIGH on Q2).
     const uint32_t cfg = enc_hfi::kDebugConfigDefault;
-    const uint32_t lvl = enc_hfi::kDebugLogErrFatalHigh;
+    const uint32_t lvl = enc_hfi::kDebugLogFatalErrHigh;
     hfi::begin(o.tx, 0, o.ids);
     hfi::add(o.tx, enc_hfi::kPropDebugConfig, 0, enc_hfi::kPayloadU32Enum, &cfg, 1, o.ids, enc_hfi::kPortNone);
     hfi::add(o.tx, enc_hfi::kPropDebugLogLevel, 0, enc_hfi::kPayloadU32Enum, &lvl, 1, o.ids, enc_hfi::kPortNone);
     if (hfi::write(o.mem, hfi::kCmdq, o.tx, o.tx[0], [&] { o.hw.barrier(); }))
-      return fail(kErrHfi);
+      return fatalFail(kErrHfi);
     o.ring();
     return kOk;
   }
 
   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0)
   {
+    if (code == kErrSysError || code == kErrWatchdog || code == kErrFault || code == kErrHfiTimeout)
+      coreFatal = true;
+    if (cleanup && !cleanupError)
+      cleanupError = code;
     if (!stats.error) {
       stats.error = code;
       stats.errorType = type;
@@ -225,11 +268,11 @@ public:
             const uint32_t *data = nullptr, unsigned words = 0, bool systemOpen = false)
   {
     if (words > hfi::kBufferWords - 16 || o.ids.header == 0xffffffffu || o.ids.packet == 0xffffffffu)
-      return fail(kErrHfi);
+      return fatalFail(kErrHfi);
     hfi::begin(o.tx, systemOpen ? 0 : sessionId, o.ids);
     hfi::add(o.tx, type, flags, payloadInfo, data, words, o.ids, port);
     if (hfi::write(o.mem, hfi::kCmdq, o.tx, o.tx[0], [&] { o.hw.barrier(); }))
-      return fail(kErrHfi);
+      return fatalFail(kErrHfi);
     o.ring();
     return kOk;
   }
@@ -280,7 +323,7 @@ public:
   int start(uint32_t sid, const EncParams &p)
   {
     if (!sid || !geom.configure(p.width, p.height, p.stage1,
-                                p.rateControl == 2 || p.rateControl == 3, p.hevc, p.bitDepth))
+                                p.rateControl == 2 || p.rateControl == 3, p.hevc, p.bitDepth, p.ltrCount))
       return fail(kErrHfi);
     if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
     sessionId = sid;
@@ -332,6 +375,16 @@ public:
     if (int rc = prop1(enc_hfi::kPropSeqHeaderMode, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum,
                        enc_hfi::kSeqHeaderPrefixWithSyncFrame)) return rc;
     if (int rc = prop1(enc_hfi::kPropRateControl, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.rateControl)) return rc;
+    if (p.rateControl == 3) {
+      if (int rc = prop1(enc_hfi::kPropQpPacked, enc_hfi::kPortBitstream, enc_hfi::kPayload32Packed, packedQp(kDefaultQp))) return rc;
+    }
+    if (p.ltrCount) {
+      if (int rc = prop1(enc_hfi::kPropLtrCount, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.ltrCount)) return rc;
+    }
+    if (p.layers) {
+      if (int rc = prop1(enc_hfi::kPropLayerEncodingType, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, enc_hfi::kHierPSlidingWindow)) return rc;
+      if (int rc = prop1(enc_hfi::kPropLayerCount, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.layers)) return rc;
+    }
     if (int rc = prop1(enc_hfi::kPropTimeDeltaRc, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, 0)) return rc;
     if (int rc = prop1(enc_hfi::kPropTotalBitrate, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.bitrate)) return rc;
     if (p.rateControl == 1 || p.peakBitrate >= p.bitrate) {
@@ -371,7 +424,9 @@ public:
 
     // Start both ports (no PSC / SETTINGS_CHANGE phase for encoders; matches VideoSession.h:813).
     if (int rc = txPkt(enc_hfi::kCmdStart, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortRaw, enc_hfi::kPayloadNone)) return rc;
+    rawStartSent = true;
     if (int rc = txPkt(enc_hfi::kCmdStart, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortBitstream, enc_hfi::kPayloadNone)) return rc;
+    bsStartSent = true;
     const uint64_t end = o.hw.nowUs() + enc_hfi::kCmdWaitMs * 1000ull;
     for (;;) {
       if (int rc = pump()) return rc;
@@ -400,7 +455,7 @@ public:
   {
     if (stats.error) return stats.error;
     if (!stats.started) return kErrHfi;
-    for (unsigned i = 0; i < geom.inputSlots; ++i) {
+    for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i) {
       if (inputBusy[i]) continue;
       const Buffer *b = layout.find(Raw, i);
       if (!b) return fail(kErrHfi);
@@ -415,51 +470,67 @@ public:
 
   void abortInput(uint32_t index)
   {
-    if (index < geom.inputSlots) inputBusy[index] = false;
+    if (index < EncGeometry::kInputSlots) inputBusy[index] = false;
   }
 
   bool anyInputBusy() const
   {
-    for (unsigned i = 0; i < geom.inputSlots; ++i)
+    for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i)
       if (inputBusy[i]) return true;
     return false;
   }
 
   uint64_t deadlineUs() const { return cleanup ? UINT64_MAX : deadline; }
 
-  int submitInput(uint32_t index, uint64_t token, bool forceKeyFrame = false,
-                  uint32_t dynamicBitrate = 0, int32_t dynamicGop = -1, uint32_t dynamicColorInfo = 0)
+  static constexpr uint32_t kDefaultQp = 20; // Linux iris_platform_common.h DEFAULT_QP
+  // One quantiser for I, P and B pictures, all three enabled (Linux iris_ctrls.c iris_set_frame_qp).
+  static uint32_t packedQp(uint32_t qp) { return qp | qp << 8 | qp << 16 | 7u << 24; }
+
+  int submitInput(uint32_t index, uint64_t token, const EncFrame &frame = {})
   {
     if (stats.error) return stats.error;
-    if (!stats.started || index >= geom.inputSlots || !inputBusy[index]) return fail(kErrHfi);
+    if (!stats.started || index >= EncGeometry::kInputSlots || !inputBusy[index]) return fail(kErrHfi);
     const Buffer *b = layout.find(Raw, index);
     if (!b || geom.raw > b->capacity) return fail(kErrHfi);
 
     // Coherent WB-RWA / SH_IS SMMU arena: barrier orders CPU RAW writes before HFI doorbell (VideoSession.h).
     o.hw.barrier();
-    if (dynamicBitrate && dynamicBitrate != params.bitrate) {
-      if (int rc = prop1(enc_hfi::kPropTotalBitrate, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, dynamicBitrate))
+    if (frame.bitrate && frame.bitrate != params.bitrate && params.rateControl != 3) {
+      if (int rc = prop1(enc_hfi::kPropTotalBitrate, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, frame.bitrate))
         return rc;
       if (params.rateControl == 1) {
-        if (int rc = prop1(enc_hfi::kPropTotalPeakBitrate, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, dynamicBitrate))
+        if (int rc = prop1(enc_hfi::kPropTotalPeakBitrate, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, frame.bitrate))
           return rc;
       }
-      params.bitrate = dynamicBitrate;
+      params.bitrate = frame.bitrate;
     }
-    if (dynamicGop >= 0 && uint32_t(dynamicGop) != params.gopFrames) {
-      if (int rc = prop1(enc_hfi::kPropMaxGopFrames, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, uint32_t(dynamicGop)))
+    if (frame.gop >= 0 && uint32_t(frame.gop) != params.gopFrames) {
+      if (int rc = prop1(enc_hfi::kPropMaxGopFrames, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, uint32_t(frame.gop)))
         return rc;
-      params.gopFrames = uint32_t(dynamicGop);
+      params.gopFrames = uint32_t(frame.gop);
     }
-    if (dynamicColorInfo && dynamicColorInfo != params.colorInfo) {
-      if (int rc = prop1(enc_hfi::kPropSignalColorInfo, enc_hfi::kPortRaw, enc_hfi::kPayload32Packed, dynamicColorInfo))
+    if (frame.colorInfo && frame.colorInfo != params.colorInfo) {
+      if (int rc = prop1(enc_hfi::kPropSignalColorInfo, enc_hfi::kPortRaw, enc_hfi::kPayload32Packed, frame.colorInfo))
         return rc;
-      params.colorInfo = dynamicColorInfo;
+      params.colorInfo = frame.colorInfo;
     }
-    if (forceKeyFrame) {
+    if (frame.key) {
       if (int rc = prop1(enc_hfi::kPropRequestSyncFrame, enc_hfi::kPortRaw, enc_hfi::kPayloadU32Enum,
                          enc_hfi::kSyncFrameWithPrefixSeqHdr))
         return rc;
+    }
+    if (frame.qp && params.rateControl == 3) {
+      if (int rc = prop1(enc_hfi::kPropQpPacked, enc_hfi::kPortRaw, enc_hfi::kPayload32Packed, packedQp(frame.qp))) return rc;
+    }
+    if (frame.layers && frame.layers != params.layers) {
+      if (int rc = prop1(enc_hfi::kPropLayerCount, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, frame.layers)) return rc;
+      params.layers = frame.layers;
+    }
+    if (frame.markLtr >= 0) {
+      if (int rc = prop1(enc_hfi::kPropLtrMark, enc_hfi::kPortRaw, enc_hfi::kPayloadU32, uint32_t(frame.markLtr))) return rc;
+    }
+    if (frame.useLtr) {
+      if (int rc = prop1(enc_hfi::kPropLtrUse, enc_hfi::kPortRaw, enc_hfi::kPayloadU32, frame.useLtr)) return rc;
     }
     inputToken[index] = token;
     if (int rc = queueBuf(*b, enc_hfi::kBufFlagHostHold, 0, geom.raw, token)) return rc;
@@ -473,82 +544,112 @@ public:
   {
     if (bytes < kHfiHeaderBytes + kHfiPacketBytes || bytes > kHfiCorePacketBytes ||
         (bytes & 3) || msg[0] != bytes)
-      return fail(kErrHfi);
+      return fatalFail(kErrHfi);
     const uint32_t sid = msg[1], count = msg[7];
-    if (!count || count > (bytes - kHfiHeaderBytes) / kHfiPacketBytes) return fail(kErrHfi);
+    if (!count || count > (bytes - kHfiHeaderBytes) / kHfiPacketBytes) return fatalFail(kErrHfi);
     uint32_t at = kHfiHeaderBytes;
     for (uint32_t i = 0; i < count; ++i) {
-      if (at > bytes || bytes - at < kHfiPacketBytes) return fail(kErrHfi);
+      if (at > bytes || bytes - at < kHfiPacketBytes) return fatalFail(kErrHfi);
       const uint32_t sz = msg[at / 4];
-      if (sz < kHfiPacketBytes || (sz & 3) || sz > bytes - at) return fail(kErrHfi);
+      if (sz < kHfiPacketBytes || (sz & 3) || sz > bytes - at) return fatalFail(kErrHfi);
       at += sz;
     }
-    if (at != bytes) return fail(kErrHfi);
+    if (at != bytes) return fatalFail(kErrHfi);
     at = kHfiHeaderBytes;
     for (uint32_t i = 0; i < count; ++i) {
       const uint32_t *p = msg + at / 4;
       const uint32_t sz = p[0], type = p[1], flags = p[2], port = p[4];
       if ((flags & kHfiFwSystemError) || (type > kHfiSysErrorBegin && type < kHfiSysErrorEnd)) {
         o.router.fatal = kErrSysError;
-        return fail(kErrHfi, type, flags, port);
+        return fail(kErrSysError, type, flags, port);
       }
-      if (sid && sid == sessionId) {
-        if (type == enc_hfi::kCmdStart) {
-          if (!(flags & enc_hfi::kFwSuccess) || (flags & enc_hfi::kFwError))
-            return fail(kErrHfi, type, flags, port);
-          if (port == enc_hfi::kPortRaw) stats.startRawAck = true;
-          else if (port == enc_hfi::kPortBitstream) stats.startBsAck = true;
-        } else if (type == enc_hfi::kCmdStop) {
-          if (flags & enc_hfi::kFwSuccess) {
-            if (port == enc_hfi::kPortRaw) stats.stopRawAck = true;
-            else if (port == enc_hfi::kPortBitstream) stats.stopBsAck = true;
-          } else if (cleanup && stats.rawQueued == 0) {
-            // An idle 0-frame encoder session may decline STOP on a port that never saw input;
-            // still proceed to HFI_CMD_CLOSE so a healthy VPU is not quarantined.
-            o.hw.note("V11 enc idle STOP port %u flags %08x tolerated (rawQueued=0)", port, flags);
-            if (port == enc_hfi::kPortRaw) stats.stopRawAck = true;
-            else if (port == enc_hfi::kPortBitstream) stats.stopBsAck = true;
+      at += sz;
+    }
+    at = kHfiHeaderBytes;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t *p = msg + at / 4;
+      const uint32_t sz = p[0], type = p[1], flags = p[2], port = p[4];
+      if (!sid) {
+        if (flags & enc_hfi::kFwError) return fatalFail(kErrHfi, type, flags, port);
+        at += sz;
+        continue;
+      }
+      if (sid != sessionId || stats.closeAck) return fatalFail(kErrHfi, type, flags, port);
+      if (type == enc_hfi::kCmdStart) {
+        if (!(flags & enc_hfi::kFwSuccess) || (flags & enc_hfi::kFwError)) {
+          if (recoverCleanup) {
+            o.hw.note("V11 enc recovery trailing START error port %u flags %08x ignored", port, flags);
           } else {
             return fail(kErrHfi, type, flags, port);
           }
-        } else if (type == enc_hfi::kCmdClose) {
-          if (!(flags & enc_hfi::kFwSuccess)) return fail(kErrHfi, type, flags, port);
-          stats.closeAck = true;
-        } else if ((flags & enc_hfi::kFwError) || (type > enc_hfi::kSessionErrorBegin && type < enc_hfi::kSessionErrorEnd)) {
-          if (cleanup && stats.rawQueued == 0) {
-            o.hw.note("V11 enc idle teardown session-error type %08x flags %08x port %u ignored", type, flags, port);
-          } else {
-            return fail(kErrHfi, type, flags, port);
-          }
-        } else if (type == enc_hfi::kCmdBuffer && sz >= kHfiPacketBytes + 64) {
-          const uint32_t *w = p + 8;
-          const uint32_t btype = w[0], idx = w[1], off = w[6], dlen = w[7], bflags = w[10];
-          const uint64_t ts = uint64_t(w[8]) | (uint64_t(w[9]) << 32);
-          if (btype == Raw && port == enc_hfi::kPortRaw) {
-            if (idx >= geom.inputSlots || !inputBusy[idx]) return fail(kErrHfi, type, flags, port);
-            inputBusy[idx] = false;
-            ++stats.rawDone;
-            deadline = (pendingOutputs || anyInputBusy()) ? (o.hw.nowUs() + enc_hfi::kProgressTimeoutMs * 1000ull) : UINT64_MAX;
-          } else if (btype == Bitstream && port == enc_hfi::kPortBitstream) {
-            if (idx >= EncGeometry::kOutputSlots || !outputQueued[idx]) return fail(kErrHfi, type, flags, port);
-            const Buffer *b = layout.find(Bitstream, idx);
-            if (!b || off > b->capacity || dlen > b->capacity - off) return fail(kErrHfi, type, flags, port);
-            outputQueued[idx] = false;
-            ++stats.bsDone;
-            if (pendingOutputs && dlen > 0) --pendingOutputs;
-            deadline = (pendingOutputs || anyInputBusy()) ? (o.hw.nowUs() + enc_hfi::kProgressTimeoutMs * 1000ull) : UINT64_MAX;
-            if (!cleanup && dlen > 0) {
-              if (outCount >= kOutCap) return fail(kErrHfi, type, flags, port);
-              o.hw.barrier();
-              outputHeld[idx] = true;
-              outputs[(outHead + outCount) % kOutCap] = EncOutput{ts, idx, off, dlen, bflags};
-              ++outCount;
-            } else if (!cleanup) {
-              // Zero-length bitstream return during normal run: recycle slot immediately.
-              if (int rc = queueBuf(*b, enc_hfi::kBufFlagHostHold, 0, 0, 0)) return rc;
-              outputQueued[idx] = true;
-              ++stats.bsQueued;
-            }
+        } else if (port == enc_hfi::kPortRaw) {
+          stats.startRawAck = true;
+        } else if (port == enc_hfi::kPortBitstream) {
+          stats.startBsAck = true;
+        }
+      } else if (type == enc_hfi::kCmdStop) {
+        const bool validPort = port == enc_hfi::kPortRaw || port == enc_hfi::kPortBitstream;
+        if (!validPort || stopPending != port)
+          return fatalFail(kErrHfi, type, flags, port);
+        auto acceptStop = [&] {
+          if (port == enc_hfi::kPortRaw) stats.stopRawAck = true;
+          else stats.stopBsAck = true;
+          stopPending = 0;
+        };
+        if ((flags & enc_hfi::kFwSuccess) && !(flags & enc_hfi::kFwError)) {
+          acceptStop();
+        } else if (recoverCleanup && (flags & enc_hfi::kFwError)) {
+          o.hw.note("V11 enc recovery STOP port %u accepted as session-error-ack", port);
+          acceptStop();
+        } else if (cleanup && stats.rawQueued == 0) {
+          // An idle 0-frame encoder session may decline STOP on a port that never saw input;
+          // still proceed to HFI_CMD_CLOSE so a healthy VPU is not quarantined.
+          o.hw.note("V11 enc idle STOP port %u flags %08x tolerated (rawQueued=0)", port, flags);
+          acceptStop();
+        } else {
+          return fatalFail(kErrHfi, type, flags, port);
+        }
+      } else if (type == enc_hfi::kCmdClose) {
+        if (!closeSent || port != enc_hfi::kPortNone ||
+            !(flags & enc_hfi::kFwSuccess) || (flags & enc_hfi::kFwError))
+          return fatalFail(kErrHfi, type, flags, port);
+        stats.closeAck = true;
+      } else if ((flags & enc_hfi::kFwError) || (type > enc_hfi::kSessionErrorBegin && type < enc_hfi::kSessionErrorEnd)) {
+        if (recoverCleanup) {
+          o.hw.note("V11 enc recovery trailing session-error type %08x flags %08x port %u ignored", type, flags, port);
+        } else if (cleanup && stats.rawQueued == 0) {
+          o.hw.note("V11 enc idle teardown session-error type %08x flags %08x port %u ignored", type, flags, port);
+        } else {
+          return fail(kErrHfi, type, flags, port);
+        }
+      } else if (type == enc_hfi::kCmdBuffer && sz >= kHfiPacketBytes + 64) {
+        const uint32_t *w = p + 8;
+        const uint32_t btype = w[0], idx = w[1], off = w[6], dlen = w[7], bflags = w[10];
+        const uint64_t ts = uint64_t(w[8]) | (uint64_t(w[9]) << 32);
+        if (btype == Raw && port == enc_hfi::kPortRaw) {
+          if (idx >= EncGeometry::kInputSlots || !inputBusy[idx]) return fatalFail(kErrHfi, type, flags, port);
+          inputBusy[idx] = false;
+          ++stats.rawDone;
+          deadline = (pendingOutputs || anyInputBusy()) ? (o.hw.nowUs() + enc_hfi::kProgressTimeoutMs * 1000ull) : UINT64_MAX;
+        } else if (btype == Bitstream && port == enc_hfi::kPortBitstream) {
+          if (idx >= EncGeometry::kOutputSlots || !outputQueued[idx]) return fatalFail(kErrHfi, type, flags, port);
+          const Buffer *b = layout.find(Bitstream, idx);
+          if (!b || off > b->capacity || dlen > b->capacity - off) return fatalFail(kErrHfi, type, flags, port);
+          outputQueued[idx] = false;
+          ++stats.bsDone;
+          if (pendingOutputs && dlen > 0) --pendingOutputs;
+          deadline = (pendingOutputs || anyInputBusy()) ? (o.hw.nowUs() + enc_hfi::kProgressTimeoutMs * 1000ull) : UINT64_MAX;
+          if (!cleanup && dlen > 0) {
+            if (outCount >= kOutCap) return fatalFail(kErrHfi, type, flags, port);
+            o.hw.barrier();
+            outputHeld[idx] = true;
+            outputs[(outHead + outCount) % kOutCap] = EncOutput{ts, idx, off, dlen, bflags};
+            ++outCount;
+          } else if (!cleanup) {
+            // Zero-length bitstream return during normal run: recycle slot immediately.
+            if (int rc = queueBuf(*b, enc_hfi::kBufFlagHostHold, 0, 0, 0)) return rc;
+            outputQueued[idx] = true;
+            ++stats.bsQueued;
           }
         }
       }
@@ -559,7 +660,11 @@ public:
 
   int pump()
   {
-    if (stats.error) return stats.error;
+    if (recoverCleanup) {
+      if (cleanupError) return cleanupError;
+    } else if (stats.error) {
+      return stats.error;
+    }
     o.watchdogSeen |= o.ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
     if (o.watchdogSeen) return fail(kErrWatchdog);
     if (const int fault = o.checkFault()) return fail(fault);
@@ -567,14 +672,14 @@ public:
       uint32_t bytes = 0;
       const int rc = hfi::read(o.mem, hfi::kMsgq, o.rx, sizeof o.rx, &bytes, [&] { o.hw.barrier(); });
       if (rc == 1) break;
-      if (rc < 0) return fail(kErrHfi);
+      if (rc < 0) return fatalFail(kErrHfi);
       if (bytes >= kHfiHeaderBytes && o.rx[1] && o.rx[1] != sessionId) {
         o.router.deliver(o.rx, bytes);
         continue;
       }
       if (const int hrc = handleMessage(o.rx, bytes)) return hrc;
     }
-    if (o.router.fatal) return fail(o.router.fatal);
+    if (o.router.fatal) return fatalFail(o.router.fatal);
     if (!pendingOutputs && !anyInputBusy()) deadline = UINT64_MAX;
     if (!cleanup && deadline != UINT64_MAX && o.hw.nowUs() >= deadline)
       return fail(kErrHfiTimeout);
@@ -604,10 +709,15 @@ public:
   }
 
   // Stop order: STOP(Port 2 RAW input) -> STOP(Port 1 BITSTREAM output) -> CLOSE(Port 0).
-  int shutdown()
+  int shutdown(bool recoverSession = false)
   {
     cleanup = true;
-    if (!stats.opened || stats.error) return stats.error;
+    recoverCleanup = recoverSession;
+    if (recoverCleanup) {
+      if (!sessionRecoverable()) return stats.error ? stats.error : kErrHfi;
+    } else if (!stats.opened || stats.error) {
+      return stats.error;
+    }
     auto waitFlag = [&](const bool &flag) -> int {
       const uint64_t end = o.hw.nowUs() + enc_hfi::kCmdWaitMs * 1000ull;
       while (!flag) {
@@ -620,14 +730,23 @@ public:
       return 0;
     };
     const uint32_t syncFlags = kHfiHostIntr | kHfiHostResponse | kHfiHostNonDiscardable;
-    if (stats.started) {
+    if (rawStartSent) {
+      stopPending = enc_hfi::kPortRaw;
       if (int rc = txPkt(enc_hfi::kCmdStop, syncFlags, enc_hfi::kPortRaw, enc_hfi::kPayloadNone)) return rc;
       if (int rc = waitFlag(stats.stopRawAck)) return rc;
+    }
+    if (bsStartSent) {
+      stopPending = enc_hfi::kPortBitstream;
       if (int rc = txPkt(enc_hfi::kCmdStop, syncFlags, enc_hfi::kPortBitstream, enc_hfi::kPayloadNone)) return rc;
       if (int rc = waitFlag(stats.stopBsAck)) return rc;
     }
-    if (int rc = txPkt(enc_hfi::kCmdClose, syncFlags, enc_hfi::kPortNone, enc_hfi::kPayloadNone)) return rc;
-    return waitFlag(stats.closeAck);
+    if (stats.opened) {
+      closeSent = true;
+      if (int rc = txPkt(enc_hfi::kCmdClose, syncFlags, enc_hfi::kPortNone, enc_hfi::kPayloadNone)) return rc;
+      if (int rc = waitFlag(stats.closeAck)) return rc;
+    }
+    // An error queued behind the CLOSE reply still keeps the arena with the core.
+    return pump();
   }
 };
 

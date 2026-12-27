@@ -15,16 +15,14 @@ constexpr uint32_t Arp = 9;
 
 struct EncGeometry {
   static constexpr uint32_t kMinWidth = 128, kMinHeight = 128;
-  // DCI 4K (4096x2160) encode envelope (Linux iris_platform_sm8750.c / VPU 3.5 256 MiB arena).
-  static constexpr uint32_t kMaxWidth = 4096, kMaxHeight = 2160;
+  // P010 only: 4096x2176 either way round, stock media_codecs_sun_vendor.xml c2.qti.hevc.encoder.hdr. Linux has no P010 encoder.
+  static constexpr uint32_t kMaxSide10 = 4096, kMaxMbpf10 = 4096 * 2176 / 256;
   static constexpr unsigned kPipes = 4, kInputSlots = 4, kOutputSlots = 4;
-  static constexpr unsigned kNumRef = 1, kNumRecon = kNumRef + 1;
   static constexpr uint32_t kArpBytes = 204800; // Linux iris_vpu_buffer.h HFI_BUFFER_ARP_ENC
   static constexpr uint32_t kHdr10LutBytes = 8192; // SM8750 Iris VPU 3.5 HDR10_LUT_TBL_SIZE (2*1024*4) for HEVC Main10
 
   uint32_t width = 0, height = 0, codedWidth = 0, codedHeight = 0;
   uint32_t bitDepth = 8, stride = 0, scanlines = 0, uvOffset = 0;
-  unsigned inputSlots = kInputSlots;
   uint32_t raw = 0, bitstream = 0, arp = 0;
   uint32_t bin = 0, comv = 0, nonComv = 0, line = 0, dpb = 0;
   bool stage1 = false, cq = false, hevc = false;
@@ -32,13 +30,17 @@ struct EncGeometry {
   static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
   static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
 
+  static bool supports(uint32_t w, uint32_t h, uint32_t depth)
+  {
+    return w >= kMinWidth && h >= kMinHeight && caps::dimensionsSupported(w, h) &&
+           (depth == 8 || (w <= kMaxSide10 && h <= kMaxSide10 && ceil(w, 16) * ceil(h, 16) <= kMaxMbpf10));
+  }
+
   bool configure(uint32_t w, uint32_t h, bool lowLatencyStage1 = false,
-                 bool constantQuality = false, bool isHevc = false, uint32_t depth = 8)
+                 bool constantQuality = false, bool isHevc = false, uint32_t depth = 8, uint32_t longTerm = 0)
   {
     *this = EncGeometry{};
-    if (w < kMinWidth || h < kMinHeight || w > kMaxWidth || h > kMaxHeight || ((w | h) & 1) ||
-        (depth != 8 && !(depth == 10 && isHevc)))
-      return false;
+    if (!supports(w, h, depth) || (depth != 8 && !(depth == 10 && isHevc))) return false;
 
     const uint64_t lcu = isHevc ? 32 : 16;
     const uint64_t wc = align(w, lcu), hc = align(h, lcu);
@@ -70,11 +72,14 @@ struct EncGeometry {
     const uint64_t perPipe = align(binBase / 2, 256) + 64 * (((uint64_t(w) + 32) * (uint64_t(h) + 32)) >> 10) + 384;
     const uint64_t binBytes = align(align(perPipe, 256) * kPipes, 256) * totalStages + 512;
 
-    // COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_comv_enc, B-frames = 0).
+    // Reference pictures without B-frames and with at most two temporal layers (Linux hfi_buffer_get_recon_count).
+    const uint64_t refs = 1 + uint64_t(longTerm);
+
+    // COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_comv_enc): the references and the coded picture.
+    // The firmware refuses to start when it is too small.
     const uint64_t nl = ceil(w, lcu) * ceil(h, lcu);
     const uint64_t mbw = ceil(w, 16), mbh = ceil(h, 16);
-    const uint64_t mvBytes = isHevc ? align(16 * (nl * 4 + 32), 256) * kNumRecon
-                                    : align(48 * (nl + 32), 256) * kNumRecon;
+    const uint64_t mvBytes = align(isHevc ? 16 * (nl * 4 + 32) : 48 * (nl + 32), 256) * (refs + 1);
     const uint64_t rcComv = align(((mbw + 7) >> 3) * 32 * mbh, 256) * 6;
     const uint64_t comvBytes = mvBytes + rcComv;
 
@@ -96,39 +101,19 @@ struct EncGeometry {
     const uint64_t v2t = (((maxDim + 3) >> 2) << 4) + 256;
     const uint64_t v2l = (((2 * maxDim + 3) >> 2) << 5) + 64;
     const uint64_t vpssLine = align((v4l + v2l) * 8 + (v4t + v2t) * 2 + ((wc + 1) << 3) + (hc << 3) * 4, 256);
-    // Iris v3.3/v3.5 AVC 8-bit line stores (linux-sm8750 iris_vpu_buffer.c,
-    // hfi_buffer_line_enc_base). Each store has its own alignment before summation.
+    // hfi_buffer_line_enc_base; each store has its own alignment before summation.
+    const bool ten = depth == 10;
     const uint64_t aPipe = 256ull << (kPipes - 1);
-    const uint64_t lineData = align(8 * wc + 1024, 256) + 2 * align(4 * wc + 512, 256);
-    const uint64_t leftCtrl = align(80 * mbh + 512, 512) * kPipes;
-    const uint64_t leftRecon = align(2 * hc + 256, aPipe);
-    const uint64_t leftMetaY = align(256 + 64 * (hc / 64), 256) * kPipes;
-    const uint64_t leftMetaUv = align(256 + 64 * (hc / 32), 256) * kPipes;
-    const uint64_t leftFe = align(256 + 64 * mbh, aPipe) * kPipes;
-    const uint64_t topFe = align(256 + 16 * mbw, 256);
-    const uint64_t avcBaseLine = 2 * align(wc, 256) + lineData + leftCtrl + leftRecon +
-      leftMetaY + leftMetaUv + align(2 * wc, 256) + leftFe + 2 * topFe + align(16 * (wc / 32), 256);
-    const uint64_t baseLine = isHevc
-      ? align((wc / 32) * 32, 256) + align((wc / 32) * 16, 256) +
-        align((wc / 32) * 128, 256) * 2 + align((wc / 32) * 256, 256) * 2 +
-        align((hc / 32) * 128, 256) * kPipes + align((hc / 32) * 32, 256) * kPipes +
-        align((hc / 32) * 64, 256) * kPipes + align(wc * 4, 256) * 4
-      : avcBaseLine;
-    // 10-bit LINE buffer (Linux iris_vpu_buffer.c hfi_buffer_line_enc_vpu33, is_ten_bit=true):
-    // 1080p10 requires 998,144 B (vs 980,224 B 8-bit) and 4K10 requires 1,448,448 B.
-    const uint64_t tenBitBaseLine =
-      align(10 * wc + 1024, 256) + align((10 * wc + 1024) >> 1, 256) * 2 +
-      align(align(((hc + 32) / 32) * 4 * 16 + 512, 512) * kPipes, 256) +
-      align(2 * 2 * hc + 256, aPipe) +
-      align(64 * (wc >> 5), 256) +
-      align(256 + 64 * (hc / 32), 256) * kPipes +
-      align(256 + 64 * (hc / 16), 256) * kPipes +
-      align(3 * wc, 256) +
-      align(wc, 256) * 2 +
-      align(256 + 64 * (hc >> 4), aPipe) * kPipes +
-      align(256 + 16 * (wc >> 4), 256) +
-      align(16 * (wc >> 5), 256);
-    const uint64_t lineBytes = (depth == 10 ? tenBitBaseLine : baseLine) + vpssLine;
+    const uint64_t lineData = align((ten ? 10 : 8) * wc + 1024, 256) + 2 * align((ten ? 5 : 4) * wc + 512, 256);
+    const uint64_t leftCtrl = align((isHevc ? (hc + 32) / 32 * 64 : 80 * mbh) + 512, 512) * kPipes;
+    const uint64_t leftRecon = align((ten ? 4 : 2) * hc + 256, aPipe);
+    const uint64_t leftMetaY = align(256 + 64 * (hc / (ten ? 32 : 64)), 256) * kPipes;
+    const uint64_t leftMetaUv = align(256 + 64 * (hc / (ten ? 16 : 32)), 256) * kPipes;
+    const uint64_t leftFe = align(256 + 64 * (hc / 16), aPipe) * kPipes;
+    const uint64_t topSde = align(256 + 16 * (wc / 16), 256);
+    const uint64_t topFe = isHevc ? align(64 * (wc / 32), 256) : topSde;
+    const uint64_t lineBytes = vpssLine + 2 * align(wc, 256) + lineData + leftCtrl + leftRecon + topFe + leftMetaY + leftMetaUv +
+      align((ten ? 3 : 2) * wc, 256) + leftFe + topSde + align(16 * (wc / 32), 256);
 
     // DPB / SCRATCH_2 reconstructed reference pool (Linux iris_vpu_buffer.c hfi_buffer_scratch2_enc).
     // 10-bit uses TP10 UBWC stride/32-aligned heights and matched Y/C metadata planes:
@@ -142,7 +127,7 @@ struct EncGeometry {
       ? ref10Luma + ref10Chroma + 2 * ref10Meta
       : (align(h, 32) + align(h >> 1, 32)) * align(w, 128) +
         2 * align(align(ceil(w, 32), 64) * align(ceil(h, 8), 16), 4096);
-    const uint64_t dpbBytes = refPic * (kNumRef + 3) + 4096;
+    const uint64_t dpbBytes = refPic * (refs + 3) + 4096;
 
     if (rawBytes > UINT32_MAX || bsBytes > UINT32_MAX || binBytes > UINT32_MAX ||
         comvBytes > UINT32_MAX || nonComvBytes > UINT32_MAX || lineBytes > UINT32_MAX ||
@@ -154,7 +139,6 @@ struct EncGeometry {
     codedWidth = uint32_t(wc);
     codedHeight = uint32_t(hc);
     bitDepth = depth;
-    inputSlots = (depth == 10 && uint64_t(w) * uint64_t(h) > 1920ull * 1080ull) ? 2u : kInputSlots;
     stride = uint32_t(yStride);
     scanlines = uint32_t(yScan);
     uvOffset = uint32_t(yBytes);
@@ -173,8 +157,7 @@ struct EncGeometry {
   }
 };
 
-// Populate the shared SMMU Layout with 14 encoder slots (ARP + 5 internal + 4 RAW + 4 BITSTREAM),
-// bounded strictly inside the 256 MiB per-session ceiling (kAvcArenaBytes).
+// Populate the shared SMMU Layout with 14 encoder slots (ARP + 5 internal + 4 RAW + 4 BITSTREAM).
 inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
 {
   if (!g.width || !g.height) return false;
@@ -193,13 +176,11 @@ inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
   if (!layout.add(NonComv, 0, g.nonComv, 1)) return false;
   if (!layout.add(Line, 0, g.line, 1)) return false;
   if (!layout.add(Dpb, 0, g.dpb, 1)) return false;
-  for (unsigned i = 0; i < g.inputSlots; ++i)
+  for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i)
     if (!layout.add(Raw, i, g.raw, 2)) return false;
   for (unsigned i = 0; i < EncGeometry::kOutputSlots; ++i)
     if (!layout.add(Bitstream, i, g.bitstream, 1)) return false;
-  const uint32_t span = layout.arenaBytes();
-  return layout.used == 6 + g.inputSlots + EncGeometry::kOutputSlots &&
-         span != 0 && span <= kAvcArenaBytes;
+  return layout.arenaBytes() != 0;
 }
 
 } // namespace session

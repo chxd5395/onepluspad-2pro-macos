@@ -136,6 +136,30 @@ def prepare_guest(work, inputs, guest, *, need_headers=True):
     return root
 
 
+def guest_environment(work, inputs):
+    """Use the same pinned binaries for volume assembly and Mach-O inventory."""
+    directory = os.environ.get('APFS_PREBUILT_DIR')
+    if not directory:
+        build = runpy.run_path(str(REPO / 'tools/build'))
+        prebuilt = runpy.run_path(str(REPO / 'tools/build-support/prebuilt.py'))
+        directory = prebuilt['build_host_tools'](work / 'tools', inputs, build, guest_work=work)
+    guest = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())['guest']
+    root = prepare_guest(work, inputs, guest, need_headers=False)
+    return {'APFS_PREBUILT_DIR': str(directory), 'APFS_GUEST_ROOT': str(root)}
+
+
+def scan_inventory(work, inputs, root, data, project, root_inventory):
+    import trust_gate
+    prev_env = dict(os.environ)
+    try:
+        os.environ.update(guest_environment(work, inputs))
+        return trust_gate.scan(root, data, work, trust_gate.prepare_scanner(work), root_inventory=root_inventory,
+                               project_image=project)
+    finally:
+        os.environ.clear()
+        os.environ.update(prev_env)
+
+
 def build(output, inputs, recipe, size, *, digests=None, root_identity=None, cryptex_in_system=False):
     """size: the system disk's size in MiB. digests and root_identity key the product cache (desktop.py)."""
     source_lock = REPO / 'pins/apple.lock.toml'
@@ -179,16 +203,10 @@ def build(output, inputs, recipe, size, *, digests=None, root_identity=None, cry
             images[comp] = path
 
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
-    need_headers = not os.environ.get('APFS_PREBUILT_DIR')
     tools = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())
-    for name in ('apfsprogs', 'linux-apfs-rw'):
-        pin = tools[name]
-        archive = inputs / (name + '-' + pin['commit'][:8] + '.tar.gz')
-        if archive.is_file():
-            env[pin['archive_env']] = str(archive)
 
     def run_volume(volume, extra_args=()):
-        env['APFS_GUEST_ROOT'] = str(prepare_guest(work, inputs, tools['guest'], need_headers=need_headers))
+        env.update(guest_environment(work, inputs))
         command = [sys.executable, IMAGE / 'build_volumes.py', volume, cache, work]
         if recipe:
             command += ['--recipe', recipe.resolve()]

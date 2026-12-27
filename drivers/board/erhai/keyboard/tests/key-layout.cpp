@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 
 using erhaiwire::KeyState;
 
@@ -150,20 +151,17 @@ int main() {
         assert(consumer(o,0)==0x29f && consumer(o,1)==0x29d && keys(o,0,{}));
         assert(keys(media(s,0),0,{}));
     }
-    // Dev-only inject parser accepts raw cmd 1 (8 bytes) and cmd 2 (4 bytes), rejects malformed input.
+    // Dev-only inject parser takes whole reports 1 to 3 and rejects malformed input.
     {
-        uint8_t cmd=0, data[8]={};
-        const char *k="01 04 00 14 00 00 00 00 00";
-        assert(erhaiwire::parseInjectReport(k,strlen(k),cmd,data));
-        assert(cmd==1 && data[0]==0x04 && data[2]==0x14 && data[7]==0);
-        const char *m="02 70 00 00 00\n";
-        assert(erhaiwire::parseInjectReport(m,strlen(m),cmd,data));
-        assert(cmd==2 && data[0]==0x70 && data[1]==0);
-        assert(!erhaiwire::parseInjectReport("",0,cmd,data));
-        assert(!erhaiwire::parseInjectReport("01 04 00",8,cmd,data));
-        assert(!erhaiwire::parseInjectReport("03 00 00 00 00",14,cmd,data));
-        assert(!erhaiwire::parseInjectReport("02 zz 00 00 00",14,cmd,data));
-        assert(!erhaiwire::parseInjectReport("02 700 00 00 00",15,cmd,data));
+        uint8_t r[30];
+        auto parses=[&](const char *text){return erhaiwire::parseInjectReport(text,strlen(text),r);};
+        assert(parses("01 04 00 14 00 00 00 00 00") && r[0]==1 && r[1]==0x04 && r[3]==0x14 && r[8]==0);
+        assert(parses("02 70 00 00 00\n") && r[0]==2 && r[1]==0x70 && r[2]==0);
+        std::string zeros; for(int i=0;i<20;++i) zeros+=" 00";
+        const std::string touch="03 03 34 02 78 01"+zeros+" 64 00 01 01";
+        assert(parses(touch.c_str()) && r[0]==3 && r[2]==0x34 && r[26]==0x64 && r[29]==1);
+        for(const char *bad:{"","01 04 00","03 00 00 00 00","02 zz 00 00 00","02 700 00 00 00"}) assert(!parses(bad));
+        assert(!parses((touch+" 00").c_str()));
     }
     // Lid closed: release clears held keys/media, and closed-lid reports are gated.
     {

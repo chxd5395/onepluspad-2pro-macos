@@ -827,7 +827,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
     syncAssociation(true, powerSetAccepted);
   }
   if (a.effects & kDoVirtualIfCreate) {
-    a.error = sm8750_wifi_airlink_request_create(a.virtualIfMac, a.virtualIfRole);
+    a.error = sm8750_wifi_airlink_request_create(fIfName, a.virtualIfMac, a.virtualIfRole);
     note80211("%s: Sm8750WifiVirtualIfCreateV1 SET94 role=%u -> %d", fIfName, unsigned(a.virtualIfRole), a.error);
   }
   IOLockLock(fLock);

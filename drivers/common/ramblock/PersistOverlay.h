@@ -195,17 +195,17 @@ struct Overlay {
     flags = 0; flattened = 0; selfContained = sameSeed = system = false; generation = 0;
     memset (storeSeed, 0, sizeof storeSeed);
     uint64_t bb = bitmapBlocks (pages);
-    uint8_t block[kBlock];
-    if (!pages || !ops.read (0, 1, block)) return Open::Failed;
+    // A kernel stack is 16 KiB: the bitmap's first block holds the header until the bitmap itself is needed.
+    if (!pages || !ops.read (0, 1, bitmap)) return Open::Failed;
     HeaderInfo info;
-    header = parseHeader (block, &info);
+    header = parseHeader (bitmap, &info);
     if (!header) {
       generation = info.generation;
       flags = info.flags;
       flattened = info.flattened;
       memcpy (storeSeed, info.seed, 32);
       sameSeed = info.pages == pages && !memcmp (info.seed, seed, 32);
-      header = checkHeader (block, pages, seed, nullptr);
+      header = checkHeader (bitmap, pages, seed, nullptr);
       system = flags & kSystem;
       if (system && !(systemSeed && sameSeed && (flags & kSelfContained))) header = 3;
       else if (!system && systemSeed) header = 3;
@@ -234,12 +234,12 @@ struct Overlay {
     }
     memset (bitmap, 0, bb * kBlock);
     if (ro) return Open::Blank;
-    uint8_t zero[kBlock] = {};
-    for (uint64_t b = 0; b < bb; ++b) if (!ops.write (1 + b, 1, zero)) return Open::Failed;
+    for (uint64_t b = 0; b < bb; ++b) if (!ops.write (1 + b, 1, bitmap)) return Open::Failed;
     if (!ops.sync ()) return Open::Failed;
     generation = 1;
-    encodeHeader (block, pages, seed, generation);
-    if (!ops.write (0, 1, block) || !ops.sync ()) return Open::Failed;
+    encodeHeader (bitmap, pages, seed, generation);
+    if (!ops.write (0, 1, bitmap) || !ops.sync ()) return Open::Failed;
+    memset (bitmap, 0, kBlock);
     flags = 0; flattened = 0; selfContained = false; sameSeed = true;
     memcpy (storeSeed, seed, 32);
     active = true;

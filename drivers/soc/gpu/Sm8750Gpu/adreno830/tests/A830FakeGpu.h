@@ -149,7 +149,7 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t intid,bool edge,void (*handler)(v
     ++gGic.attaches;
     if(gGic.attach_result!=kIOReturnSuccess)return gGic.attach_result;
     if(intid<32 || intid>=1020 || !handler)return kIOReturnBadArgument;
-    if(gGic.find(intid))return kA830ExclusiveAccess;
+    if(gGic.find(intid))return kIOReturnExclusiveAccess;
     if(gGic.lines.size()>=16)return kIOReturnNoResources;
     FakeGic::Line l;l.intid=intid;l.edge=edge;l.handler=handler;l.context=context;l.enabled=true;
     gGic.lines.push_back(l);

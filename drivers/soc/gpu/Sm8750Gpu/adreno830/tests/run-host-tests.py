@@ -4,13 +4,14 @@
 
 Every test is compiled with ${CC:-cc}/${CXX:-c++} -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 against host doubles: IOKit/IOTypes.h and the other kernel headers the driver includes are replaced by
-tests/XnuMemoryFixture.h, or by drivers/soc/gpu/tests/GpuHost.h for a test that includes GpuHost.h (and kern/clock.h by
+tests/XnuMemoryFixture.h, or by TurnipMetal's tests/kernel/GpuHost.h for a test that includes GpuHost.h (and kern/clock.h by
 tests/Adreno830HostClock.h). Each test must exit 0 and print its PASS line; known tests must print exactly the pinned line.
 A test that is not in KNOWN names its sources in a comment line "host-test: <path> <path> ...", relative to adreno830/, to
-Sm8750Gpu/ (kits/, core/) or to the repository root (drivers/); without that line tests/test_sm8750_<name>.c is built with
+TurnipMetal (kernel/, tests/) or to the repository root (drivers/); without that line tests/test_sm8750_<name>.c is built with
 the platform/sm8750 (or drivers/common/scm) sources whose name contains <name>.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -23,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[4]
 COMMON = ROOT.parents[3] / 'common'
 TESTS = ROOT / 'tests'
+PM4 = ROOT.parent / 'kits/AdrenoPM4'
 FLAGS = ['-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 SMMU_HOST = ['ArmSmmu4KContext', 'ArmSmmu4KProgram', 'ArmSmmu4KPaged']
 # name: (repository sources, pinned PASS line or None)
@@ -52,7 +54,8 @@ class Runner:
     def __init__(self, args):
         self.out = args.out
         self.out.mkdir(parents=True, exist_ok=True)
-        self.kits = args.unixnu / 'kits'
+        self.core = args.turnipmetal / 'kernel'
+        self.doubles = args.turnipmetal / 'tests/kernel'
         self.failures, self.passed, self.skipped = [], 0, []
         self.macos = ['-DADRENO830_MACOS'] if args.macos else []
         self.objects = []
@@ -66,36 +69,33 @@ class Runner:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f'#include "{doubles}"\n')
         (host / 'kern/clock.h').write_text('#include "Adreno830HostClock.h"\n')
-        folders = (host, TESTS, REPO / 'drivers/soc/gpu/tests', ROOT, COMMON / 'include', COMMON / 'scm', COMMON / 'rpmh',
-                   ROOT.parent / 'core', self.kits / 'ArmSmmu4K', self.kits / 'AdrenoPM4', ROOT / 'platform/sm8750')
+        folders = (host, TESTS, self.doubles, ROOT, COMMON / 'include', COMMON / 'scm', COMMON / 'rpmh',
+                   self.core, self.core / 'ArmSmmu4K', PM4, ROOT / 'platform/sm8750')
         return [flag for folder in folders for flag in ('-I', folder)] + self.macos
 
     def kit_objects(self):
-        if not self.objects:
-            for source in [*(self.kits / 'ArmSmmu4K' / f'{stem}.c' for stem in SMMU_HOST), self.kits / 'AdrenoPM4/AdrenoPM4.c']:
-                obj = self.out / f'{source.stem}-host.o'
-                result = run([*cc(), '-std=c11', *FLAGS, '-c', source, '-o', obj])
-                if result.returncode:
-                    raise SystemExit(f'host kit {source.stem}: {result.stderr[-2000:]}')
-                self.objects.append(obj)
-        return self.objects
+        for source in [*(self.core / 'ArmSmmu4K' / f'{stem}.c' for stem in SMMU_HOST), PM4 / 'AdrenoPM4.c']:
+            obj = self.out / f'{source.stem}-host.o'
+            result = run([*cc(), '-std=c11', *FLAGS, '-c', source, '-o', obj])
+            if result.returncode:
+                raise SystemExit(f'host kit {source.stem}: {result.stderr[-2000:]}')
+            self.objects.append(obj)
 
-    def build(self, name, test, sources):
+    def build(self, name, test, sources, includes):
         binary = self.out / name
         c_sources = [s for s in sources if s.suffix == '.c']
         cpp_sources = [s for s in sources if s.suffix == '.cpp']
-        includes = self.includes(test)
         if test.suffix == '.c':
             command = [*cc(), '-std=c11', *FLAGS, *includes, test, *c_sources, '-o', binary]
         else:
-            objects = list(self.kit_objects())
+            objects = list(self.objects)
             for source in c_sources:
                 obj = self.out / f'{name}-{source.stem}.o'
                 result = run([*cc(), '-std=c11', *FLAGS, *includes, '-c', source, '-o', obj])
                 if result.returncode:
                     return None, result.stdout + result.stderr
                 objects.append(obj)
-            command = [*cxx(), '-std=c++23', *FLAGS, '-pthread', '-DADRENO830_HOST_TEST', *includes, *cpp_sources, test,
+            command = [*cxx(), '-std=c++23', *FLAGS, '-pthread', '-DGPU_HOST_TEST', *includes, *cpp_sources, test,
                        *objects, '-o', binary]
         result = run(command)
         if result.returncode:
@@ -118,10 +118,10 @@ class Runner:
         print(f'{label}: {lines[-1]}')
 
 
-def discovered_sources(test, unixnu):
+def discovered_sources(test, turnipmetal):
     directive = re.search(r'host-test:\s*([^\n*]+)', test.read_text(errors='replace'))
     if directive:
-        roots = {'kits': unixnu, 'core': ROOT.parent, 'drivers': REPO}
+        roots = {'kernel': turnipmetal, 'tests': turnipmetal, 'drivers': REPO}
         return [roots.get(item.split('/')[0], ROOT) / item for item in directive.group(1).split()]
     token = test.stem.removeprefix('test_sm8750_').replace('_', '')
     candidates = sorted((ROOT / 'platform/sm8750').glob('*.c')) + sorted((COMMON / 'scm').glob('*.c'))
@@ -130,7 +130,7 @@ def discovered_sources(test, unixnu):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--unixnu', type=Path, default=ROOT.parent, help='tree containing kits/ (default: Sm8750Gpu)')
+    parser.add_argument('--turnipmetal', type=Path, required=True, help="TurnipMetal's sources")
     parser.add_argument('--firmware', type=Path, help='directory with the gen80000 images (test_sha256 per image)')
     parser.add_argument('--pins', type=Path, help='firmware pins (default: <firmware>/../../../scripts/data/sm8750-gpu-inputs.json)')
     parser.add_argument('--macos', action='store_true', help='exercise the native macOS conditional paths')
@@ -147,6 +147,8 @@ def main():
     if unknown_names:
         parser.error('unknown tests: ' + ', '.join(unknown_names))
     runner = Runner(args)
+    runner.kit_objects()
+    chosen = []
     for test in tests:
         name = test.stem
         if args.names and name not in args.names:
@@ -159,8 +161,11 @@ def main():
             sources, expected = KNOWN[name]
             sources = [ROOT / s for s in sources]
         else:
-            sources, expected = discovered_sources(test, args.unixnu), None
-        binary, error = runner.build(name, test, sources)
+            sources, expected = discovered_sources(test, args.turnipmetal), None
+        chosen.append((expected, (name, test, sources, runner.includes(test))))
+    with ThreadPoolExecutor(min(4, os.cpu_count())) as pool:
+        built = list(pool.map(lambda item: runner.build(*item[1]), chosen))
+    for (expected, (name, *_)), (binary, error) in zip(chosen, built):
         if not binary:
             runner.failures.append(f'{name}: build failed\n{error[-3000:]}')
             print(f'FAIL {name}: build')

@@ -733,6 +733,18 @@ static void test_lens_shading(void)
     assert(worst < 0.01);
   }
 
+  // Zero-strength shading in dark rear and front scenes skips building the shading mesh entirely.
+  {
+    const ErhaiIspSensorParams *sp = erhaiIspSensorParams(kSm8750CameraRear);
+    const ErhaiIspSensorParams *fp = erhaiIspSensorParams(kSm8750CameraFront);
+    ErhaiIspAwbState darkAwb = {1.0f, 1.0f, 2.0f, 16.0f, 1};
+    ErhaiIspShading scratch;
+    assert(sp && erhaiIspShadingPrepare(&sp->shading, sp->rotate180, 2104u, 1560u, 16.0f, 3195u, &darkAwb, &scratch) == 0);
+    assert(erhaiIspShadingPrepare(&sp->shading, sp->rotate180, 2104u, 1560u, 1.0f, 500u, &darkAwb, &scratch) == 1);
+    assert(fp && erhaiIspShadingPrepare(&fp->shading, fp->rotate180, 1632u, 1224u, 64.0f, 10000u, &darkAwb, &scratch) == 0);
+    assert(erhaiIspShadingPrepare(&fp->shading, fp->rotate180, 1632u, 1224u, 1.0f, 1000u, &darkAwb, &scratch) == 1);
+  }
+
   // A clipped site stays at the clipping level, so that a blown highlight in a corner stays white.
   memset(raw, 0xff, (size_t)2640u * 1560u);
   ErhaiIspAwbState awb = {0};

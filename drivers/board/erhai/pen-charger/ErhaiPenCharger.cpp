@@ -36,7 +36,7 @@ using sm8750tlmm::kCtlEgpioPresent;
 using sm8750tlmm::kCtlPullUp;
 
 // Thread wait bounds matched to ErhaiPump.cpp and Sm8750Irq.h.
-constexpr uint32_t kSleepAckUs = 5000000u;    // ErhaiPump.cpp kSleepAckUs: 5 s sleep-notification budget
+constexpr uint32_t kSleepAckUs = 5000000u;    // covers the two kHboostTimeoutMs (512 ms) windows of Session::beginSuspend
 constexpr uint32_t kTelemetryMs = 1000u;      // ErhaiPump.cpp kTelemetryMs: 1 Hz IORegistry publish cap
 constexpr uint32_t kIdleWaitMs = 60000u;      // Sm8750Irq.h wakeLogMs / ErhaiPump.cpp kIdleWaitMs: 60 s bounded idle
 

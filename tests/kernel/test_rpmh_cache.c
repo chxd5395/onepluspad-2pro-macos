@@ -1181,13 +1181,28 @@ test_soccp_path_vote_and_gate(void)
 	    "MC0(0x50000)=0x20004001, SH0(0x50004)=0x20004001, SH1(0x50008)=0x20000001, "
 	    "SN0(0x50010)=0x20008002, SN3(0x5001c)=0x20008002, ACV(0x50068)=0x20000001") == 0);
 
-	/* The CX proxy while it starts: the maximum with the HLOS's own word, never cached; taken back, that word again. */
+	/* Proxies beside the HLOS's own word: the highest goes out, a later own word leaves them standing, each ends alone. */
 	struct sm8750_rpmh_cache arcs;
 	memset(&arcs, 0, sizeof(arcs));
-	assert(sm8750_rpmh_proxy_word(&arcs, 0x30000u, 10u) == 10u && sm8750_rpmh_proxy_word(&arcs, 0x30000u, UINT32_MAX) == 0u);
-	assert(sm8750_rpmh_cache_update(&arcs, SM8750_RPMH_STATE_ACTIVE, 0x30000u, 3u));   /* the GPU's vote */
-	assert(sm8750_rpmh_proxy_word(&arcs, 0x30000u, 10u) == 10u && sm8750_rpmh_proxy_word(&arcs, 0x30000u, 2u) == 3u);
-	assert(sm8750_rpmh_proxy_word(&arcs, 0x30000u, UINT32_MAX) == 3u && arcs.entries[0].wake_val == 3u);
+	const uint32_t mx = 0x30010u;
+	assert(sm8750_rpmh_own_vote(&arcs, mx) == 0u && sm8750_rpmh_raised(&arcs, mx, 0u) == 0u);
+	struct sm8750_rpmh_proxy *start = sm8750_rpmh_proxy_slot(&arcs, 1u, mx);
+	*start = (struct sm8750_rpmh_proxy){ 1u, mx, 9u };
+	struct sm8750_rpmh_proxy *link = sm8750_rpmh_proxy_slot(&arcs, 2u, mx);
+	assert(link != NULL && link != start);
+	*link = (struct sm8750_rpmh_proxy){ 2u, mx, 7u };
+	assert(sm8750_rpmh_proxy_slot(&arcs, 1u, mx) == start && sm8750_rpmh_proxy_slot(&arcs, 2u, mx) == link);
+	assert(sm8750_rpmh_cache_update(&arcs, SM8750_RPMH_STATE_ACTIVE, mx, 2u));   /* the GPU's vote */
+	assert(sm8750_rpmh_raised(&arcs, mx, 2u) == 9u && sm8750_rpmh_raised(&arcs, mx, 10u) == 10u);
+	assert(sm8750_rpmh_raised(&arcs, 0x30000u, 2u) == 2u && sm8750_rpmh_own_vote(&arcs, mx) == 2u);
+	start->level = 0u;
+	assert(sm8750_rpmh_raised(&arcs, mx, 2u) == 7u);
+	link->level = 0u;
+	assert(sm8750_rpmh_raised(&arcs, mx, sm8750_rpmh_own_vote(&arcs, mx)) == 2u);
+	for (uint32_t i = 0; i < SM8750_RPMH_MAX_PROXIES; i++) {
+		*sm8750_rpmh_proxy_slot(&arcs, i, mx) = (struct sm8750_rpmh_proxy){ i, mx, 1u };
+	}
+	assert(sm8750_rpmh_proxy_slot(&arcs, 99u, mx) == NULL);
 }
 
 int

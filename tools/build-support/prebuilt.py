@@ -199,7 +199,7 @@ def expected_components(build):
         'stage0': build['stage0_version'](),
         'installer': installer_mod['installer_version'](900),
         'abl_dtb_sha256': pin['linux_boot']['dtb_sha256'],
-        'graphics': build['graphics_versions']()['graphics'],
+        'graphics': build['graphics_version'](),
         'utilities': utilities_mod['version'](),
         'wifi_user': wifi_mod['artifacts_version'](),
         'rotate': rotate_mod['version'](),
@@ -229,7 +229,7 @@ def _host_tools_valid(directory, identity):
     return True
 
 
-def build_host_tools(output, inputs, build):
+def build_host_tools(output, inputs, build, *, guest_work=None):
     """Build static mkapfs, apfsck, macho-inventory, and stripped apfs-<release>.ko inside the pinned container."""
     dest = output / 'prebuilt-host-tools'
     identity = _host_tools_identity()
@@ -253,7 +253,7 @@ def build_host_tools(output, inputs, build):
             archive = inputs / (name + '-' + pin['commit'][:8] + '.tar.gz')
             if archive.is_file():
                 os.environ[pin['archive_env']] = str(archive)
-        guest_root = volumes_mod['prepare_guest'](work, inputs, tools_lock['guest'], need_headers=True)
+        guest_root = volumes_mod['prepare_guest'](guest_work or work, inputs, tools_lock['guest'], need_headers=True)
         os.environ['APFS_GUEST_ROOT'] = str(guest_root)
         apfs_tools = apfs_vm.Tools(work)
         apfsprogs_src = apfs_tools.source('apfsprogs')
@@ -458,19 +458,16 @@ def pack(output, inputs, dist, build, *, build_missing=True):
 
 def _scan_member_host_paths(archive_name, member_name, stream, violations):
     """Reject binaries or metadata containing local build-host home paths."""
-    home_bytes = (str(Path.home()).rstrip('/') + '/').encode('utf-8', 'ignore')
+    home = re.escape((str(Path.home()).rstrip('/') + '/').encode('utf-8', 'ignore'))
+    # Not /private/var/root, which XNU names itself: a build host whose user is root has its home at /root.
+    paths = re.compile(rb'(?<!/var)' + home + rb'|/(?:home|Users)/[A-Za-z0-9._-]+/')
     tail = b''
     while True:
         chunk = stream.read(1 << 20)
         if not chunk:
             break
         window = tail + chunk
-        if home_bytes and home_bytes in window:
-            at = window.index(home_bytes)
-            sample = window[at:at + 80].split(b'\0', 1)[0].decode('utf-8', 'replace')
-            violations.append(f'{archive_name}:{member_name}: embeds build-host path {sample!r}')
-            return
-        match = re.search(rb'/(?:home|Users)/[A-Za-z0-9._-]+/', window)
+        match = paths.search(window)
         if match:
             sample = window[match.start():match.start() + 80].split(b'\0', 1)[0].decode('utf-8', 'replace')
             violations.append(f'{archive_name}:{member_name}: embeds build-host path {sample!r}')

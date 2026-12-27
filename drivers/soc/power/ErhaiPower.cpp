@@ -15,6 +15,7 @@
 #include "UsbcWake.h"
 #include <Sm8750PowerContract.h>
 #include "ErhaiGauge.h"
+#include "ErhaiPowerHid.h"
 #include "Sm8750TlmmPins.h"
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -286,7 +287,7 @@ struct Session {
     PbmState battery;
     Sm8750ChargeContract contract;
     UsbcPan port;
-    ChargeModel model;
+    ChargeModel model;             // last: reset() clears what is before it
 };
 static Session session;
 static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
@@ -301,13 +302,11 @@ static void clearMeasurements();
 static void connector(uint64_t now);
 static Facts facts(uint64_t now);
 static void reset(uint32_t epoch, uint32_t pd, bool ready) {
-    ChargeModel model = session.model;
     // A new charger service generation cleared the firmware's own state; a
     // rebuilt channel only lost the replies in flight.
-    if (pd != session.pd) model.firmwareReset();
-    else model.transportReset();
-    bzero(&session, sizeof(session));
-    session.model = model;
+    if (pd != session.pd) session.model.firmwareReset();
+    else session.model.transportReset();
+    bzero(&session, offsetof(Session, model));
     relinkAt = 0;
     session.epoch = epoch; session.pd = pd; session.ready = ready;
     erhai_battery_init(&session.battery);
@@ -607,6 +606,7 @@ static void telemetry(uint64_t clock) {
     put("CellPhase", m.cell.phase);
     put("ChargeLimit", chargeLimitNow());
     d->setObject("Held", m.held ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("BypassMode", m.bypassActive ? kOSBooleanTrue : kOSBooleanFalse);
     applied(d, "ChargeEnable", ChgEn); applied(d, "FloatMV", Fv); applied(d, "ChargeUA", Fcc);
     applied(d, "FullPara", FullPara); applied(d, "SetFull", SetFull);
     applied(d, "InputLimitUA", Icl); applied(d, "PDOMV", Pdo); applied(d, "QCMV", Qc);
@@ -703,6 +703,12 @@ static void readGauge(uint64_t now) {
     number("BatteryGaugeErrors", gaugeBus.errors);
 }
 
+// A session is open or closing, or the pump waits for 5 V before a sleep. Under the lock.
+static bool pumping() {
+    return session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running ||
+        (pumpLink.status.suspended && !pumpLink.feed.inputAt5V);
+}
+
 static void pump(uint64_t now) {
     Session &s = session;
     PbmState &b = s.battery;
@@ -710,7 +716,7 @@ static void pump(uint64_t now) {
     uint8_t bytes[SM8750_CONTRACT_REQUEST_MAX];
     IOLockLock(runtime.lock);
     const bool recheck = pumpLink.recheck || refreshNow;
-    const bool pumping = s.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running;
+    const bool often = pumping();
     pumpLink.recheck = false;
     refreshNow = false;
     IOLockUnlock(runtime.lock);
@@ -738,7 +744,7 @@ static void pump(uint64_t now) {
         const bool online = pagani_bm_has(&b, PbmUsbOnline) && b.value[PbmUsbOnline];
         s.refreshed = now;
         // Waiting for VBUS after the 9 V request, look every second.
-        s.refresh = now + (pumping ? pumpPeriodMs : s.model.rising(facts(now)) ? 1000 : online ? cellPeriodMs : 5000);
+        s.refresh = now + (often ? pumpPeriodMs : s.model.rising(facts(now)) ? 1000 : online ? cellPeriodMs : 5000);
         if (slow) s.slowRefresh = now + 60000;
     }
     if (now >= s.contractRefresh) {
@@ -821,8 +827,23 @@ static void feedPump(uint64_t now) {
         const int gauge[] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
         for (int g : gauge) if (session.readAt[g] < at) at = session.readAt[g];
     }
+    // VBUS counts only as read after the session closed; a 9 V contract taken since stays through a sleep.
+    static uint64_t busyAt;
+    const ChargeModel &m = session.model;
+    const Supply &supply = m.supply;
+    const bool busy = supply.pump.open || supply.pump.closing || m.holdSince || supply.ppsDirty;
+    if (busy) busyAt = now;
+    else if (!m.online || supply.raisedPath()) busyAt = 0;
+    const int32_t vbusUV = has(PbmUsbVoltage) ? v[PbmUsbVoltage] : 0;
+    const bool at5V = session.readAt[PbmUsbVoltage] > busyAt && vbusUV >= int32_t(PumpRoute::idleMinUV) &&
+        vbusUV <= int32_t(PumpRoute::idleMaxUV);
+    const bool written = !m.levers.inFlight && !b.set_in_flight && (!m.online || !m.held || m.levers.same(ChgEn, 0)) &&
+        (!supply.suspended || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED));
+    feed.inputAt5V = !session.ready || (!busy && written && (!busyAt || at5V));
+    if (feed.inputAt5V) busyAt = 0;
     IOLockLock(runtime.lock);
-    const bool changed = feed.want != pumpLink.feed.want;
+    const bool changed = feed.want != pumpLink.feed.want ||
+        (pumpLink.status.suspended && feed.inputAt5V != pumpLink.feed.inputAt5V);
     pumpLink.feed = feed;
     pumpLink.gaugeAt = at;
     IOLockUnlock(runtime.lock);
@@ -934,12 +955,11 @@ static void worker(void *, wait_result_t) {
             unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
             if (penWait && penWait < delay) delay = penWait;
-            const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running);
             // A refresh comes on time, a pump session's without DarkWake timer coalescing (timer_call.c).
             if (session.refresh > now && session.refresh - now < delay)
                 delay = unsigned(session.refresh - now);
             clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
-            if (pumping || penWait) {
+            if ((ready && pumping()) || penWait) {
                 assert_wait_deadline_with_leeway(reinterpret_cast<event_t>(&runtime.wake), THREAD_UNINT,
                                                  TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
                 IOLockUnlock(runtime.lock);
@@ -1059,7 +1079,9 @@ public:
         return kIOReturnSuccess;
     }
     bool start(IOService *provider) override {
-        return IOService::start(provider) && erhaipower::start(this);
+        if (!IOService::start(provider) || !erhaipower::start(this)) return false;
+        sm8750_hid::publish<ErhaiPowerHidService>(this, erhaipower::kBatteryHidSensors);
+        return true;
     }
 };
 OSDefineMetaClassAndStructors(ErhaiPower, IOService)

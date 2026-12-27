@@ -2133,13 +2133,106 @@ static void testSmmuL3ScatterGatherAndLifecycle() {
   }
 }
 
+static void testCciWaitPastErrors() {
+  struct FakeCci {
+    uint32_t irq = 0;
+    unsigned polls = 0;
+    bool delayAck = false;
+    bool sawResetBeforeHalt = false;
+    uint32_t pendingAck = 0;
+    unsigned ackAfter = 0;
+    bool clearedRstDone = false;
+    std::vector<uint32_t> writes;
+    static uint32_t rd(void *c, uint32_t off) {
+      auto *f = static_cast<FakeCci *>(c);
+      if (off == kCciHwVersion) return 0x10020000u;
+      if (off == kCciIrqStatus) {
+        ++f->polls;
+        if (f->pendingAck && f->polls >= f->ackAfter) {
+          f->irq |= f->pendingAck;
+          f->pendingAck = 0;
+        }
+        return f->irq;
+      }
+      return 0;
+    }
+    static void wr(void *c, uint32_t off, uint32_t v, const char *) {
+      auto *f = static_cast<FakeCci *>(c);
+      f->writes.push_back(off);
+      if (off == kCciIrqClear) {
+        if ((v & kCciRstDone) && (f->irq & kCciRstDone)) f->clearedRstDone = true;
+        f->irq &= ~v;
+      } else if (off == kCciHaltReq) {
+        if (f->delayAck) {
+          f->irq = cciErrors(kCciMaster);
+          f->pendingAck = cciHaltAck(kCciMaster);
+          f->ackAfter = f->polls + 2;
+        } else {
+          f->irq |= cciHaltAck(kCciMaster);
+        }
+      } else if (off == kCciResetCmd) {
+        if (v == kCciResetM1 && f->delayAck && f->pendingAck == cciHaltAck(kCciMaster))
+          f->sawResetBeforeHalt = true;
+        if (f->delayAck) {
+          f->irq = cciErrors(kCciMaster);
+          f->pendingAck = kCciRstDone;
+          f->ackAfter = f->polls + 2;
+        } else {
+          f->irq |= kCciRstDone;
+        }
+      }
+    }
+    static void udelay(void *, unsigned) {}
+  };
+  FakeCci f;
+  f.delayAck = true;
+  CciMaster cci(CciIo{&f, FakeCci::rd, FakeCci::wr, FakeCci::udelay});
+  CciTiming t{};
+  CHECK(cci.init(t) == CciResult::ok);
+  CHECK(f.clearedRstDone);
+  // Queue NACK triggers recover() on a fresh state with error bits arriving before halt ack and reset done.
+  FakeCci fr;
+  fr.delayAck = true;
+  CciMaster rc(CciIo{&fr, FakeCci::rd, FakeCci::wr, FakeCci::udelay});
+  rc.ready = true;
+  uint8_t val[3] = {0x00, 0x01, 0x5a};
+  fr.irq = cciNack(kCciMaster, 0);
+  CHECK(rc.write(0x36, val, 3) == CciResult::nack);
+  CHECK(!fr.sawResetBeforeHalt);
+  CHECK(fr.clearedRstDone);
+}
+
+static void testRearEvenExposureCeiling() {
+  LiveRun l(false);
+  l.opt.ae = true;
+  l.opt.antiBandingHz = 0;
+  l.r.b.scene[0] = 1;
+  l.r.ops.liveLimit = 36;
+  const auto &res = l.run();
+  dumpOnFailure(l, res, "RearEvenExposureCeiling");
+  CHECK(res.ok && res.cleanOff && res.exposure == 3194 && res.gain == 16384);
+  const unsigned settledWrites = l.r.b.exposureWrites;
+  // Re-run with a longer capture: once settled at even ceiling 3194 and max gain 16384, no more exposure writes happen.
+  LiveRun longer(false);
+  longer.opt.ae = true;
+  longer.opt.antiBandingHz = 0;
+  longer.r.b.scene[0] = 1;
+  longer.r.ops.liveLimit = 72;
+  const auto &resLong = longer.run();
+  dumpOnFailure(longer, resLong, "RearEvenExposureCeilingLong");
+  CHECK(resLong.ok && resLong.cleanOff && resLong.exposure == 3194 && resLong.gain == 16384);
+  CHECK(longer.r.b.exposureWrites == settledWrites);
+}
+
 int main() {
   testBoard(); testSensors(); testClient(); testFailures();
   testStream(false,false); testStream(true,false); testStream(false,true); testStream(true,true); testStream(false,false,true); testStream(true,false,true);
   testPairLayout(); testLiveTargets(); testLens();
   testPllStandbyReopen();
   testAntiBanding();
+  testRearEvenExposureCeiling();
   testSmmuL3ScatterGatherAndLifecycle();
+  testCciWaitPastErrors();
   printf("camera_host: %s (%d failures)\n",failures ? "FAILED":"L1-L4, failure cleanup, full readout, UserClient leases, L3 SMMU and alternating live targets passed",failures);
   return failures ? 1:0;
 }

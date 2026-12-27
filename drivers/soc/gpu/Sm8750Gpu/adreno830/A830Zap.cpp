@@ -328,7 +328,7 @@ void A830Zap::noteStatus() const
         uint64_t(report_.waitq<255?report_.waitq:255)<<40|uint64_t(report_.smcs<0xffff?report_.smcs:0xffff)<<48;
 }
 
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 #include "GpuMemory.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>

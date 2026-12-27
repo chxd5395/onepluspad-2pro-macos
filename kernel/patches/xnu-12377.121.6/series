@@ -105,7 +105,6 @@ local/config-take-the-code-signing-and-security-options-of-MacOSX.patch
 local/priv-let-the-MAC-policies-decide-the-work-interval-privilege.patch
 local/work_interval-match-macOS-CREATE2-privilege-selection.patch
 local/work_interval-release-the-interval-s-thread-group-at-disposa.patch
-local/vm-align-64-bit-user-VA-placements-and-image-slides-to-16-Ki.patch
 local/kqueue-support-discover-only-workloop-owner-probes-NOTE_WL-b.patch
 local/k27-answer-kern.hv_vmm_present-1-for-Sandbox-s-rebound-_sysc.patch
 local/necp-evaluate-SIGNING_IDENTIFIER-independently-of-APP_ID.patch
@@ -173,3 +172,11 @@ local/arm64-suspend-CPUs-only-once-every-CPU-is-up.patch
 local/arm64-activate-the-GPU-s-slices-of-the-system-cache.patch
 local/config-take-the-rest-of-the-options-a-Mac-s-kernel-has.patch
 local/config-build-without-the-assertions-and-boot-self-tests.patch
+local/arm64-keep-a-rail-s-proxy-votes-when-the-HLOS-votes-again.patch
+local/vm-lock-one-kernel-page-for-a-fault-in-a-map-of-larger-pages.patch
+local/vm-give-64-bit-processes-16-KiB-pages-again.patch
+local/vm-keep-madvise-and-mincore-to-the-pages-their-callers-mean.patch
+local/vm-show-user-space-one-page-size.patch
+local/vm-end-what-programs-map-on-a-page-of-theirs.patch
+local/ubc-read-zeros-after-a-file-s-end-in-the-process-s-last-page.patch
+local/vm-keep-copies-between-maps-to-the-pages-of-each.patch

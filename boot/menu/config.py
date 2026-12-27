@@ -347,10 +347,14 @@ def set_installer(text: str, directory: str) -> str:
 def _write_atomic(path: Path, content: str) -> None:
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
-        tmp.write(content)
-        tmp_path = Path(tmp.name)
-    tmp_path.replace(path)
+    tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(content)
+        Path(tmp.name).replace(path)
+    except OSError:
+        Path(tmp.name).unlink()
+        raise
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The CX_MISC interrupt (GIC 112) through a slumber: masked while the GPU sleeps, and back with GPU_CC's bit alone after the wake.
-#include "A830HostSched.h"
+#include "HostSched.h"
 #include "A830Irq.h"
 #include "A830PowerState.h"
 #include "A830Regs.h"
@@ -192,6 +192,6 @@ void testSlumberCxMiscMaskAndRestore()
 int main()
 {
     testSlumberCxMiscMaskAndRestore();
-    a830HostShutdown();
+    HostShutdown();
     return 0;
 }

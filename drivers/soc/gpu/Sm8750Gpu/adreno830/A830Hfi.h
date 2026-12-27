@@ -219,7 +219,7 @@ private:
 /* read/write of io through the board's mapped gmu window (Device-nGnRE; every write followed by dsb sy). */
 void A830HfiBindGmuWindow(A830HfiIo *io,volatile uint8_t *gmuWindow);
 
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 /* The kernel thread services for A830HfiIo (sleep: IODelay, which blocks above the spin threshold; now:
  * mach_absolute_time; lock/unlock: one IOLock allocated on first use, never freed). read/write/faulted stay the caller's.
  * Returns kIOReturnNoMemory when the IOLock cannot be allocated. */

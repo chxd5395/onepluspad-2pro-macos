@@ -16,7 +16,8 @@ using IOByteCount=size_t;
 using addr64_t=uint64_t;
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
  kIOReturnNoResources=3,kIOReturnNoMemory=4,kIOReturnUnsupported=5,
- kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8,kIOReturnAborted=static_cast<IOReturn>(0xe00002ebu);
+ kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8,kIOReturnAborted=static_cast<IOReturn>(0xe00002ebu),
+ kIOReturnNotResponding=static_cast<IOReturn>(0xe00002edu),kIOReturnExclusiveAccess=static_cast<IOReturn>(0xe00002c5u);
 using IODirection=unsigned;
 constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000;
 constexpr unsigned kIOMemoryPageable=0x100000,kIOMapWriteCombineCache=0x200000;

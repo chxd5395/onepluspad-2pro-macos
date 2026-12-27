@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp core/GpuMemory.cpp
+/* host-test: A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp kernel/GpuMemory.cpp
  * gen80000_gmu.bin parsing and loading over a synthetic image with the block table of the real one: its PREALLOC plan, TCM
  * loading through a recording GMU window, DDR loading into the write-combined regions, and every refusal of the parser and the
  * loader. A830_GMU_FW names a real image to use instead. */

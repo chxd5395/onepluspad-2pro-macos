@@ -138,6 +138,16 @@ struct Lit {
   }
 };
 
+static void checkStillPeriod(Lit &p, const Mode &mode)
+{
+  for (unsigned i = 1; i <= kPanelLinks; ++i) {
+    const uint32_t line = p.live.at(intfReg(i, kIntfHsyncCtl)) >> 16;
+    const uint32_t period = p.live[intfReg(i, kIntfAvrVtotal)];
+    const uint64_t clocks = uint64_t(p.live.at(intfReg(i, kIntfVsyncPeriod))) * mode.hz / timing::kStillHz;
+    CHECK(period == clocks - clocks % line);
+  }
+}
+
 static void testModes()
 {
   constexpr unsigned n = sizeof kModes / sizeof kModes[0];
@@ -153,6 +163,7 @@ static void testModes()
         p.flush |= p.flush ? 0 : 1u << 13;   // the pointer's
         CHECK(!timing::change(p, kCtl, kModes[a], kModes[b]));
         CHECK(!p.mixed && p.scans(kModes[b]) && !p.flush);
+        checkStillPeriod(p, kModes[b]);
         CHECK(!p.regs[dsiReg(0, kDsiTimingDb)] && !p.regs[dsiReg(1, kDsiTimingDb)]);
         CHECK(kModes[b].hz != 120 || p.live[intfReg(2, kIntfProgFetch)] == 0x1c9b09);
         // The DRAM serves the faster mode before the first store of it and until the last of the change to a slower one.
@@ -175,6 +186,7 @@ static void testStill()
     if (&m != kModes) CHECK(!timing::change(p, kCtl, kModes[0], m));
     p.live[intfReg(1, kIntfAvrVtotal)] = p.live[intfReg(2, kIntfAvrVtotal)] = 0;
     CHECK(timing::prepareStill(p, kCtl, m) && !p.flush);
+    checkStillPeriod(p, m);
     for (unsigned i = 1; i <= 2; ++i) CHECK(p.live[intfReg(i, kIntfAvrVtotal)] * kPixelNs * timing::kStillHz > 0.99e9 &&
                                             p.live[intfReg(i, kIntfAvrVtotal)] * kPixelNs * timing::kStillHz < 1.01e9);
     CHECK((p.regs[dsiReg(0, kDsiVidCfg0)] & p.regs[dsiReg(1, kDsiVidCfg0)]) == kDsiVidAvr);

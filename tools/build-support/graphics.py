@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build and sign the Metal driver's bundle, its firmware loader and its probe in the build container."""
+"""Build and sign the GPU's firmware loader and the Metal driver's probe in the build container."""
 import os
 from pathlib import Path
 import subprocess
-import sys
 
-SUPPORT = Path(__file__).resolve().parent
-USERLAND = SUPPORT.parents[1] / 'userland'
-BASE = Path('/build')
-GFX = BASE / 'graphics'
+USERLAND = Path(__file__).resolve().parents[2] / 'userland'
+GFX = Path('/build/graphics')
 SDK = Path(os.environ['MACOS_SDK'])
 CC = Path('/usr/lib/llvm-21/bin/clang')
 LD = Path('/opt/apple-toolchain/bin/aarch64-apple-darwin-ld')
@@ -35,8 +32,6 @@ def frameworks(*names):
 
 
 def main():
-    run(sys.executable, SUPPORT / 'metal_driver.py', '--vulkan', BASE / 'metal-backend/mesa/include', '--output', GFX,
-        '--backend', BASE / 'metal-backend/driver/libadreno.a', '--compiler', BASE / 'metal-compiler/libMetalCompiler.dylib')
     program('adreno-firmware', 'org.unixnu.adreno-firmware', [USERLAND / 'firmware-loader/main.c'],
             frameworks('CoreFoundation', 'IOKit'))
     program('erhai-metal-probe', 'org.erhai.metal-probe', [USERLAND / 'metal-probe/main.m', USERLAND / 'metal-probe/registry.m'],

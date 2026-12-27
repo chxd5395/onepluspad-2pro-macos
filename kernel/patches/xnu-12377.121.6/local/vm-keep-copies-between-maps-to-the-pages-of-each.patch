@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:30:09 +0800
+Subject: [PATCH] vm: keep copies between maps to the pages of each
+
+Memory that a program sends to the kernel is held as whole 16 KiB pages. The
+kernel mapped them all, and gave back the 4 KiB pages its data was on: up to
+24 KiB of its address space and a reference to the memory leaked with each.
+Such a copy is trimmed to the kernel pages of its data.
+
+A copy that has to be made page by page for a map of larger pages is as long
+as those pages, and out-of-line memory of a message counts as aligned by the
+pages of the receiver: it was given the rest of the sender's page.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 190e5d2..c67073e 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -3805,8 +3805,8 @@ ipc_kmsg_copyout_ool_descriptor(
+ 		}
+ 
+ 		if ((copy->type == VM_MAP_COPY_ENTRY_LIST) &&
+-		    (trunc_page(copy->offset) != copy->offset ||
+-		    round_page(dsc->size) != dsc->size)) {
++		    (vm_map_trunc_page(copy->offset, VM_MAP_PAGE_MASK(map)) != copy->offset ||
++		    vm_map_round_page(dsc->size, VM_MAP_PAGE_MASK(map)) != dsc->size)) {
+ 			misaligned = TRUE;
+ 		}
+ 
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index f2e27e8..fcb2598 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -329,6 +329,10 @@ static boolean_t        vm_map_fork_copy(
+ 	vm_map_t          new_map,
+ 	int               vm_map_copyin_flags);
+ 
++static void             vm_map_copy_trim_to_target(
++	vm_map_copy_t   copy_map,
++	vm_map_t        target_map);
++
+ static kern_return_t    vm_map_remap_extract(
+ 	vm_map_t                map,
+ 	vm_map_offset_t         addr,
+@@ -10900,6 +10904,9 @@ vm_map_copyout_internal(
+ 			copy = target_copy;
+ 		}
+ 		copy_size = copy->size;
++		if (VM_MAP_COPY_PAGE_SHIFT(copy) > VM_MAP_PAGE_SHIFT(dst_map)) {
++			vm_map_copy_trim_to_target(copy, dst_map);
++		}
+ 	}
+ 
+ 	/*
+@@ -16323,7 +16330,7 @@ vm_map_copy_to_physcopy(
+ 	}
+ 
+ 	/* allocate new VM object */
+-	size = VM_MAP_ROUND_PAGE(copy_map->size, PAGE_MASK);
++	size = VM_MAP_ROUND_PAGE(copy_map->size, MAX(PAGE_MASK, VM_MAP_PAGE_MASK(target_map)));
+ 	new_object = vm_object_allocate(size, VM_MAP_SERIAL_NONE);
+ 	assert(new_object);
+ 
+@@ -16519,6 +16526,37 @@ vm_map_copy_trim(
+ 	copy_map->cpy_hdr.page_shift = copy_page_shift;
+ }
+ 
++/*
++ * A copy holds whole pages of the map it came from.  In a map of smaller
++ * pages it keeps the pages its data is on: whoever unmaps the data knows of
++ * no others.
++ */
++static void
++vm_map_copy_trim_to_target(
++	vm_map_copy_t   copy_map,
++	vm_map_t        target_map)
++{
++	uint16_t        target_page_shift = (uint16_t)VM_MAP_PAGE_SHIFT(target_map);
++	vm_map_offset_t target_page_mask = VM_MAP_PAGE_MASK(target_map);
++	vm_map_offset_t copy_page_mask = VM_MAP_COPY_PAGE_MASK(copy_map);
++	vm_map_size_t   size = copy_map->size;
++	vm_map_offset_t start, data_start, data_end, end;
++
++	start = vm_map_trunc_page(copy_map->offset, copy_page_mask);
++	data_start = vm_map_trunc_page(copy_map->offset, target_page_mask);
++	data_end = vm_map_round_page(copy_map->offset + size, target_page_mask);
++	end = vm_map_round_page(copy_map->offset + size, copy_page_mask);
++
++	if (data_end < end) {
++		vm_map_copy_trim(copy_map, target_page_shift, data_end - start, end - start);
++	}
++	if (start < data_start) {
++		vm_map_copy_trim(copy_map, target_page_shift, 0, data_start - start);
++	}
++	copy_map->size = size;
++	copy_map->cpy_hdr.page_shift = target_page_shift;
++}
++
+ /*
+  * Make any necessary adjustments to "copy_map" to allow it to be
+  * mapped into "target_map".

@@ -144,13 +144,10 @@ def driver_firmware():
 
 def display_override(work):
     """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
-    driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
-    display = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']
-    width, height = display['panel']['active']
-    hidpi = display['hidpi']
+    driver publishes. Each mode is the 2x backing of one size, two big-endian 32-bit numbers."""
+    hidpi = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']['hidpi']
     vendor, product = hidpi['vendor_id'], hidpi['product_id']
-    modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
-             for pct in hidpi['scales_percent']]
+    modes = [struct.pack('>II', 2 * w, 2 * h) for w, h in hidpi['logical_sizes']]
     source = work / 'display-override.plist'
     source.write_bytes(plistlib.dumps({'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4,
                                        'scale-resolutions': modes}))
@@ -321,26 +318,8 @@ def _final_trustcache(work, inputs, cache_stage):
                     system = system_path
                 else:
                     pc['evict'](cache_root, 'root-inventory', root_inv_key)
-            prev_env = dict(os.environ)
-            try:
-                if inputs is not None:
-                    tools_lock = tomllib.loads((PROJECT / 'pins/image-tools.lock.toml').read_text())
-                    volumes_mod = runpy.run_path(str(SUPPORT / 'volumes.py'))
-                    need_headers = not os.environ.get('APFS_PREBUILT_DIR')
-                    if need_headers:
-                        runpy.run_path(str(PROJECT / 'tools/build'))['container_image'](inputs, work)
-                    os.environ['APFS_GUEST_ROOT'] = str(volumes_mod['prepare_guest'](
-                        work, inputs, tools_lock['guest'], need_headers=need_headers))
-                    for name in ('apfsprogs', 'linux-apfs-rw'):
-                        pin = tools_lock[name]
-                        archive = inputs / (name + '-' + pin['commit'][:8] + '.tar.gz')
-                        if archive.is_file() and pin['archive_env'] not in os.environ:
-                            os.environ[pin['archive_env']] = str(archive)
-                inventory = trust_gate.scan(root, data, work, trust_gate.prepare_scanner(work), root_inventory=system,
-                                            project_image=project)
-            finally:
-                os.environ.clear()
-                os.environ.update(prev_env)
+            volumes = runpy.run_path(str(SUPPORT / 'volumes.py'))
+            inventory = volumes['scan_inventory'](work, inputs, root, data, project, system)
             if root_inv_key and system_path.is_file():
                 pc['store_tree'](cache_root, 'root-inventory', root_inv_key,
                                  [('root-inventory.json', system_path)], private=True)

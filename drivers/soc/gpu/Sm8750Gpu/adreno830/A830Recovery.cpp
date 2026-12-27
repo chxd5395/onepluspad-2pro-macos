@@ -237,7 +237,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
     if(lost()) {
         if(faultPending())__atomic_store_n(&pendingCause_,uint8_t(A830FaultNone),__ATOMIC_RELEASE);
         __atomic_store_n(&running_,false,__ATOMIC_RELEASE);
-        return A830ReturnNotResponding;
+        return kIOReturnNotResponding;
     }
     __atomic_store_n(&running_,true,__ATOMIC_RELEASE);
     const uint64_t begin=env_.nowNs(env_.context);

@@ -107,7 +107,7 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
 Specifications only for level 5 (behaviour and wire facts; no code, comment or table copied): the Ubuntu kernel
 yzddmr6/linux-sm8750-piano piano/dev 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01 (GPL-2.0), read for what the WLAN firmware expects
 and in which order — drivers/net/wireless/ath/ath12k/qmi.c and qmi.h (the WLFW message identifiers, each field's tag and type, the
-order of the exchange, the memory-region types and the "ask again in smaller pieces" fallback, the board-file and trace-configuration
+order of the exchange, the memory-region types, the board-file and trace-configuration
 segmentation at 6144 bytes, the host capability bits of a platform with an internal sleep clock, the feature bits of this chip's
 entry), ath12k/wifi7/mhi.c (this chip's MHI configuration: the two IPC router channels 20 and 21, 64 elements each, on the second
 event ring, 8 KiB buffers), ath12k/wifi7/ce.c and ath12k/wifi7/hw.c (the nine copy-engine pipes, the fourteen service-to-pipe

@@ -9,6 +9,8 @@
 #include "AppleInfraProtocol26C91.h"
 #include "Sm8750AirLinkState.h"
 
+#include <net/kpi_interface.h>
+
 class IO80211Controller;
 
 #define SM8750_INFRA_IMPL_getCHANNEL 1
@@ -28,10 +30,13 @@ public:
   // Non-virtual lifecycle helpers invoked on Sm8750AirLinkController::start()/stop().
   bool initShadow(IO80211Controller *controller);
   void detachShadow();
+  // Takes the name of the station interface, which getVIRTUAL_IF_PARENT reports as awdl0's parent.
+  bool adoptBSDName(const char *name);
 
-  // Overridden IO80211SkywalkInterface / IO80211InfraInterface slots
-  // (22, 366, 367, 381, 382, 383, 385, 386, 387, 388, 389, 390, 439).
+  // Overridden IOSkywalkNetworkInterface / IO80211SkywalkInterface / IO80211InfraInterface slots
+  // (22, 293, 366, 367, 381, 382, 383, 385, 386, 387, 388, 389, 390, 439).
   void free() override;
+  __ifnet *getBSDInterface() const override;
   void postMessage(unsigned int, void *, unsigned long, bool) override;
   void postMessageOutOfOrder(unsigned int, void *, unsigned long, bool) override;
   IO80211LinkState linkState() override;
@@ -64,4 +69,5 @@ public:
 
 private:
   IO80211Controller *controller_ = nullptr;
+  ifnet_t namingIfnet_ = nullptr;  // set only inside adoptBSDName()
 };

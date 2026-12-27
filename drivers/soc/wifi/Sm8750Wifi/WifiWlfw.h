@@ -12,7 +12,7 @@
 //   504 host capability            request 0x0034                   -> what this host is: one client, the chip's internal sleep
 //                                                                     clock, board-file and microcode support, the feature list
 //   505 the firmware asks for memory   indication 0x0035            <- a list of regions it wants in our memory
-//   506 answer with the addresses  request 0x0036                   -> one address per region (or "ask again in smaller pieces")
+//   506 answer with the addresses  request 0x0036                   -> one address per region
 //   507 the firmware's memory is ready indication 0x0037            <-
 //   508 capability of the chip     request 0x0024, empty            -> chip, board and firmware identities
 //   509 the regulatory database    request 0x0025 in 6 KiB segments -> regdb_xiaomi.bin from the stock partition
@@ -213,7 +213,6 @@ struct WlfwClient {
   // the memory the firmware asked for
   WlfwMemRegion regions[kWlfwMaxMemSegments];
   uint32_t regionCount = 0, regionBytes = 0, regionGiven = 0, memRequests = 0;
-  bool memDelayed = false;
   // The firmware does not have to wait for our answer before it speaks: an indication may arrive while the response of the step
   // before it is still outstanding. Each of the three is remembered, and the step that waits for it then finds it already there.
   bool pendingMemRequest = false, pendingMemReady = false, pendingFwReady = false;
@@ -423,21 +422,17 @@ inline void wlfwBuildCfg(QmiWriter &w, const uint32_t *shadow, unsigned shadowCo
   }
 }
 
-// The answer to the firmware's memory request: one entry per region with the address it was given, or — when a region this driver
-// does answer did not fit the window and is larger than the service's chunk limit — the empty form, which asks the firmware to
-// request the same memory again in smaller pieces (its own driver's fallback, and the only one that can work here: the window is
-// one contiguous range this driver never grows).
+// The answer to the firmware's memory request: one entry per region with the address it was given.
 inline void wlfwBuildRespondMem(QmiWriter &w, const WlfwClient &c)
 {
   qmiTlvBegin(w, 0x01);
-  qmiLe(w, c.memDelayed ? 0u : c.regionCount, 1);
-  if (!c.memDelayed)
-    for (uint32_t i = 0; i < c.regionCount; ++i) {
-      qmiLe(w, c.regions[i].address, 8);
-      qmiLe(w, c.regions[i].size, 4);
-      qmiLe(w, c.regions[i].type, 4);
-      qmiLe(w, 0, 1);                      // restore: this driver never reuses a region across a firmware restart
-    }
+  qmiLe(w, c.regionCount, 1);
+  for (uint32_t i = 0; i < c.regionCount; ++i) {
+    qmiLe(w, c.regions[i].address, 8);
+    qmiLe(w, c.regions[i].size, 4);
+    qmiLe(w, c.regions[i].type, 4);
+    qmiLe(w, 0, 1);                      // restore: this driver never reuses a region across a firmware restart
+  }
   qmiTlvEnd(w);
 }
 
@@ -607,7 +602,6 @@ inline bool readMemRequest(WlfwClient &c, const QmiMessage &m)
   c.regionCount = 0;
   c.regionBytes = 0;
   c.regionGiven = 0;
-  c.memDelayed = false;
   for (uint32_t i = 0; i < count; ++i) {
     WlfwMemRegion region;
     region.size = uint32_t(qmiTake(r, 4));
@@ -623,15 +617,8 @@ inline bool readMemRequest(WlfwClient &c, const QmiMessage &m)
     c.regionBytes += region.size;
     if (region.size && wlfwMemWanted(region.type)) {
       region.address = c.io.memory(c.io.ctx, region.size, &region.va);
-      if (!region.address) {
-        if (region.size > kWlfwChunkLimit) {
-          c.memDelayed = true;   // too big for the window: ask the firmware to come back with smaller pieces
-        } else {
-          return fail(c, kWlfwErrMemory), false;
-        }
-      } else {
-        c.regionGiven += region.size;
-      }
+      if (!region.address) return fail(c, kWlfwErrMemory), false;
+      c.regionGiven += region.size;
     }
     c.regions[c.regionCount++] = region;
   }
@@ -738,13 +725,7 @@ inline int wlfwReceive(WlfwClient &c, const uint8_t *data, uint32_t length)
     wlfwEnter(c, kWlfwStepMemRequest);
     return c.step;
   case kWlfwStepRespondMem:
-    if (!resultOk(c, m)) {
-      // The empty form is refused on purpose: the firmware comes back with smaller regions.
-      if (!c.memDelayed) return fail(c, kWlfwErrResult), c.step;
-      c.memDelayed = false;
-      wlfwEnter(c, kWlfwStepMemRequest);
-      return c.step;
-    }
+    if (!resultOk(c, m)) return fail(c, kWlfwErrResult), c.step;
     wlfwEnter(c, kWlfwStepMemReady);
     return c.step;
   case kWlfwStepChipCap:

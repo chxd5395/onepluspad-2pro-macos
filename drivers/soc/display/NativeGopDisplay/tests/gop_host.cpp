@@ -462,33 +462,33 @@ static void testLayers()
   w = {};
   w.mask = 0x2;   // the cursor shows up at (100, 50)
   w.surface[1] = K;
-  w.x1 = 100;
-  w.y1 = 50;
+  w.cursor.destination.x = 100;
+  w.cursor.destination.y = 50;
   ch = applySwap(s, w);
-  CHECK(!ch.base && ch.overlay && ch.taken[1] == K && s.surface[0] == A && s.surface[1] == K && s.x1 == 100 && s.y1 == 50);
-  w.x1 = 110;   // it moves (same surface): a change, nothing taken or released
+  CHECK(!ch.base && ch.overlay && ch.taken[1] == K && s.surface[0] == A && s.surface[1] == K && s.cursor.destination.x == 100 && s.cursor.destination.y == 50);
+  w.cursor.destination.x = 110;   // it moves (same surface): a change, nothing taken or released
   ch = applySwap(s, w);
-  CHECK(ch.overlay && !ch.taken[1] && !ch.released[1] && s.x1 == 110);
+  CHECK(ch.overlay && !ch.taken[1] && !ch.released[1] && s.cursor.destination.x == 110);
   w = {};
   w.mask = 0x1;   // a new frame; the cursor stays where it is
   w.surface[0] = B;
   ch = applySwap(s, w);
-  CHECK(ch.base && !ch.overlay && ch.released[0] == A && ch.taken[0] == B && s.surface[1] == K && s.x1 == 110);
+  CHECK(ch.base && !ch.overlay && ch.released[0] == A && ch.taken[0] == B && s.surface[1] == K && s.cursor.destination.x == 110);
   w = {};
   w.mask = 0x3;   // a frame and the cursor hidden (typing): the position is not read
   w.surface[0] = C;
-  w.x1 = 9999;
+  w.cursor.destination.x = 9999;
   ch = applySwap(s, w);
-  CHECK(ch.base && ch.overlay && ch.released[0] == B && ch.released[1] == K && !s.surface[1] && s.x1 == 110);
+  CHECK(ch.base && ch.overlay && ch.released[0] == B && ch.released[1] == K && !s.surface[1] && s.cursor.destination.x == 110);
   w = {};
   w.mask = 0x2;   // hidden again: nothing changes
   ch = applySwap(s, w);
   CHECK(!ch.overlay && !ch.base && !ch.released[1]);
   w.surface[1] = K2;   // another cursor image
-  w.x1 = -30;
-  w.y1 = -40;
+  w.cursor.destination.x = -30;
+  w.cursor.destination.y = -40;
   ch = applySwap(s, w);
-  CHECK(ch.overlay && ch.taken[1] == K2 && s.x1 == -30 && s.y1 == -40);
+  CHECK(ch.overlay && ch.taken[1] == K2 && s.cursor.destination.x == -30 && s.cursor.destination.y == -40);
   w = {};
   w.mask = 0x5;   // the display goes to sleep: layers 0 and 2 off
   ch = applySwap(s, w);
@@ -594,6 +594,124 @@ static void testJobs()
   CHECK(finishJob(b2, &done, 9) && done == 9);
   b2.serial = 8;
   CHECK(!finishJob(b2, &done, 9) && done == 8);   // an earlier job: the swap waits on
+}
+
+// The cursor over the frame on the panel while the GPU draws the job's (takeCursor), and which swaps complete then (InFlight).
+static void testCursorOvertakes()
+{
+  const int f1 = 0, f2 = 0, k1 = 0, k2 = 0;
+  Pipeline pipe;
+  LayerChange change;
+  const auto frame = [&](const void *base) {
+    SwapLayers s;
+    s.mask = 1;
+    s.surface[0] = base;
+    return pipe.swapJob(s, true, &change);
+  };
+  const auto cursor = [&](const void *image, int32_t x) {
+    SwapLayers s;
+    s.mask = 2;
+    s.surface[1] = image;
+    s.cursor.destination.x = x;
+    return pipe.swapJob(s, true, &change);
+  };
+  const auto both = [&](const void *base, const void *image) {
+    SwapLayers s;
+    s.mask = 3;
+    s.surface[0] = base;
+    s.surface[1] = image;
+    return pipe.swapJob(s, true, &change);
+  };
+  // the surfaces a job holds references to, as counts that must not change in sum
+  std::map<const void *, int> refs;
+  const auto hold = [&](const Job &j, int n) {
+    if (j.base) refs[j.base] += n;
+    if (j.overlay) refs[j.overlay] += n;
+  };
+  const auto balanced = [&] {
+    for (const auto &r : refs)
+      if (r.second) return false;
+    return true;
+  };
+  CHECK(!frame(&f1).ordered && cursor(&k1, 1).ordered);            // shown
+  CHECK(!cursor(&k1, 2).ordered && !cursor(&k2, 2).ordered);       // moved, another image
+  CHECK(both(&f1, &k1).ordered && !frame(&f1).ordered);            // with a frame
+  CHECK(cursor(nullptr, 0).ordered && cursor(&k1, 3).ordered);     // hidden, shown again
+
+  Slot slot;
+  Busy busy;
+  Job displaced, job;
+  offer(slot, frame(&f1), &displaced);
+  takeJob(slot, busy, &job);
+  CHECK(!takeCursor(slot, busy, job).show);                        // no cursor changed
+  // a cursor swap alone: the job does it, and hands over what the slot held
+  const Job move = cursor(&k2, 4);
+  offer(slot, move, &displaced);
+  hold(job, 1);
+  hold(slot.job, 1);
+  CursorTaken t = takeCursor(slot, busy, job);
+  CHECK(t.show && !t.shared && !slot.busy && job.overlay == &k2 && job.cursor.destination.x == 4 && job.kind == Job::kFull);
+  CHECK(job.content != move.content && job.newestContent() == move.content);   // the frame is still to be counted
+  CHECK(job.serial == move.serial && busy.serial == move.serial && busy.cursor == move.serial && busy.overlay == &k2);
+  hold(job, -1);
+  hold(t.dropped, -1);
+  CHECK(balanced());
+  CHECK(takeCursor(slot, busy, job).show);                         // refused: still to show
+  job.overlayChanged = false;
+  CHECK(!takeCursor(slot, busy, job).show);                        // shown: not again
+  // merged into a newer frame that waits: that one stays, its cursor shown once
+  const uint64_t serial = job.serial;
+  offer(slot, frame(&f2), &displaced);
+  const Job later = cursor(&k1, 5);
+  offer(slot, later, &displaced);
+  hold(job, 1);
+  hold(slot.job, 1);
+  t = takeCursor(slot, busy, job);
+  CHECK(slot.job.content == later.content && job.newestContent() == move.content);   // the slot's frame, too
+  CHECK(t.show && t.shared && slot.busy && slot.job.base == &f2 && slot.job.overlay == &k1 && !slot.job.overlayChanged);
+  CHECK(job.base == &f1 && job.overlay == &k1 && job.serial == serial && busy.serial == serial && busy.cursor == later.serial);
+  refs[job.overlay]++;   // the reference 'shared' asks for
+  hold(job, -1);
+  hold(slot.job, -1);
+  hold(t.dropped, -1);
+  CHECK(balanced());
+  job.overlayChanged = false;
+  CHECK(!takeCursor(slot, busy, job).show);
+  // hidden and drawn into the waiting frame, also when a move follows: nothing of it goes ahead
+  offer(slot, both(&f1, nullptr), &displaced);
+  CHECK(!takeCursor(slot, busy, job).show && job.overlay == &k1);
+  offer(slot, cursor(&k2, 6), &displaced);
+  offer(slot, cursor(&k2, 7), &displaced);
+  CHECK(!takeCursor(slot, busy, job).show && job.overlay == &k1 && slot.busy);
+  // nor past a job that is itself such a change
+  takeJob(slot, busy, &job);
+  offer(slot, cursor(&k2, 8), &displaced);
+  CHECK(job.ordered && !takeCursor(slot, busy, job).show && slot.busy);
+  // a cursor swap the job took along with its frame
+  Slot s2;
+  offer(s2, frame(&f1), &displaced);
+  offer(s2, cursor(&k1, 9), &displaced);
+  takeJob(s2, busy, &job);
+  CHECK(takeCursor(s2, busy, job).show && busy.cursor == job.serial);
+
+  int swaps[6];
+  InFlight<int, 4> list;
+  InFlight<int, 4>::Entry e;
+  list.push({&swaps[0], 0, 1, 0});
+  list.push({&swaps[1], 1, 2, 0});
+  CHECK(list.popDone(2, 0, &e) && e.serial == 1 && list.popDone(2, 0, &e) && e.serial == 2 && list.empty());   // now the ring wraps
+  list.push({&swaps[2], 2, 3, 0});
+  list.push({&swaps[3], 3, 4, 0, true});
+  list.push({&swaps[4], 4, 5, 0});
+  list.push({&swaps[5], 5, 6, 0, true});
+  CHECK(!list.popDone(2, 3, &e) && list.full());
+  list.readers = 1;
+  CHECK(!list.popDone(2, 6, &e));
+  list.readers = 0;
+  CHECK(list.popDone(2, 6, &e) && e.serial == 4 && e.swap == &swaps[3]);
+  CHECK(list.popDone(2, 6, &e) && e.serial == 6 && list.count == 2 && list.lastSerial() == 5);
+  CHECK(!list.popDone(2, 6, &e));   // the frames wait for theirs
+  CHECK(list.popDone(5, 6, &e) && e.serial == 3 && list.popDone(5, 6, &e) && e.serial == 5 && list.empty());
 }
 
 // --------------------------------------------------------------------------------------------------------------------- panel
@@ -756,9 +874,9 @@ static void testRefresh()
   w = {};
   w.mask = 2;
   w.surface[1] = &k;
-  w.x1 = 5;
+  w.cursor.destination.x = 5;
   job = pipe.swapJob(w, false, &ch);
-  CHECK(job.kind == Job::kCursor && job.overlay == &k && job.base == &a && job.x1 == 5 && pipe.refreshLeft == kRefreshTicks - 1);
+  CHECK(job.kind == Job::kCursor && job.overlay == &k && job.base == &a && job.cursor.destination.x == 5 && pipe.refreshLeft == kRefreshTicks - 1);
   w = {};
   w.mask = 4;   // layer 2 only: no job
   job = pipe.swapJob(w, false, &ch);
@@ -989,6 +1107,7 @@ struct Surface {
   bool claimed = false;   // WindowServer is drawing it for a swap not yet submitted
   int64_t readFrom = -1, readUntil = -1;
   int frame = 0;
+  bool pointer = false;   // the pointer is drawn into it
   uint32_t written = 0;   // the fence of its newest write, of those submitted
 };
 struct Config {
@@ -1014,6 +1133,10 @@ struct Config {
   int64_t shotEvery = 0, shotCopy = 12000;   // a screenshot of the flipped surface this often (0: none), and how long it reads
   bool shotHolds = true;                     // no swap completes while one reads (InFlight::readers)
   bool cursor = true;
+  bool hwCursor = false;     // flip mode: the DPU shows layer 1 over the frame, and the fence wait has no guard
+  // WindowServer now and then draws the pointer into its frames instead of layer 1, and goes back: 1, each time in one swap of both
+  // layers; 2, in two swaps
+  int handover = 0;
   bool priorityCursor = false;   // the family puts cursor-only swaps at the head of its queue (queue_move_entry_gated)
 };
 struct Result {
@@ -1025,6 +1148,10 @@ struct Result {
   unsigned damageCopies = 0, auditTrips = 0, auditPoints = 0, periodic = 0, familyDrops = 0, gaps = 0;
   unsigned shots = 0, shotsTorn = 0, flippedDuringShot = 0;
   int64_t damageArea = 0, copiedArea = 0;   // pixels composed by damage copies / by every frame's composition
+  unsigned overtakes = 0, repeats = 0;   // cursor flips while a frame waits, those that showed no newer swap
+  unsigned wrongPointers = 0;            // two pointers on the panel, or none
+  unsigned staleCursors = 0;             // flips to a cursor surface WindowServer has back
+  int64_t pointerGap = 0;                // the longest time a cursor swap waited to be shown, once the pointer is on the panel
   bool finalMatches = false;
 };
 
@@ -1098,6 +1225,7 @@ private:
   struct Waiting {
     FamilySwap swap;
     uint64_t job = 0;   // its own job's serial (0: none)
+    bool done = false;
   };
   InFlight<Waiting, 16> inFlight;   // programmed, waiting for their jobs (NativeGopDisplay's fInFlight)
   LayerState shown;   // what the family has on screen (completed swaps)
@@ -1111,7 +1239,9 @@ private:
   bool copyBusy = false;
   uint64_t vblGeneration = 0;
   unsigned framesThisCall = 0;
-  const void *flippedSurface = nullptr;
+  const void *flippedSurface = nullptr, *flippedCursor = nullptr;
+  int32_t flippedX = 0, flippedY = 0;
+  uint64_t cursorSerial = 0;
   // the GPU
   uint32_t submitted = 0, retired = 0;
   int64_t gpuBusyUntil = 0;
@@ -1152,7 +1282,7 @@ private:
   void markWrite(Surface &s)
   {
     if (now >= s.readFrom && now < s.readUntil) result.torn++;   // the copy thread is reading it
-    if (&s == flippedSurface) result.torn++;                      // the DPU scans it
+    if (&s == flippedSurface || &s == flippedCursor) result.torn++;   // the DPU scans it
     if (&s == shotSurface) result.shotsTorn++;
   }
   // ---------------------------------------------------------------- a screenshot (NativeGopDisplay's shotSysctl)
@@ -1199,6 +1329,7 @@ private:
       lastUse[s.id] = now;
       s.claimed = true;
       const int frame = ++frameNumber;
+      s.pointer = cfg.handover && frame / 4 % 2;
       const int64_t start = std::max(now, gpuBusyUntil), end = start + cfg.gpuMin + int64_t(random() % (cfg.gpuMax - cfg.gpuMin + 1));
       gpuBusyUntil = end;
       const uint32_t fence = ++submitted;
@@ -1245,19 +1376,39 @@ private:
         l.mask = 1;
         l.surface[0] = &s;
         l.dirty = dirty;
+        const bool change = cfg.handover && s.pointer != pointerDrawn;
+        pointerDrawn = s.pointer;
+        SwapLayers c;
+        c.mask = 2;
+        c.surface[1] = pointerDrawn ? nullptr : &surfaces[cfg.buffers + cursorImage];
+        c.cursor.destination.x = cursorX;
+        c.cursor.destination.y = cursorY;
+        if (change && cfg.handover == 1) {
+          l.mask = 3;
+          l.surface[1] = c.surface[1];
+          l.cursor.destination.x = c.cursor.destination.x;
+          l.cursor.destination.y = c.cursor.destination.y;
+        }
+        if (change && cfg.handover == 2 && pointerDrawn) submit(c);
         submit(l);
+        if (change && cfg.handover == 2 && !pointerDrawn) submit(c);
       });
       result.frames++;
     }
     at(now + cfg.frameMin + int64_t(random() % (cfg.frameMax - cfg.frameMin + 1)), [this] {wsFrame();});
   }
+  bool pointerDrawn = false;   // the frames submitted last have the pointer in them
   void wsCursor()
   {
     if (now > cfg.duration) return;
+    if (pointerDrawn) {
+      at(now + 8000, [this] {wsCursor();});
+      return;
+    }
     SwapLayers l;
     l.mask = 2;
     const unsigned roll = random() % 40;
-    if (roll == 0) cursorVisible = !cursorVisible;
+    if (roll == 0 && !cfg.hwCursor) cursorVisible = !cursorVisible;
     if (roll == 1) {   // another image, drawn by the CPU into the cursor surface not in use
       Surface &next = surfaces[cfg.buffers + (cursorImage ^ 1)];
       if (!inUse(&next)) {
@@ -1271,8 +1422,8 @@ private:
     if (cursorX < -20 || cursorX > int(kW) + 4) cursorDx = -cursorDx;
     if (cursorY < -20 || cursorY > int(kH) + 4) cursorDy = -cursorDy;
     l.surface[1] = cursorVisible ? &surfaces[cfg.buffers + cursorImage] : nullptr;
-    l.x1 = cursorX;
-    l.y1 = cursorY;
+    l.cursor.destination.x = cursorX;
+    l.cursor.destination.y = cursorY;
     submit(l);
     at(now + 8000, [this] {wsCursor();});
   }
@@ -1303,15 +1454,15 @@ private:
   void complete(const FamilySwap &swap, uint64_t ownJob)
   {
     // the rule of defer=2 (and flip mode): the swap's own job is done before the swap completes
-    if ((cfg.defer == kDeferAlways || cfg.flipMode) && ownJob && doneSerial < ownJob) result.earlyCompletions++;
+    if ((cfg.defer == kDeferAlways || cfg.flipMode) && ownJob && doneSerial < ownJob && cursorSerial < ownJob) result.earlyCompletions++;
     if (completedAny && int32_t(swap.id - lastCompleted) <= 0) result.outOfOrder++;
     completedAny = true;
     lastCompleted = swap.id;
     for (unsigned i = 0; i < kLayers; i++)
       if (swap.layers.mask >> i & 1) shown.surface[i] = swap.layers.surface[i];
     if (swap.layers.mask & 2 && swap.layers.surface[1]) {
-      shown.x1 = swap.layers.x1;
-      shown.y1 = swap.layers.y1;
+      shown.cursor.destination.x = swap.layers.cursor.destination.x;
+      shown.cursor.destination.y = swap.layers.cursor.destination.y;
     }
   }
   bool completedAny = false;
@@ -1360,12 +1511,13 @@ private:
     const Job job = pipe.swapJob(current.layers, cfg.flipMode, &change);
     const uint64_t ownJob = job.kind != Job::kNone ? job.serial : 0;
     if (change.base) framesThisCall++;
+    if (change.overlay) unshown.push_back({ownJob, now});
     const Admission a = admitSwap(slot, busy, job, change, cfg.flipMode ? uint32_t(kDeferAlways) : cfg.defer);
     if (a.abortBusy) abortRefresh();
     const uint64_t waitSerial = a.waitSerial > inFlight.lastSerial() ? a.waitSerial : inFlight.lastSerial();
     if (inFlight.mustWait(waitSerial, doneSerial)) {
-      waiting.push_back({current, ownJob});
-      inFlight.push({&waiting.back(), current.id, waitSerial, 0});
+      waiting.push_back({current, ownJob, false});
+      inFlight.push({&waiting.back(), current.id, waitSerial, 0, job.kind == Job::kCursor && !job.ordered});
       pipe.pending = true;
       result.deferred++;
     } else {
@@ -1380,11 +1532,12 @@ private:
   {
     decltype(inFlight)::Entry e;
     bool any = false;
-    while (inFlight.popDone(doneSerial, &e)) {
+    while (inFlight.popDone(doneSerial, cursorSerial, &e)) {
       complete(e.swap->swap, e.swap->job);
+      e.swap->done = true;
       any = true;
     }
-    while (!waiting.empty() && (inFlight.empty() || &waiting.front() != inFlight.front().swap)) waiting.pop_front();
+    while (!waiting.empty() && waiting.front().done) waiting.pop_front();
     if (!any) return;
     if (inFlight.empty()) pipe.swapDone(flipped);
     swapBegin();
@@ -1411,6 +1564,7 @@ private:
       waitingFence = true;
       fenceWanted = needs;
       const uint64_t generation = ++fenceGeneration;
+      if (cfg.hwCursor) return waitRefresh();
       at(now + cfg.fenceTimeout, [this, generation] {
         if (waitingFence && generation == fenceGeneration) {
           waitingFence = false;
@@ -1422,6 +1576,45 @@ private:
     }
     draw(retired >= needs);
   }
+  // NativeGopDisplay's waitGpu and showCursor: once per refresh, 1 ms before it, the newest cursor over the frame on the panel
+  void waitRefresh()
+  {
+    const uint64_t generation = fenceGeneration;
+    at((now + 1000) / kVbl * kVbl + kVbl - 1000, [this, generation] {
+      if (!waitingFence || generation != fenceGeneration) return;
+      const bool shows = panelState.flipped && takeCursor(slot, busy, job).show;
+      if (!shows) return waitRefresh();
+      waitingFence = false;   // the flip holds the thread until the latch
+      at(now + 1000, [this] {
+        const bool before = flippedCursor;
+        flipCursor(job);
+        if (before != bool(flippedCursor)) result.wrongPointers++;
+        result.overtakes++;
+        if (cursorSerial == busy.cursor) result.repeats++;
+        cursorSerial = busy.cursor;
+        job.overlayChanged = false;
+        jobDone(true);
+        fenceWanted = std::max(job.base ? surf(job.base).written : 0, job.overlay ? surf(job.overlay).written : 0);
+        waitingFence = true;
+        ++fenceGeneration;
+        if (retired >= fenceWanted) wakeFence(); else waitRefresh();
+      });
+    });
+  }
+  void flipCursor(const Job &j)
+  {
+    flippedCursor = j.overlay;
+    flippedX = j.cursor.destination.x;
+    flippedY = j.cursor.destination.y;
+    if (flippedCursor && !inUse(&surf(flippedCursor))) result.staleCursors++;
+    Surface *cursor = nullptr;
+    panelState.cursor = overlayOnPanel(overlayFor(j, &cursor), kW, kH);
+    for (; !unshown.empty() && unshown.front().first <= busy.cursor; unshown.pop_front())
+      if (pointerSeen) result.pointerGap = std::max(result.pointerGap, now - unshown.front().second);
+    pointerSeen |= flippedCursor != nullptr;
+  }
+  std::deque<std::pair<uint64_t, int64_t>> unshown;   // the cursor swaps not on the panel yet: serial, when programmed
+  bool pointerSeen = false;
   void wakeFence()
   {
     if (waitingFence && retired >= fenceWanted) {
@@ -1436,8 +1629,8 @@ private:
     *cursor = j.overlay ? &surf(j.overlay) : nullptr;
     if (*cursor) {
       o.visible = true;
-      o.x = j.x1;
-      o.y = j.y1;
+      o.x = j.cursor.destination.x;
+      o.y = j.cursor.destination.y;
       const uint32_t words[6] = {2, 1, 12, 14, 3, 2};
       o.glyph = glyphRect(16, 16, words);
     }
@@ -1499,12 +1692,19 @@ private:
       const Rect on = overlayOnPanel(o, kW, kH);
       const bool fullDue = cfg.fullPeriod && lastFull && now - lastFull >= cfg.fullPeriod;
       const bool damageOk = damageAllowed(cfg.damageMode && !damageOff, job.refresh ? frameCovered : retiredNow, fullDue);
-      Plan plan = planJob(panelState, job, on, panelRect(kW, kH), damageOk);
+      Plan plan = planJob(panelState, job, on, panelRect(kW, kH), damageOk, cfg.hwCursor);
       if (plan.full && fullDue && !job.refresh && cfg.damageMode && !damageOff && !job.frameAll) result.periodic++;
       if (plan.tryFlip) {
         flipped = !(cfg.flipRefusesSome && random() % 4 == 0);
         if (flipped) {
-          flippedSurface = job.base;
+          if (!plan.cursorOnlyFlip) {
+            if (surf(job.base).writing) result.garbage++;
+            flippedSurface = job.base;
+          }
+          if (cfg.hwCursor) {
+            flipCursor(job);
+            if (cfg.handover && pointerSeen && surf(flippedSurface).pointer == bool(flippedCursor)) result.wrongPointers++;
+          }
           result.flips++;
           cost = 300;
         }
@@ -1602,13 +1802,16 @@ private:
     Overlay o;
     if (cursor) {
       o.visible = true;
-      o.x = shown.x1;
-      o.y = shown.y1;
+      o.x = shown.cursor.destination.x;
+      o.y = shown.cursor.destination.y;
       const uint32_t words[6] = {2, 1, 12, 14, 3, 2};
       o.glyph = glyphRect(16, 16, words);
     }
     if (panelState.flipped) {   // the DPU shows the base itself: only while no cursor is on the panel (one entirely off it is not)
       const bool cursorOn = !overlayOnPanel(o, kW, kH).empty();
+      if (cfg.hwCursor)
+        return flippedSurface == shown.surface[0] && panelState.cursor == overlayOnPanel(o, kW, kH) &&
+               (!cursorOn || (flippedCursor == shown.surface[1] && flippedX == shown.cursor.destination.x && flippedY == shown.cursor.destination.y));
       if (cursorOn) result.flippedWithCursor++;
       return flippedSurface == shown.surface[0] && !cursorOn;
     }
@@ -1695,6 +1898,27 @@ static void testSimulation()
       std::printf("sim cursor first: %u frames (%u with the queue in order), %u swaps, %u completed after a newer one\n", r.frames,
                   fifo.frames, r.swaps, r.outOfOrder);
   }
+  // A GPU that takes 265 ms for a frame (#563), with more frames waiting behind it: the pointer keeps moving at the
+  // refreshes, each position shown once. A pointer that goes from its layer into the frame or back is on the panel once: that change
+  // and the moves after it wait for the frame it came with, behind the one the GPU draws.
+  for (unsigned seed = 1; seed <= 6; seed++)
+    for (int handover = 0; handover < 3; handover++) {
+      Config c;
+      c.seed = seed;
+      c.flipMode = c.hwCursor = true;
+      c.handover = handover;
+      c.frameMin = c.frameMax = 8333;
+      c.gpuMin = c.gpuMax = 265000;
+      const Result r = World(c).run();
+      CHECK(r.torn == 0 && r.garbage == 0 && r.earlyCompletions == 0 && r.stalled == 0 && r.staleCursors == 0);
+      CHECK(r.finalMatches && r.idleMismatches == 0 && r.wrongPointers == 0 && r.repeats == 0);
+      CHECK(r.overtakes > (handover ? 20u : 100u));
+      CHECK(r.pointerGap <= (handover ? 2 * c.gpuMax : 0) + 3 * sim::kVbl);
+      if (!handover) CHECK(r.outOfOrder > 0);
+      if (seed == 1)
+        std::printf("sim slow GPU, DPU cursor, handover %d: %u frames, %u cursor flips while one waited, a cursor swap waited at most "
+                    "%lld us, %u behind\n", handover, r.frames, r.overtakes, (long long)r.pointerGap, r.behind);
+    }
   // Screenshots while every refresh brings a new frame: nobody draws into the surface one reads, and the flips go on.
   for (unsigned seed = 1; seed <= 6; seed++)
     for (unsigned buffers : {2u, 3u}) {
@@ -2422,6 +2646,7 @@ int main()
   testCompose();
   testLayers();
   testJobs();
+  testCursorOvertakes();
   testPanel();
   testRefresh();
   testDamage();

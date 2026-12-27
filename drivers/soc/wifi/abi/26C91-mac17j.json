@@ -5915,6 +5915,7 @@
   "__ZN23IO80211SkywalkInterface16getInterfaceRoleEv": "0xfffffe000a683a34",
   "__ZN23IO80211SkywalkInterface14setInterfaceIdEj": "0xfffffe000a688108",
   "__ZN23IO80211SkywalkInterface14getInterfaceIdEv": "0xfffffe000a683b14",
+  "__ZN23IO80211SkywalkInterface10getBSDNameEv": "0xfffffe000a683b24",
   "__ZN23IO80211SkywalkInterface11postMessageEjPvmb": "0xfffffe000a686ac0",
   "__ZN22IO80211AWDLPeerManager13withInterfaceEP23IO80211VirtualInterfaceP10ether_addr": "0xfffffe000a51c714",
   "__ZN18IOSkywalkInterface10gMetaClassE": "0xfffffe000cc805d8",

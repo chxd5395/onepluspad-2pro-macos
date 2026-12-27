@@ -13,7 +13,8 @@
     "com.apple.kpi.mach": "18.0.0",
     "com.apple.kpi.private": "18.0.0",
     "com.apple.kpi.unsupported": "18.0.0",
-    "org.erhai.driver.ErhaiAdsp": "1.0.0"
+    "org.erhai.driver.ErhaiAdsp": "1.0.0",
+    "com.apple.iokit.IOHIDFamily": "2.0.0"
   },
   "personalities": {
     "ErhaiPower": {
@@ -23,5 +24,14 @@
       "IOProbeScore": 100,
       "IOMatchCategory": "ErhaiPower"
     }
+  },
+  "vtable": {
+    "class": "ErhaiPowerHidService",
+    "base": "IOHIDEventService",
+    "base_kext": "com.apple.iokit.IOHIDFamily",
+    "slots": 326,
+    "ignore_slots": [
+      16
+    ]
   }
 }

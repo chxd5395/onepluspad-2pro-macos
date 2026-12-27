@@ -37,7 +37,7 @@
  *   CX_MISC 属 CX，S1 第 9 步之后可访问（ARCH 4.2.2）。
  * 访问宽度：全部 32 位，唯一例外是 SMMU 的 TLBIVA/TLBIVAA/TLBIVAL/TLBIVAAL，必须单条 64 位存储（ARCH 4.5.2）。
  * 只记录、不作判据（ARCH 第 10 节）：sGFSR、CB FSR、CP_RB_RPTR/WPTR 初值、CP_SQE_CNTL 读回、GMU AO bit3/bit5、
- *   GMU2HOST bit23、GPU_CX_BUSY_STATUS、CX_MISC_GFX_PWR_CLK_STATUS、SW_FUSE_VALUE；这些宏的注释里标“只记录”。
+ *   GMU2HOST bit23、GPU_CX_BUSY_STATUS、CX_MISC_GFX_PWR_CLK_STATUS；这些宏的注释里标“只记录”。
  *
  * 不在这里的东西：非上下文表、保护表、GBIF CX 表、AO HWCG 表、双三次权重、pwrup/ifpc/dyn 表在生成的 A830HwInit.h；
  *   各 bin 档位表、DDR/CNOC/GMU 档表在 platform/sm8750/Sm8750GpuLevels.h（生成，经 Adreno830Board 传入）；
@@ -422,6 +422,7 @@
 #define A830_HIGHEST_BANK_BIT           16u
 #define A830_MIN_ACCESS_LENGTH          32u            /* 所以 min_acc_len_64b = 0 */
 #define A830_UBWC_SWIZZLE               6u             /* 二级、三级 swizzle 都开（bit1|bit2） */
+#define A830_SHADER_PROCESSORS          6u             /* Mesa freedreno_devices.py: num_ccu */
 #define A830_UBWC_MACROTILE_MODE        1u
 #define A830_UBWC_HBB                   (A830_HIGHEST_BANK_BIT - 13u)   /* 3 */
 #define A830_UBWC_HBB_LO                (A830_UBWC_HBB & 3u)
@@ -636,7 +637,7 @@
 #define A8XX_CX_MISC_AO_COUNTER_LO      0x27880u       /* S4 第一步用 CNTVCT 播种，每次开机一次（ARCH 4.4.2） */
 #define A8XX_CX_MISC_AO_COUNTER_HI      0x27881u
 #define A8XX_CX_MISC_GFX_PWR_CLK_STATUS 0x27883u       /* 只记录：bit3 GX_GDSC_POWER_OFF，bit4 GX_CLK_OFF；不作门槛 */
-#define A8XX_CX_MISC_SW_FUSE_VALUE      0x27C00u       /* 只记录：SCM 之后读 */
+#define A8XX_CX_MISC_SW_FUSE_VALUE      0x27C00u       /* SCM 之后读，光追位进 GpuInfo */
 #define A8XX_CX_MISC_SW_FUSE_FREQ_LIMIT_STATUS 0x27C05u /* 只记录：[8:0] FINALFREQLIMIT，bit24 SOFTSKUDISABLED */
 #define A8XX_CX_MISC_INT_GPU_CC_IRQ     (1u << 31)
 #define A8XX_CX_MISC_SW_FUSE_FASTBLEND  (1u << 0)
@@ -762,6 +763,9 @@
 /* 上下文 bank：CBn = (全局页数 + n) × 4 KiB，全局页数 = 2 << IDR1[30:28]；SM8750 为 32 页，CB0 0x3DC0000、CB2 0x3DC2000 */
 #define A830_SMMU_GLOBAL_PAGES(idr1)    (2u << (((uint32_t)(idr1) >> 28) & 7u))
 #define A830_SMMU_CB_OFF(global_pages, n) (((uint32_t)(global_pages) + (uint32_t)(n)) * A830_SMMU_PAGE_BYTES)
+#define A830_SMMU_PRR_CFG_LADDR         0x6008u        /* ARM_SMMU_GFX_PRR_CFG_LADDR（Linux arm-smmu.h）：写入被丢弃的那一页的物理地址 */
+#define A830_SMMU_PRR_CFG_UADDR         0x600Cu
+#define A830_SMMU_ACTLR_PRR             (1u << 5)      /* GFX_ACTLR_PRR（Linux arm-smmu-qcom.c） */
 #define A830_SMMU_CB_SCTLR              0x000u
 #define A830_SMMU_CB_ACTLR              0x004u
 #define A830_SMMU_CB_RESUME             0x008u

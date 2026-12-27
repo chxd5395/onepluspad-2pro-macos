@@ -1060,7 +1060,7 @@ IOReturn A830Gmu::pollFatal()
 
 /* --- kernel services -------------------------------------------------------------------------------------------------- */
 
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 #include "NativeAdrenoKernelTime.h"
 #include <kern/thread_call.h>
 

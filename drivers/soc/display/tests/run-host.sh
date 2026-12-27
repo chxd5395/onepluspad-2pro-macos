@@ -168,6 +168,6 @@ $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
   "drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp" -o "$OUT/dpu_pcc_host"
 "$OUT/dpu_pcc_host"
 
-$CXX_BIN -std=c++20 -O2 $FLAGS -Idrivers/common/include -I"drivers/soc/display/NativeGopDisplay" \
+$CXX_BIN -std=c++20 -O2 $FLAGS -I"$TURNIPMETAL_SOURCE" -Idrivers/common/include -I"drivers/soc/display/NativeGopDisplay" \
   "drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp" -o "$OUT/gop_host"
 "$OUT/gop_host"

@@ -158,8 +158,8 @@ static void testFailedRecovery()
     CHECK(gRecovery.recover(A830FaultHang,0)!=kIOReturnSuccess);
     gOps.calls.clear();
     gRecovery.report(A830FaultHang,4);
-    CHECK(!gRecovery.pending() && gRecovery.recover(A830FaultHang,4)==A830ReturnNotResponding && gOps.calls.empty());
-    CHECK(gPower.acquire()==A830ReturnNotResponding);
+    CHECK(!gRecovery.pending() && gRecovery.recover(A830FaultHang,4)==kIOReturnNotResponding && gOps.calls.empty());
+    CHECK(gPower.acquire()==kIOReturnNotResponding);
 }
 
 static void testReports()
@@ -251,7 +251,7 @@ static void testSlumberInteraction()
     CHECK(gPower.waitStill());
     gPower.setTarget(1,2);
     gOps.fail["gmuStart"]=kIOReturnTimeout;
-    CHECK(gPower.acquire()==A830ReturnNotResponding && gRecovery.pending() && gPower.phase()==A830PowerRecovering);
+    CHECK(gPower.acquire()==kIOReturnNotResponding && gRecovery.pending() && gPower.phase()==A830PowerRecovering);
     /* The wake had powered CX up before the GMU failed: the recovery sees CX on and does the minimal path. */
     gOps.calls.clear();
     CHECK(gRecovery.runPending()==kIOReturnSuccess && gPower.phase()==A830PowerActive);
@@ -265,7 +265,7 @@ static void testSlumberInteraction()
     quiet();
     CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
     gOps.fail["cxPowerOn"]=kIOReturnTimeout;
-    CHECK(gPower.acquire()==A830ReturnNotResponding && gRecovery.pending());
+    CHECK(gPower.acquire()==kIOReturnNotResponding && gRecovery.pending());
     gOps.calls.clear();
     CHECK(gRecovery.runPending()==kIOReturnSuccess);
     const size_t on=gOps.index("cxPowerOn"),smmu=gOps.index("smmuRestore"),timer=gOps.index("cxTimerSeed"),gmu=gOps.index("gmuStart");

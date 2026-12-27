@@ -1014,6 +1014,29 @@ struct CoreHold {
   CoreHold() { IOLockLock(gCoreLock); }
   ~CoreHold() { IOLockUnlock(gCoreLock); }
 };
+// Runs work on a kernel thread of its own and returns its result. A cold start reads the firmware from a file, and with the file system
+// below it that does not fit into the 16 KiB stack of the system call that opens a session.
+template <typename Work> int onOwnStack(const Work &work)
+{
+  struct Call { const Work &work; int rc; bool done; } call{work, 0, false};
+  const thread_continue_t body = [](void *argument, wait_result_t) {
+    auto &c = *static_cast<Call *>(argument);
+    const int rc = c.work();
+    IOLockLock(gCoreLock);
+    c.rc = rc;
+    c.done = true;
+    IOLockWakeup(gCoreLock, &c, true);
+    IOLockUnlock(gCoreLock);
+    thread_terminate(current_thread());
+  };
+  thread_t thread = nullptr;
+  if (kernel_thread_start(body, &call, &thread) != KERN_SUCCESS) return kErrNoMemory;
+  thread_deallocate(thread);
+  IOLockLock(gCoreLock);
+  while (!call.done) IOLockSleep(gCoreLock, &call, THREAD_UNINT);
+  IOLockUnlock(gCoreLock);
+  return call.rc;
+}
 // The busy budget is what VideoToolbox must hear as "not available now", so its caller decodes in software.
 int nativeStatus(int rc) { return rc == kErrBusy ? -16 : rc; }
 
@@ -1088,11 +1111,11 @@ extern "C" int sm8750_video_native_open(uint32_t *sessionId)
   return rc;
 }
 
-extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *format)
+static int prepareDecoder(uint32_t sid, const codec::Config *format)
 {
   // All work here depends on the validated format, not an access unit. VT's
   // synchronous StartSession must finish it before item/window eligibility.
-  if (!sm8750_video_native_ready() || !format || !codec::nativeAdmitted(*format)) return -22;
+  if (!format || !codec::nativeAdmitted(*format)) return -22;
   CoreHold hold;
   const int index = gSessions.index(sid);
   if (index < 0 || gDecoders[index] || gEncoders[index]) return -22;
@@ -1156,6 +1179,11 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
     note("V9j eager-session input-ready session %08x status %d elapsed-us %llu before-dsta-reply 1 ETB %u",
          sid, rc, (unsigned long long)(nowUs() - owner->openedUs), owner->tx.r.etb);
   return nativeStatus(rc);
+}
+
+extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *format)
+{
+  return sm8750_video_native_ready() ? onOwnStack([&] { return prepareDecoder(sid, format); }) : -22;
 }
 
 extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token, bool shown)
@@ -1557,12 +1585,12 @@ extern "C" uint64_t sm8750_video_native_irq_count(void)
   return __atomic_load_n(&gIrisIrq.count, __ATOMIC_RELAXED);
 }
 
-extern "C" int sm8750_video_native_enc_prepare(uint32_t sid, const session::EncParams *params)
+static int prepareEncoder(uint32_t sid, const session::EncParams *params)
 {
-  if (!sm8750_video_native_ready() || !params) return -22;
+  if (!params) return -22;
   session::EncGeometry geom;
   if (!geom.configure(params->width, params->height, params->stage1,
-                      params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth))
+                      params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth, params->ltrCount))
     return -22;
   CoreHold hold;
   const int index = gSessions.index(sid);
@@ -1596,6 +1624,11 @@ extern "C" int sm8750_video_native_enc_prepare(uint32_t sid, const session::EncP
   return nativeStatus(rc);
 }
 
+extern "C" int sm8750_video_native_enc_prepare(uint32_t sid, const session::EncParams *params)
+{
+  return sm8750_video_native_ready() ? onOwnStack([&] { return prepareEncoder(sid, params); }) : -22;
+}
+
 extern "C" int sm8750_video_native_enc_acquire_input(uint32_t sid, uint32_t *index, uint8_t **cpu, uint32_t *capacity)
 {
   if (!index || !cpu || !capacity || !gCoreLock) return -22;
@@ -1611,13 +1644,12 @@ extern "C" void sm8750_video_native_enc_abort_input(uint32_t sid, uint32_t index
   if (NativeEncOwner *o = encoder(sid)) o->tx.abortInput(index);
 }
 
-extern "C" int sm8750_video_native_enc_submit_input(uint32_t sid, uint32_t index, uint64_t token, bool forceKeyFrame,
-                                                   uint32_t dynamicBitrate, int32_t dynamicGop, uint32_t dynamicColorInfo)
+extern "C" int sm8750_video_native_enc_submit_input(uint32_t sid, uint32_t index, uint64_t token, const session::EncFrame *frame)
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
   NativeEncOwner *o = encoder(sid);
-  return o ? o->tx.submitInput(index, token, forceKeyFrame, dynamicBitrate, dynamicGop, dynamicColorInfo) : -22;
+  return o ? o->tx.submitInput(index, token, *frame) : -22;
 }
 
 extern "C" int sm8750_video_native_enc_poll(uint32_t sid, native::EncOutput *out)
@@ -1672,16 +1704,19 @@ extern "C" int sm8750_video_native_enc_close(uint32_t sid)
   auto &core = gBringup;
   int rc = 0;
   if (owner) {
+    const int sessionRc = owner->error ? owner->error : owner->tx.stats.error;
     rc = coreError();
     if (owner->gone || (!rc && owner->residentCleanReject && !owner->attempted)) {
       rc = 0;
-    } else {
-      if (!rc) rc = owner->error ? owner->error : owner->tx.stats.error;
-      if (!rc && owner->attempted) rc = owner->tx.shutdown();
-      if (rc && restartCore(rc)) rc = 0;
+    } else if (!rc && owner->attempted && (!sessionRc || owner->tx.sessionRecoverable())) {
+      // A stream that the firmware refuses ends only its session: STOP and CLOSE fence the arena (Linux iris_common.c).
+      rc = owner->tx.shutdown(sessionRc != 0);
+    } else if (!rc) {
+      rc = sessionRc;
     }
+    if (rc && restartCore(rc)) rc = 0;
     note("V11 native enc close session %08x result %d error %d gone %u raw %u/%u bs %u/%u stop %u/%u close %u",
-         sid, rc, owner->error ? owner->error : owner->tx.stats.error, unsigned(owner->gone), owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
+         sid, rc, sessionRc, unsigned(owner->gone), owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
          owner->tx.stats.bsQueued, owner->tx.stats.bsDone,
          unsigned(owner->tx.stats.stopRawAck), unsigned(owner->tx.stats.stopBsAck),
          unsigned(owner->tx.stats.closeAck));

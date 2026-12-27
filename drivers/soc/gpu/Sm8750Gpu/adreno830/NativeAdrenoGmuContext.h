@@ -2,6 +2,7 @@
 #ifndef NATIVE_ADRENO_GMU_CONTEXT_H
 #define NATIVE_ADRENO_GMU_CONTEXT_H
 #include "GpuSpace.h"
+#include "NativeAdrenoSmmuContext.h"
 
 /* The GMU's own SMMU context (ARCHITECTURE 4.5.4 first half, 4.7.2): its 0..2 GiB space, one context bank programmed and routed through
  * the board's programmer (CB2, ASID 3, slot 1, SID 5), then the GMU memory mapped by its owner (NativeAdrenoGmuMemory, from the firmware's

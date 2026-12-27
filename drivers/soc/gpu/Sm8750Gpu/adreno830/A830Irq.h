@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef A830_IRQ_H
 #define A830_IRQ_H
-#include "A830Sched.h"
+#include "GpuPlatform.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -137,7 +137,7 @@ struct A830FaultReport {
     uint32_t smmu_fsr;       /* CB0 FSR and FAR (the snapshot hook, A830Smmu) */
     uint64_t smmu_far;
     uint64_t detail;         /* watchdog: stalled ms; GMU: GMU2HOST_INTR_INFO | AO status << 32; WPTR: retries */
-    uint64_t when;           /* a830Now() */
+    uint64_t when;           /* GpuNow() */
     bool gx_read;            /* the GX registers above were read (GX was on) */
 };
 extern "C" A830FaultReport a830_fault_last;   /* the latest global fault (host tools, registry snapshot) */
@@ -188,7 +188,7 @@ struct A830IrqStats {
     uint64_t spurious;       /* entries with status 0 */
     uint64_t errors;         /* entries with an error bit */
     uint64_t retire_calls,fault_calls;
-    uint64_t last_fence_irq; /* a830Now() of the latest bit20 */
+    uint64_t last_fence_irq; /* GpuNow() of the latest bit20 */
     uint32_t error_bits;     /* OR of every error bit seen */
     uint32_t last_status;
     uint64_t cx_events,cx_freq_limits;   /* 112: entries, GPU_CC frequency-limit events */
@@ -198,7 +198,7 @@ struct A830IrqStats {
 class A830Irq final {
     A830IrqConfig config_{};
     A830IrqGuard gpu_guard_,cx_guard_;
-    A830Call *retire_call_=nullptr,*fault_call_=nullptr,*lost_call_=nullptr;
+    GpuCall *retire_call_=nullptr,*fault_call_=nullptr,*lost_call_=nullptr;
     A830IrqStats stats_{};
     uint32_t pending_=0;          /* OR of every status the top half cleared (ARCHITECTURE 4.12.3 step 2) */
     uint32_t error_pending_=0;    /* error bits handed to faultWork */
@@ -228,7 +228,7 @@ class A830Irq final {
     void lockMmio();
     void unlockMmio();
     bool keepAlive(bool on);      /* IFPC: KEEPALIVE and the AHB fence poll; false when the fence stayed closed */
-    bool gxAcquire();             /* thread context: GX may be read (on, and kept alive under IFPC); gxRelease() follows */
+    bool gxAcquire();             /* thread context: GX may be read (on, and kept alive under IFPC); gxRelease() follows only if true */
     void gxRelease();
     uint32_t readPipe(unsigned pipe,uint32_t dword);    /* under lockMmio */
     void writePipe(unsigned pipe,uint32_t dword,uint32_t value);

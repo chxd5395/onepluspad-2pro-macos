@@ -88,7 +88,7 @@ IOReturn A830Smmu::init(const A830SmmuConfig &config)
     }
     table_io_={this,io_.register_bytes,tableRead32,tableRead64,tableWrite32,tableWrite64,tableBarrier};
     programmer_={this,&table_io_,0,0,0,programmerClaim,programmerProgram,programmerRoute,programmerVerify,programmerFault,
-                 programmerDisable};
+                 programmerDisable,programmerDiscard};
     initialized_=true;
     return kIOReturnSuccess;
 }
@@ -800,6 +800,18 @@ bool A830Smmu::routesIntact()
     }
     return true;
 }
+IOReturn A830Smmu::discardPage(unsigned cb,uint64_t physical)
+{
+    const Bank *b=bank(cb);
+    if(!b || !b->programmed || !physical || physical&~kPhysMask)return kIOReturnBadArgument;
+    const uint32_t off=cbOffset(cb);
+    uint32_t actlr=0;
+    if(write32(A830_SMMU_PRR_CFG_LADDR,lo32(physical)) || write32(A830_SMMU_PRR_CFG_UADDR,hi32(physical)) || barrier() ||
+        read32(off+A830_SMMU_CB_ACTLR,&actlr) || write32(off+A830_SMMU_CB_ACTLR,actlr|A830_SMMU_ACTLR_PRR) || barrier() ||
+        read32(off+A830_SMMU_CB_ACTLR,&actlr))return kIOReturnIOError;
+    discarded_=physical;
+    return actlr&A830_SMMU_ACTLR_PRR?kIOReturnSuccess:kIOReturnUnsupported;
+}
 IOReturn A830Smmu::save()
 {
     if(!surveyed_)return kIOReturnNotReady;
@@ -843,7 +855,8 @@ IOReturn A830Smmu::restore()
             return status;
         }
     }
-    return kIOReturnSuccess;
+    const IOReturn status=discarded_?discardPage(config_.cb_gpu,discarded_):kIOReturnSuccess;
+    return status==kIOReturnUnsupported?kIOReturnSuccess:status;
 }
 
 void A830Smmu::fillStatus(Adreno830Status *status) const
@@ -993,6 +1006,10 @@ IOReturn A830Smmu::programmerDisable(void *cookie,unsigned bank)
 {
     return static_cast<A830Smmu *>(cookie)->disableBank(bank);
 }
+IOReturn A830Smmu::programmerDiscard(void *cookie,unsigned bank,uint64_t physical)
+{
+    return static_cast<A830Smmu *>(cookie)->discardPage(bank,physical);
+}
 
 #if defined(__aarch64__)
 namespace {
@@ -1057,7 +1074,7 @@ IOReturn A830SmmuBindMmio(A830SmmuMmio *,ArmSmmu4KIo *io)
 }
 #endif
 
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 namespace {
 struct KernelPlatform {Sm8750Scm *scm;void (*notify)(void *);void *cookie;} kernelPlatform;
 uint64_t kernelNowUs(void *)

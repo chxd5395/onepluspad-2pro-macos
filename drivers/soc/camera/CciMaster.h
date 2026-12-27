@@ -136,12 +136,12 @@ class CciMaster {
     io_.wr(io_.ctx, kCciIrqClear, bits, "CCI IRQ clear");
     io_.wr(io_.ctx, kCciIrqGlobalClear, 1, "CCI IRQ global clear");
   }
-  // Polls the IRQ status for any of `bits` (or master 1's errors), 10 us a try, 100 ms at most. lastStatus gets the word.
+  // Polls the IRQ status for any of `bits`, 10 us a try, 100 ms at most. lastStatus gets the word.
   bool waitBits(uint32_t bits)
   {
     for (unsigned waited = 0;; waited += 10) {
       lastStatus = io_.rd(io_.ctx, kCciIrqStatus);
-      if (lastStatus & (bits | cciErrors(kCciMaster))) return (lastStatus & bits) && !(lastStatus & cciErrors(kCciMaster));
+      if (lastStatus & bits) return true;
       if (waited >= kCciTimeoutMs * 1000) return false;
       io_.udelay(io_.ctx, 10);
     }
@@ -151,7 +151,7 @@ class CciMaster {
     const unsigned m = kCciMaster;
     io_.wr(io_.ctx, cciExecCount(m, q), io_.rd(io_.ctx, cciCurCount(m, q)), "CCI M1: EXEC_WORD_CNT := CUR_WORD_CNT");
     io_.wr(io_.ctx, kCciQueueStart, 1u << (2 * m + q), "CCI QUEUE_START");
-    const bool done = waitBits(doneBit);
+    const bool done = waitBits(doneBit | cciErrors(m)) && !(lastStatus & cciErrors(m));
     const uint32_t status = lastStatus;
     clearIrq(status);
     if (done) return CciResult::ok;

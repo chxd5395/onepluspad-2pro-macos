@@ -29,6 +29,7 @@ struct Model {
   volatile uint32_t *word = nullptr;
   uint32_t slept = 0;                        // total ms slept
   int mutexDepth = 0, mutexMax = 0;
+  int held = 0;                              // first holds minus last gives
   std::vector<Event> events;
   std::function<void(uint32_t)> onSleep;     // what the other kext does meanwhile (by total ms slept)
   Sm8750ScmLockOps ops{};
@@ -47,6 +48,7 @@ struct Model {
              if (++m->mutexDepth > m->mutexMax) m->mutexMax = m->mutexDepth;
            },
            [](void *c) { --static_cast<Model *>(c)->mutexDepth; },
+           [](void *c, int on) { static_cast<Model *>(c)->held += on ? 1 : -1; },
            [](void *c, uint32_t e, uint32_t o, uint32_t w) { static_cast<Model *>(c)->events.push_back({e, o, w}); }};
     lock = {w, tag, bound, &ops, 0, 0, 0, 0, 0, 0, 0};
   }
@@ -56,12 +58,12 @@ static void testTakeGive()
 {
   volatile uint32_t word = 0;
   Model a(&word, Sm8750ScmTagA830);
-  CHECK(sm8750_scm_lock_take(&a.lock) == Sm8750ScmLockOk && word == Sm8750ScmTagA830 && a.lock.holds == 1);
-  CHECK(sm8750_scm_lock_take(&a.lock) == Sm8750ScmLockOk && a.lock.holds == 2);   // a call inside the kext's own sequence
+  CHECK(sm8750_scm_lock_take(&a.lock) == Sm8750ScmLockOk && word == Sm8750ScmTagA830 && a.lock.holds == 1 && a.held == 1);
+  CHECK(sm8750_scm_lock_take(&a.lock) == Sm8750ScmLockOk && a.lock.holds == 2 && a.held == 1);   // a call inside the kext's own sequence
   sm8750_scm_lock_give(&a.lock);
-  CHECK(word == Sm8750ScmTagA830 && a.lock.holds == 1);
+  CHECK(word == Sm8750ScmTagA830 && a.lock.holds == 1 && a.held == 1);
   sm8750_scm_lock_give(&a.lock);
-  CHECK(word == 0 && a.lock.holds == 0 && a.lock.takes == 1);
+  CHECK(word == 0 && a.lock.holds == 0 && a.lock.takes == 1 && a.held == 0);
   CHECK(a.slept == 0 && a.events.empty() && a.mutexDepth == 0 && a.mutexMax == 1);
   CHECK(sm8750_scm_lock_owner(&a.lock) == 0);
   // Unbalanced: counted, the word untouched (another kext's hold stays).
@@ -162,7 +164,7 @@ static void testThreads()
                     [](void *, uint32_t ms) { std::this_thread::sleep_for(std::chrono::microseconds(100 * ms)); },
                     [](void *c) { static_cast<Kext *>(c)->mutex.lock(); },
                     [](void *c) { static_cast<Kext *>(c)->mutex.unlock(); },
-                    nullptr};
+                    nullptr, nullptr};
     kexts[i].lock = {&word, tags[i], 0, &kexts[i].ops, 0, 0, 0, 0, 0, 0, 0};
   }
   std::atomic<int> overlaps{0}, sameKext{0}, notOwner{0};

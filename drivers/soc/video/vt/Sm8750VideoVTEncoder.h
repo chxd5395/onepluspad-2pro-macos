@@ -11,15 +11,16 @@
 #include <string.h>
 #include "Sm8750VideoVTWire.h"
 #include "Sm8750VideoVTContract.h"
+#include "Sm8750VideoHEVC.h"
 #include "../VideoEncGeometry.h"
 #include "../VideoEncSession.h"
 
 namespace sm8750video {
 namespace vtenc {
 
-constexpr const char *kAvcEncoderId = "org.erhai.sm8750video.encoder.avc";
+constexpr const char *kAvcEncoderId = "com.apple.videotoolbox.videoencoder.ave.avc";
 constexpr const char *kAvcEncoderName = "Sm8750Video native H.264 (HW)";
-constexpr const char *kHevcEncoderId = "org.erhai.sm8750video.encoder.hevc";
+constexpr const char *kHevcEncoderId = "com.apple.videotoolbox.videoencoder.ave.hevc";
 constexpr const char *kHevcEncoderName = "Sm8750Video native HEVC (HW)";
 constexpr uint32_t kEemtChunkLimit = 0x4000u; // 16 KiB paravirtualized fragment ceiling (macOS 27.3)
 constexpr uint32_t kMaxSpsPps = 256;
@@ -270,6 +271,156 @@ inline uint64_t ieee754FromRatio(uint64_t num, uint64_t den)
   return (uint64_t(1023 + e) << 52) | mant;
 }
 
+// The options of one frame that change how it is coded.
+struct FrameOptions {
+  bool key = false;           // EncoderForceKeyframe, or a frame type the encoder can only code as a key frame
+  bool reportPictures = false, nonReference = false, longTerm = false;
+  uint32_t qp = 0, temporalId = 0;
+  int64_t replaces = -1;      // number of the long-term picture whose slot the new one takes
+  int64_t references[4] = {};
+  uint32_t referenceCount = 0;
+  // HEVC: the place in output order, and the reference picture set as distances back from it.
+  static constexpr uint32_t kMaxSet = 16;
+  bool hasSet = false;
+  uint32_t order = 0, setCount = 0, set[kMaxSet] = {};
+
+  bool keeps(uint32_t pictureOrder) const
+  {
+    for (uint32_t i = 0; i < setCount; ++i) if (order - set[i] == pictureOrder) return true;
+    return false;
+  }
+
+  void parseSet(const PlistView &pv, uint64_t info)
+  {
+    int64_t v = 0, count = -1;
+    pv.forEachDict(info, [&](const char *k, uint64_t ref) {
+      // The rate control numbers its sets by length: set n is the last n + 1 pictures.
+      if (!strcmp(k, "ShortTermRefPicSetIdx")) {
+        if (pv.asInt(ref, v) && v >= 0 && v < kMaxSet) count = v + 1;
+        for (uint32_t i = 0; i < kMaxSet; ++i) set[i] = i + 1;
+      } else if (!strcmp(k, "RPSData")) {
+        pv.forEachDict(ref, [&](const char *rk, uint64_t rv) {
+          if (!strcmp(rk, "NumNegativePics")) pv.asInt(rv, count);
+          else if (!strcmp(rk, "DeltaPOCS0Minus1")) {
+            uint64_t items[kMaxSet] = {};
+            uint32_t n = 0, back = 0;
+            pv.arrayItems(rv, items, kMaxSet, n);
+            for (uint32_t i = 0; i < n; ++i) set[i] = back += pv.asInt(items[i], v) ? uint32_t(v) + 1 : 0;
+          }
+          return true;
+        });
+      }
+      return true;
+    });
+    hasSet = count >= 0 && count <= kMaxSet;
+    setCount = hasSet ? uint32_t(count) : 0;
+  }
+
+  void parse(const PlistView &pv)
+  {
+    pv.forEachDict(pv.topObject, [&](const char *k, uint64_t ref) {
+      int64_t v = 0;
+      // The string behind kVTEncodeFrameOptionKey_ForceKeyFrame.
+      if (!strcmp(k, "EncoderForceKeyframe")) { bool b = false; if (pv.asBool(ref, b) && b) key = true; }
+      // 3 = IDR, 0 = I, 1 = P, 2 = B. The firmware has no I picture that is not an IDR.
+      else if (!strcmp(k, "UserFrameType")) { if (pv.asInt(ref, v) && (v == 3 || v == 0)) key = true; }
+      else if (!strcmp(k, "AttachDPB")) pv.asBool(ref, reportPictures);
+      else if (!strcmp(k, "RequestNonReferenceFrame")) pv.asBool(ref, nonReference);
+      else if (!strcmp(k, "MarkCurrentFrameAsLTR")) pv.asBool(ref, longTerm);
+      else if (!strcmp(k, "FrameNumForLTRToReplace")) pv.asInt(ref, replaces);
+      else if (!strcmp(k, "SliceQP")) { if (pv.asInt(ref, v) && v >= 1 && v <= 63) qp = uint32_t(v); }
+      else if (!strcmp(k, "TemporalID")) { if (pv.asInt(ref, v) && v >= 0 && v <= 1) temporalId = uint32_t(v); }
+      else if (!strcmp(k, "POCLsb")) { if (pv.asInt(ref, v)) order = uint32_t(v); }
+      else if (!strcmp(k, "RPSInfo")) parseSet(pv, ref);
+      else if (!strcmp(k, "ReferenceL0")) {
+        uint64_t items[4] = {};
+        uint32_t n = 0;
+        pv.arrayItems(ref, items, 4, n);
+        for (uint32_t i = 0; i < n && i < 4; ++i)
+          pv.forEachDict(items[i], [&](const char *rk, uint64_t rv) {
+            if (!strcmp(rk, "ReferenceFrameNumDriver") && pv.asInt(rv, v)) references[referenceCount++] = v;
+            return referenceCount < 4;
+          });
+      }
+      return true;
+    });
+  }
+};
+
+struct CodedPicture {
+  int32_t number = -1;
+  bool reference = false, longTerm = false;
+  uint32_t order = 0;
+};
+
+struct PictureReport {
+  // The coded picture and up to 15 before it, the most an HEVC picture buffer holds.
+  static constexpr uint32_t kMax = 16;
+  CodedPicture picture[kMax];
+  uint32_t count = 0;
+  void add(const CodedPicture &p) { if (p.number >= 0 && count < kMax) picture[count++] = p; }
+  void push(const CodedPicture &p)
+  {
+    if (count < kMax) ++count;
+    for (uint32_t i = count - 1; i; --i) picture[i] = picture[i - 1];
+    picture[0] = p;
+  }
+  template <typename F> void keep(F &&wanted)
+  {
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < count; ++i) if (wanted(picture[i])) picture[kept++] = picture[i];
+    count = kept;
+  }
+};
+
+// The pictures the firmware can still predict from: the last reference picture and the long-term slots.
+class ReferencePictures {
+public:
+  static constexpr uint32_t kSlots = 2; // Linux iris_platform_common.h MAX_LTR_FRAME_COUNT_GEN2
+
+  // False if the frame asks for a picture that is gone. The rate control then starts again with a key frame.
+  bool code(const FrameOptions &o, uint32_t slots, session::EncFrame &frame, PictureReport &report)
+  {
+    if (o.key) *this = ReferencePictures{next};
+    bool useLast = o.key || !o.referenceCount;
+    uint32_t mask = 0;
+    for (uint32_t i = 0; !o.key && i < o.referenceCount; ++i) {
+      if (o.references[i] == last) useLast = true;
+      for (uint32_t l = 0; l < slots; ++l) if (o.references[i] == slot[l]) mask |= 1u << l;
+    }
+    if (!useLast && !mask) return false;
+    int32_t mark = -1;
+    if (o.longTerm && slots) {
+      mark = 0;
+      for (uint32_t l = 1; l < slots; ++l) if (slot[l] < slot[mark]) mark = int32_t(l);
+      for (uint32_t l = 0; o.replaces >= 0 && l < slots; ++l) if (slot[l] == o.replaces) mark = int32_t(l);
+    }
+    frame.useLtr = useLast ? 0 : mask;
+    frame.markLtr = mark;
+    const CodedPicture current{next++, !o.nonReference, o.longTerm, o.order};
+    // The rate control wants to find every picture here that its own buffer holds: in HEVC those the set names, in H.264
+    // all it has not replaced. It predicts from the last one, and only after a loss from an older one.
+    if (o.longTerm) marked.keep([&](const CodedPicture &p) { return p.number != o.replaces; });
+    if (o.hasSet) recent.keep([&](const CodedPicture &p) { return o.keeps(p.order); });
+    report = PictureReport{};
+    report.add(current);
+    for (uint32_t i = 0; i < marked.count; ++i) report.add(marked.picture[i]);
+    for (uint32_t i = 0; i < recent.count; ++i) report.add(recent.picture[i]);
+    if (mark >= 0) slot[mark] = current.number;
+    if (!o.nonReference && !o.temporalId) last = current.number;
+    if (current.longTerm) marked.push(current);
+    else if (current.reference) recent.push(current);
+    return true;
+  }
+
+  ReferencePictures() = default;
+
+private:
+  explicit ReferencePictures(int32_t first) : next(first) {}
+  int32_t next = 0, last = -1, slot[kSlots] = {-1, -1};
+  PictureReport marked, recent; // since the last key frame, the newest first
+};
+
 struct EncSettings {
   bool hevc = false;
   uint32_t width = 0, height = 0;
@@ -292,6 +443,10 @@ struct EncSettings {
   bool realTime = false;
   bool allowTemporal = true;
   bool prioritizeSpeed = false;
+  // The client is the low-latency rate control: it decides type, quantiser and references of every picture.
+  bool clientControl = false;
+  bool longTerm = false;
+  uint32_t layers = 0;
   bool fullRange = false;
   bool hasColorPrimaries = false, hasTransfer = false, hasMatrix = false;
   char colorPrimaries[48] = {};
@@ -314,32 +469,42 @@ struct EncSettings {
     profileLevelName[sizeof(profileLevelName) - 1] = 0;
   }
 
+  // The frame size a level must allow: both standards also bound each side by sqrt(8 * the largest frame) (H.264 A.3.1, H.265 A.4.1).
+  static uint64_t levelFrame(uint64_t w, uint64_t h)
+  {
+    const uint64_t side = w > h ? w : h, square = (side * side + 7) / 8;
+    return w * h > square ? w * h : square;
+  }
+
   static uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps)
   {
     // HFI_H264_LEVEL_* enums (Linux iris_hfi_gen2_defines.h) & ITU-T H.264 Table A-1:
     // L3.1=9, L4.0=11, L4.2=13, L5.1=15, L5.2=16 (MaxMBPS 2,073,600), L6.0=17 (4K120).
-    const uint64_t mbs = ((uint64_t(w) + 15) / 16) * ((uint64_t(h) + 15) / 16);
-    const uint64_t mbps = mbs * (fps ? fps : 30);
+    const uint64_t mw = (uint64_t(w) + 15) / 16, mh = (uint64_t(h) + 15) / 16;
+    const uint64_t mbps = mw * mh * (fps ? fps : 30);
+    const uint64_t mbs = levelFrame(mw, mh);
     if (mbs <= 3600 && mbps <= 108000) return 9;     // Level 3.1 (720p30)
     if (mbs <= 8192 && mbps <= 245760) return 11;    // Level 4.0 (1080p30)
     if (mbs <= 8704 && mbps <= 522240) return 13;    // Level 4.2 (1080p60)
     if (mbs <= 36864 && mbps <= 983040) return 15;   // Level 5.1 (4K30)
     if (mbs <= 36864 && mbps <= 2073600) return 16;  // Level 5.2 (4K60)
-    return 17;                                       // Level 6.0 (4K120)
+    return 17;                                       // Level 6.0 (4K120, 8K30)
   }
 
   static uint32_t autoHevcLevel(uint32_t w, uint32_t h, uint32_t fps)
   {
     // HFI HEVC level indices matching Sm8750VideoHEVC.h level():
-    // L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9.
-    const uint64_t px = uint64_t(w) * uint64_t(h);
-    const uint64_t pps = px * (fps ? fps : 30);
+    // L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9, L6.0=10, L6.1=11.
+    const uint64_t pps = uint64_t(w) * uint64_t(h) * (fps ? fps : 30);
+    const uint64_t px = levelFrame(w, h);
     if (px <= 983040ull && pps <= 33423360ull) return 4;   // Level 3.1 (720p30)
     if (px <= 2228224ull && pps <= 66846720ull) return 5;  // Level 4.0 (1080p30)
     if (px <= 2228224ull && pps <= 133693440ull) return 6; // Level 4.1 (1080p60)
     if (px <= 8912896ull && pps <= 267386880ull) return 7; // Level 5.0 (4K30)
     if (px <= 8912896ull && pps <= 534773760ull) return 8; // Level 5.1 (4K60)
-    return 9;                                              // Level 5.2
+    if (px <= 8912896ull && pps <= 1069547520ull) return 9;  // Level 5.2 (4K120)
+    if (px <= 35651584ull && pps <= 1069547520ull) return 10; // Level 6.0 (8K30)
+    return 11;                                             // Level 6.1 (8K60)
   }
 
   static bool parseHevcProfileLevel(const char *s, uint32_t &profile, uint32_t &level)
@@ -350,12 +515,10 @@ struct EncSettings {
     else if (strncmp(p, "Main10_", 7) == 0) { profile = 2; p += 7; }
     else return false;
     if (!strcmp(p, "AutoLevel")) { level = kAutoLevel; return true; }
-    if (!strcmp(p, "3_1")) { level = 4; return true; }
-    if (!strcmp(p, "4_0")) { level = 5; return true; }
-    if (!strcmp(p, "4_1")) { level = 6; return true; }
-    if (!strcmp(p, "5_0")) { level = 7; return true; }
-    if (!strcmp(p, "5_1")) { level = 8; return true; }
-    if (!strcmp(p, "5_2")) { level = 9; return true; }
+    // The low-latency rate control names every level of H.265 table A.8, 1 to 6.2.
+    static const uint8_t kLevels[] = {10, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62};
+    for (const uint8_t l : kLevels)
+      if (p[0] == '0' + l / 10 && p[1] == '_' && p[2] == '0' + l % 10 && !p[3]) { level = sm8750video::hevc::level(l * 3u); return true; }
     return false;
   }
 
@@ -449,6 +612,7 @@ struct EncSettings {
   uint32_t effectiveGopFrames() const
   {
     if (!allowTemporal) return 0;
+    if (clientControl) return INT32_MAX; // Linux iris_hfi_gen2.c GOP_SIZE maximum
     uint32_t interval = maxKeyFrameInterval;
     if (!interval && maxKeyFrameDurationMs) {
       const uint64_t frames = (uint64_t(maxKeyFrameDurationMs) * uint64_t(fps) + 500) / 1000;
@@ -458,6 +622,8 @@ struct EncSettings {
     if (interval > 600) interval = 600;
     return interval > 0 ? interval - 1 : 0;
   }
+
+  uint32_t longTermSlots() const { return clientControl && longTerm ? ReferencePictures::kSlots : 0; }
 
   session::EncParams toHfiParams() const
   {
@@ -474,14 +640,18 @@ struct EncSettings {
     p.bitrate = effectiveBitrate();
     p.gopFrames = effectiveGopFrames();
     p.colorInfo = packedColorInfo(fullRange);
-    if (constantBitRate) {
+    if (clientControl) {
+      p.rateControl = 3; // HFI_RC_OFF
+      p.stage1 = true;
+      p.ltrCount = longTermSlots();
+      p.layers = layers;
+    } else if (constantBitRate) {
       p.rateControl = 1; // HFI_RC_CBR_CFR
       p.peakBitrate = p.bitrate;
       p.stage1 = true;
     } else if (!averageBitRate && qualityMilli >= 0) {
       p.rateControl = 2; // HFI_RC_CQ
-      // Above 1080p, CQ doubles BITSTREAM/BIN scratch; use Stage 1 so 4K CQ fits inside the 256 MiB arena.
-      p.stage1 = realTime || prioritizeSpeed || (uint64_t(width) * uint64_t(height) > 1920ull * 1080ull);
+      p.stage1 = realTime || prioritizeSpeed;
       // Map Quality 0.0..1.0 -> QP 46..18 linearly.
       const int32_t qp = 46 - (qualityMilli * 28) / 1000;
       const uint8_t q = uint8_t(qp < 18 ? 18 : qp > 46 ? 46 : qp);
@@ -507,7 +677,7 @@ struct EncSettings {
       uint32_t pr = 0, lv = 0;
       const bool ok = pv.asString(valRef, s, sizeof s) &&
                       (hevc ? parseHevcProfileLevel(s, pr, lv) : parseProfileLevel(s, pr, lv));
-      if (!ok) return -12902;
+      if (!ok || (hevc && pr == 2 && width && !session::EncGeometry::supports(width, height, 10))) return -12902;
       hfiProfile = pr;
       hfiLevel = lv;
       if (hevc) bitDepth = (pr == 2) ? 10u : 8u;
@@ -586,6 +756,20 @@ struct EncSettings {
       bool b = false;
       if (!pv.asBool(valRef, b)) return -12902;
       prioritizeSpeed = b;
+      return 0;
+    }
+    if (!strcmp(key, "EnableUserRefForFacetime") || !strcmp(key, "UseLongTermReference")) {
+      bool b = false;
+      if (!pv.asBool(valRef, b)) return -12902;
+      if (profileLocked) return -12901;
+      (key[0] == 'E' ? clientControl : longTerm) = b;
+      return 0;
+    }
+    if (!strcmp(key, "NumberOfTemporalLayers")) {
+      int64_t v = 0;
+      if (!pv.asInt(valRef, v) || v < 1 || v > 2) return -12902;
+      if (profileLocked) return -12901;
+      layers = uint32_t(v);
       return 0;
     }
     if (!strcmp(key, "MaxFrameDelayCount")) {
@@ -732,11 +916,12 @@ inline int inventoryEntry(vtwire::Plist &p, bool hevc = false)
 }
 
 // Build esup supported-property dictionary (reuses shared metadata dicts to stay compact).
+// VideoToolbox refuses a property that is not in it without asking the encoder.
 inline int supportedProperties(vtwire::Plist &p, bool hevc = false)
 {
   const int kPT = p.string("PropertyType"), kRW = p.string("ReadWriteStatus");
   const int vRO = p.string("ReadOnly"), vRW = p.string("ReadWrite");
-  const int vBool = p.string("Boolean"), vNum = p.string("Number"), vStr = p.string("String");
+  const int vBool = p.string("Boolean"), vNum = p.string("Number");
 
   auto mk = [&](int pt, int rw) {
     const int ks[2] = {kPT, kRW}, vs[2] = {pt, rw};
@@ -745,7 +930,6 @@ inline int supportedProperties(vtwire::Plist &p, bool hevc = false)
   const int dBoolRO = mk(vBool, vRO);
   const int dBoolRW = mk(vBool, vRW);
   const int dNumRW = mk(vNum, vRW);
-  const int dStrRW = mk(vStr, vRW);
   const int dAnyRW = p.dict(&kRW, &vRW, 1);
 
   // Exact macOS SDK VTCompressionProperties.h kVTProfileLevel_* values supported by this encoder.
@@ -793,14 +977,19 @@ inline int supportedProperties(vtwire::Plist &p, bool hevc = false)
     p.string("YCbCrMatrix"),
     p.string("MaxFrameDelayCount"),
     p.string("PrioritizeEncodingSpeedOverQuality"),
+    p.string("EnableUserRefForFacetime"),
+    p.string("UseLongTermReference"),
+    p.string("NumberOfTemporalLayers"),
     p.string("H264EntropyMode"),
   };
   const int vals[] = {
     dBoolRO, dProfileEnumRW, dNumRW, dNumRW, dAnyRW, dNumRW,
     dNumRW, dNumRW, dNumRW, dBoolRW, dBoolRW, dBoolRW,
-    dStrRW, dStrRW, dStrRW, dNumRW, dBoolRW, dStrRW,
+    dAnyRW, dAnyRW, dAnyRW, dNumRW, dBoolRW,
+    dBoolRW, dBoolRW, dNumRW, dAnyRW,
   };
-  return p.dict(keys, vals, hevc ? 17 : 18);
+  static_assert(sizeof keys == sizeof vals, "one descriptor for each key");
+  return p.dict(keys, vals, sizeof keys / sizeof keys[0] - (hevc ? 1 : 0));
 }
 
 // Build Epba source CVPixelBuffer attributes (8-bit NV12 420v/420f + HEVC 10-bit P010 x420/xf20).
@@ -1181,6 +1370,29 @@ struct AtomBuf {
     writeScalarBplistTrailer(bp);
     endAtom(s);
   }
+  void numberPlistAtom(int64_t val)
+  {
+    const uint32_t s = beginAtom(vtwire::cc("nmbv"));
+    const uint32_t bp = len;
+    bytes("bplist00\x13", 9);
+    uint8_t be[8];
+    for (unsigned i = 0; i < 8; ++i) be[i] = uint8_t(uint64_t(val) >> (56 - 8 * i));
+    bytes(be, sizeof be);
+    writeScalarBplistTrailer(bp);
+    endAtom(s);
+  }
+  uint32_t beginNamed(const char *key)
+  {
+    const uint32_t s = beginAtom(vtwire::cc("keyv"));
+    stringPlistAtom(vtwire::cc("strk"), key);
+    return s;
+  }
+  void namedNumber(const char *key, int64_t val)
+  {
+    const uint32_t s = beginNamed(key);
+    numberPlistAtom(val);
+    endAtom(s);
+  }
   void stringPlistAtom(uint32_t type, const char *str)
   {
     if (!str) { good = false; return; }
@@ -1206,6 +1418,37 @@ struct AtomBuf {
   }
 };
 
+// kVTSampleAttachment_GetDPB, without which the low-latency rate control drops the sample. It finds the pictures of its
+// own list here by number and type, reads one more than NumberOfReferenceFrames (the coded picture itself), and needs
+// the three dictionaries to exist, which describe data and buffers that stay in the firmware. VideoToolbox's reader
+// refuses a sample with an empty dictionary (-12893), so each says so in one entry: no data, and no surface.
+inline void writePictures(AtomBuf &ab, const PictureReport &r)
+{
+  using vtwire::cc;
+  const uint32_t entry = ab.beginNamed("DecodedPictureBuffer"), dict = ab.beginAtom(cc("dict"));
+  const uint32_t frames = ab.beginNamed("DPBReferenceFrames"), aray = ab.beginAtom(cc("aray"));
+  for (uint32_t i = 0; i < r.count; ++i) {
+    const CodedPicture &p = r.picture[i];
+    const uint32_t d = ab.beginAtom(cc("dict"));
+    ab.namedNumber("FrameNumber", p.number);
+    ab.namedNumber("ReferenceType", p.longTerm ? 2 : p.reference ? 1 : 0);
+    static const char *const kNone[][2] = {{"SWRCMetaData", "Reserved"}, {"OriginalBuffer", "IOSurfaceID"},
+                                           {"RVRABuffer", "IOSurfaceID"}};
+    for (const auto &k : kNone) {
+      const uint32_t s = ab.beginNamed(k[0]), none = ab.beginAtom(cc("dict"));
+      ab.namedNumber(k[1], 0);
+      ab.endAtom(none);
+      ab.endAtom(s);
+    }
+    ab.endAtom(d);
+  }
+  ab.endAtom(aray);
+  ab.endAtom(frames);
+  ab.namedNumber("NumberOfReferenceFrames", r.count - 1);
+  ab.endAtom(dict);
+  ab.endAtom(entry);
+}
+
 // Serialize a single encoded H.264/HEVC sample into macOS 27.3 paravirtualized sbuf wire bytes.
 // Indexed keys match macOS 27.3 VTParavirtualization: 0=NotSync, 4=DependsOnOthers,
 // 49=SampleDescriptionExtensionAtoms, 52=FormatName, 105=avcC, 112=hvcC.
@@ -1216,7 +1459,7 @@ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
                                       bool isSync, bool includeFormatDesc,
                                       const EncSettings *colorSettings,
                                       uint8_t *out, uint32_t outCap,
-                                      bool hevc = false)
+                                      bool hevc = false, const PictureReport *pictures = nullptr)
 {
   if (!avcc || !avccLen || !out) return 0;
   AtomBuf ab{out, outCap, 0, true};
@@ -1297,6 +1540,7 @@ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
       addBoolAtt(0, true);  // NotSync = true
       addBoolAtt(4, true);  // DependsOnOthers = true
     }
+    if (pictures && pictures->count) writePictures(ab, *pictures);
     ab.endAtom(dict);
     ab.endAtom(aray);
     ab.endAtom(sary);
@@ -1403,11 +1647,7 @@ bool emitEemt(const uint8_t sessionUuid[16], uint64_t reqId, int64_t frameToken,
 // while enforcing the encoder's active-frame dimension envelope.
 inline bool validEncodeSurface(const vtcontract::Surface &s, uint32_t width, uint32_t height, uint32_t bitDepth = 8)
 {
-  (void)bitDepth;
-  return width >= session::EncGeometry::kMinWidth && height >= session::EncGeometry::kMinHeight &&
-         width <= session::EncGeometry::kMaxWidth && height <= session::EncGeometry::kMaxHeight &&
-         !((width | height) & 1u) &&
-         vtcontract::surface(s, width, height, s.format);
+  return session::EncGeometry::supports(width, height, bitDepth) && vtcontract::surface(s, width, height, s.format);
 }
 
 inline void copyPlaneRows(uint8_t *dst, uint32_t dstStride, const uint8_t *src, uint64_t srcStride,

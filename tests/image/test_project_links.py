@@ -99,6 +99,16 @@ class DisabledJobs(unittest.TestCase):
         calls, _, _ = run([])
         self.assertIn('defaults write /Library/Preferences/com.apple.airplay senderSupports4k60444 -int 0', calls)
 
+    def test_airplay_avoids_avconference_screen_mirroring(self):
+        calls, _, _ = run([])
+        self.assertIn('defaults write /Library/Preferences/com.apple.airplay AVConferenceBasedScreenMirroring -int 0',
+                      calls)
+
+    def test_airplay_uses_standard_videotoolbox_codec(self):
+        calls, _, _ = run([])
+        self.assertIn('defaults write /Library/Preferences/com.apple.coremedia '
+                      'wirelessdisplay_encoder_codec_type -string avc1', calls)
+
     def test_a_job_the_list_no_longer_has_is_enabled(self):
         calls, record, _ = run(['a.job'], applied=['a.job', 'dropped.job'], overrides=['a.job', 'dropped.job'])
         self.assertIn('enable system/dropped.job', calls)

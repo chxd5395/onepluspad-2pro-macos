@@ -112,6 +112,9 @@ struct Model {
   std::array<uint8_t, 2> sinkLink{};
   uint8_t sinkPattern = 0;
   bool trained = false;
+  std::array<uint8_t, 16> dsc{};   // DPCD 0x060 on; all 0: no error correction either
+  bool corrects = true;            // it follows the link's error correction
+  uint8_t fecReady = 0, dscOn = 0;
   uint8_t edidOffset = 0, edidSegment = 0;
 
   // ---- the board
@@ -121,10 +124,12 @@ struct Model {
   Sm8750PortDisplay port{};   // what the port's owner made of the pins, AUX on the SBU pair with it
   bool holdFails = false, startFails = false;
   Sm8750DpuTiming scanned{};
+  Sm8750DpuDscConfig scannedDsc{};
   Sm8750DpDisplay shown{};
   bool soundAskedFor = false;
   Sm8750DpSound heard = kSm8750DpSoundNone;
   std::vector<std::pair<uint32_t, uint32_t>> linkWrites;
+  std::vector<std::array<uint32_t, 3>> writes;   // block, offset and value, without AUX's own; block 3 is the sink's DPCD
   uint64_t us = 0;
   unsigned transfers = 0, dropAt = ~0u;
   bool stale = false;
@@ -188,6 +193,7 @@ struct Model {
   void wr(DpBlock b, uint32_t o, uint32_t v)
   {
     reachable(b, o);
+    if (b == DpBlock::Dp ? o >= kLink : b != DpBlock::Qmp || o != kQmpDpPhy + kAuxPhyIntClear) writes.push_back({uint32_t(b), o, v});
     switch (b) {
       case DpBlock::DispCc:
         if (o == kCcDpAuxRcg || o == kCcDpLinkRcg || o == kCcDpPixel0Rcg) v &= ~kRcgUpdate;
@@ -239,7 +245,7 @@ struct Model {
     CHECK(reg(DpBlock::Dp, kAux + kAuxCtrl) & 1);
     CHECK((reg(DpBlock::Qmp, kQmpDpPhy + kDpPhyPdCtl) & (kPdPwrdn | kPdAux)) == (kPdPwrdn | kPdAux));
     CHECK(port.lanes && port.orientation == (reg(DpBlock::Qmp, kComTypec) & 1));
-    CHECK(!(reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo) || scanning);
+    CHECK(!(reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo) || scanning || fecReady);
     if (silent || stale) {
       intr |= kIntTimeout;
       return;
@@ -301,6 +307,12 @@ struct Model {
       const uint8_t lanes = !ok ? 0 : (sinkPattern & 0xf) == 1 ? 0x11 : 0x77;
       trained = ok && lanes == 0x77;
       reply = {lanes, lanes, uint8_t(ok), 0, 0, 0};
+    } else if (address == 0x060 && size == 16) {
+      reply.assign(dsc.begin(), dsc.end());
+    } else if (address == 0x090) {
+      reply = {dsc[0]};
+    } else if (address == 0x280) {
+      reply = {uint8_t(corrects && fecReady && reg(DpBlock::Dp, kLink + kLinkMainlinkCtrl) & 1u << 12)};
     } else {
       CHECK(address == 0x200 && (size == 1 || size == 8));
       const uint8_t lanes = lock() ? 0x77 : 0;
@@ -310,6 +322,7 @@ struct Model {
   }
   void dpcdWrite(uint32_t address, std::span<const uint8_t> bytes)
   {
+    for (size_t i = 0; i < bytes.size(); ++i) writes.push_back({3, address + uint32_t(i), bytes[i]});
     if (address == 0x600) sinkPower = bytes[0];
     else if (address == 0x100) sinkLink = {bytes[0], bytes[1]};
     else if (address == 0x102) {
@@ -317,6 +330,11 @@ struct Model {
       if (sinkPattern) slipped = false;
       if (pullAt && (sinkPattern & 0xf) == pullAt) stale = true, pullAt = 0;
     }
+    else if (address == 0x120) {
+      fecReady = bytes[0];
+      CHECK(!fecReady || !linkClocks());   // before training
+    }
+    else if (address == 0x160) dscOn = bytes[0];
     else CHECK(address == 0x103 || address == 0x107);
   }
 
@@ -383,6 +401,12 @@ struct Model {
     combo.off(kPhyDisplay);
     return true;
   }
+  bool turbo = false;
+  bool pllRail(bool want)
+  {
+    turbo = want;
+    return true;
+  }
   void usbSleeps()
   {
     CHECK(sm8750usb::sleepPowerDown(usb).ok());
@@ -409,12 +433,13 @@ struct Model {
     powered = want;
     return true;
   }
-  bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing)
+  bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing, const Sm8750DpuDscConfig &config = {})
   {
     if (op == kSm8750DpuOutputStart) {
       log.push_back("start " + std::to_string(timing->width));
       CHECK(!scanning && on(DpBlock::DispCc, kCcDpPixel0) && (reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo));
       scanned = *timing;
+      scannedDsc = config;
       return scanning = !startFails;
     }
     if (op == kSm8750DpuOutputStop) {

@@ -667,7 +667,7 @@ namespace {
 int sysctlGpuMemory(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
-  GpuDevice *device=GpuPublished();
+  GpuDevice *device=GpuStarted();
   if(!device)return SYSCTL_OUT(req,"none\n",6);
   constexpr size_t kBytes=8192;
   char *text=static_cast<char *>(IOMallocData(kBytes));
@@ -968,7 +968,7 @@ void suspendGpu()
   uint8_t outcome = A830SuspendFailed;
   if (result == kIOReturnSuccess) outcome = A830SuspendOk;
   else if (result == kIOReturnNotReady) outcome = A830SuspendOff;
-  else if (result == A830ReturnNotResponding) outcome = A830SuspendLost;
+  else if (result == kIOReturnNotResponding) outcome = A830SuspendLost;
   gSuspend.sleepDone(outcome);
   switch (outcome) {
   case A830SuspendOk:
@@ -1389,7 +1389,7 @@ IOReturn Sm8750Gpu::setPowerState(unsigned long state, IOService *)
 
 extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
 {
-  GpuDevice *device = GpuPublished();
+  GpuDevice *device = GpuStarted();
   if (!device) return kIOReturnNotReady;
   GpuRun run{};
   IOReturn status = kIOReturnSuccess;
@@ -1398,7 +1398,7 @@ extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
   frame->fence = run.seq;
   frame->done = run.done;
   if (status == kIOReturnSuccess && frame->wanted && run.done)
-    adreno830_dcvs_frame(a830AbsToNs(run.since), a830AbsToNs(run.done), a830AbsToNs(frame->wanted), a830AbsToNs(frame->period));
+    adreno830_dcvs_frame(GpuAbsToNs(run.since), GpuAbsToNs(run.done), GpuAbsToNs(frame->wanted), GpuAbsToNs(frame->period));
   return status == kIOReturnAborted ? kIOReturnNotResponding : status;
 }
 

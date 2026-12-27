@@ -22,7 +22,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 This command generates images and installation files on the host. The camera stages are listed below; `output` is the directory outside the repository selected by `--output`:
 
 1. `tools/build:extra_drivers()` compiles directly against the in-tree common headers, SPMI/CmdDb headers, and `drivers/common/kext/NativeKextGlue.cpp`.
-2. `tools/build-support/drivers.py:extra_driver('camera')` generates `ErhaiCameraBoard.h` from the board TOML, invokes `build-kext.py`, writes `output/native-kexts/Sm8750Camera/` and publishes the descriptor.
+2. `tools/build-support/drivers.py:extra_driver('camera')` generates `ErhaiCameraBoard.h` from the board TOML, compiles the kext with `compile_driver`, writes `output/native-kexts/Sm8750Camera/` and publishes the descriptor.
 3. `tools/build-support/collection.py` already includes `Sm8750Camera` in `MODULES`. Bundle `org.erhai.driver.Sm8750Camera` depends on `ARMPlatformStandIn` and `Sm8750Gpu` and uses the existing collection readback dependency checks.
 4. `tools/build-support/utilities.py` invokes `userland/camera/build.py` and `userland/camera-extension/build.py` to compile and sign the app, CLI and `ErhaiCameraExtension.systemextension`, producing `output/utilities/install/` and `output/utilities/install.tar`.
 5. `tools/build-support/desktop.py` automatically places the installation entries in the read-only Project image and merges the final signed executable CDHashes into the desktop TrustCache through `utilities.py:trust()`.
@@ -31,7 +31,7 @@ With an existing kernel build directory, `tools/build camera --inputs /path/to/i
 
 ## Driver behavior
 
-Compilation uses the current XNU C++ recipe, arm64e, and `-Wframe-larger-than=6144 -Werror -fstack-usage`. The common lock header is `drivers/common/smmu/Sm8750SmmuLock.h`; the shared lock and multimedia vote arrays use the existing providers.
+Compilation uses the current XNU C++ recipe, arm64e, and the warnings of every other kext (`-Werror`). The common lock header is `drivers/common/smmu/Sm8750SmmuLock.h`; the shared lock and multimedia vote arrays use the existing providers.
 
 DMA uses managed, physically contiguous memory, checking every page with `pmap_valid_address`. Memory can be reserved at startup without camera MMIO. This implementation does not map the `camera`/`camera-2` reserved ranges directly and needs no new reserved-memory entry. ISP runs in userspace; the kernel performs no floating-point processing.
 

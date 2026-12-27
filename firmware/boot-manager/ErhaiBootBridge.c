@@ -124,6 +124,10 @@ EFI_STATUS ErhaiTransplantLinuxFdt(VOID *Tree)
         MenuCheckpoint("Menu linux FDT installed-os failed\n");
         return EFI_VOLUME_CORRUPTED;
     }
+    if (linux_fdt_set_ramoops(Tree, ERHAI_RAMOOPS_BASE) != 0) {
+        MenuCheckpoint("Menu linux FDT ramoops failed\n");
+        return EFI_VOLUME_CORRUPTED;
+    }
     return EFI_SUCCESS;
 }
 

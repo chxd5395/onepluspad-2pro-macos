@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830Irq.cpp A830Fence.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
+/* host-test: A830Irq.cpp A830Fence.cpp Adreno830Status.cpp tests/kernel/HostSched.cpp */
 /* A830Irq over a fake GIC and a fake RBBM register file (ARCHITECTURE 4.12, PLAN M6/M10/M13): the 332 wiring, the top half's
  * register discipline (only 0x6A/0x61/0x62; no aperture), errors handed to faultWork, fatal masking, global losses through the
  * sink, the storm guard of 332 and of the other lines with and without armcpu_spi_disable, optional lines that only record,
  * cx_host_irq, quiesce/restore, IFPC keepalive and the AHB fence fault. Thread calls run manually for determinism. */
 #include "A830FakeGpu.h"
 #include "A830Fence.h"
-#include "A830HostSched.h"
+#include "HostSched.h"
 #include "A830Irq.h"
 #include "Adreno830Status.h"
 #include <algorithm>
@@ -49,7 +49,7 @@ struct Rig {
 
 Rig *fresh(bool with_hooks=true,const A830IrqPlatform *platform=nullptr,bool with_cx=false,bool with_gmu=false)
 {
-    a830HostRunCalls(true);
+    HostRunCalls(true);
     gGic.reset();
     adreno830_status_reset();
     sink=Sink{};
@@ -112,7 +112,7 @@ void attachClearsAndWires()
     EXPECT(rig->irq.attached() && !rig->irq.off());
     EXPECT(rig->irq.readback()==A830IrqReadbackLevel && rig->irq.router()==gGic.router);
     EXPECT((adreno830_status.irq_off&A830IrqOffGpu)==0);
-    EXPECT(rig->irq.attach(kGpuIntid)==kA830ExclusiveAccess);
+    EXPECT(rig->irq.attach(kGpuIntid)==kIOReturnExclusiveAccess);
     /* a readback that is not 0xA003 is only recorded for 332: the S8 self-test is the criterion */
     Rig *other=fresh();
     gGic.forced_readback=0xA002;   /* Group 0 */
@@ -152,9 +152,9 @@ void fenceTopHalf()
     EXPECT(adreno830_status.irqs==irqs+1 && adreno830_status.fence_irqs==fence_irqs+1);
     EXPECT(rig->irq.stats().rb_done==1 && sink.locks==0);
     /* retire_call hands the completed fence over */
-    EXPECT(sink.retires==0 && a830HostRunCalls(true)==1 && sink.retires==1 && sink.last_completed==1);
+    EXPECT(sink.retires==0 && HostRunCalls(true)==1 && sink.retires==1 && sink.last_completed==1);
     rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
-    EXPECT(gGic.deliver(kGpuIntid)==1 && a830HostRunCalls(true)==1 && rig->fence.irqSeq()==2);
+    EXPECT(gGic.deliver(kGpuIntid)==1 && HostRunCalls(true)==1 && rig->fence.irqSeq()==2);
     EXPECT((rig->irq.pending()&A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS)!=0);
 }
 
@@ -170,7 +170,7 @@ void errorsOnlyQueued()
     const auto log=rig->gpu.stopLog();
     EXPECT(onlyStatusRegisters(log) && !touched(log,A8XX_RBBM_INT_0_MASK,true));   /* not fatal: the mask stays */
     EXPECT(sink.errors==0);   /* nothing decoded in the top half */
-    EXPECT(a830HostRunCalls(true)==1);
+    EXPECT(HostRunCalls(true)==1);
     EXPECT(sink.errors==1 && sink.error_bits==(A8XX_RBBM_INT_0_UCHE_OOB_ACCESS|A8XX_RBBM_INT_0_CP_AHB_ERROR|
                                                A8XX_RBBM_INT_0_SW_FUSE_VIOLATION));
     EXPECT(sink.lost==0 && rig->gpu.maskNow()==A8XX_INT_MASK);
@@ -200,7 +200,7 @@ void cpHwErrorIsGlobal()
         return a.dword==A8XX_RBBM_INT_0_MASK && a.write && a.value==A830_INT_MASK_FENCE_ONLY;}));
     EXPECT(rig->irq.fatalMasked() && sink.lost==0);
     rig->gpu.startLog();
-    a830HostRunCalls(true);
+    HostRunCalls(true);
     const auto bottom=rig->gpu.stopLog();
     EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultCpHwError && sink.report.reason==A830ReasonCpFault);
     EXPECT(sink.report.int_status&A8XX_RBBM_INT_0_CP_HW_ERROR);
@@ -221,7 +221,7 @@ void hangWhileSmmuStalledIsNotAHang()
     rig->gpu.set(0x1E /* RBBM_MISC_STATUS */,1);
     rig->gpu.raise(A8XX_RBBM_INT_0_HANG_DETECT);
     EXPECT(gGic.deliver(kGpuIntid)==1 && rig->gpu.maskNow()==A830_INT_MASK_FENCE_ONLY);
-    a830HostRunCalls(true);
+    HostRunCalls(true);
     EXPECT(sink.lost==0 && sink.errors==1 && rig->gpu.maskNow()==A8XX_INT_MASK && !rig->irq.fatalMasked());
 }
 
@@ -232,7 +232,7 @@ void hangWithoutSinkLosesTheDevice()
     adreno830_status.stage=A830SRunning;
     rig->gpu.raise(A8XX_RBBM_INT_0_HANG_DETECT);
     EXPECT(gGic.deliver(kGpuIntid)==1);
-    a830HostRunCalls(true);
+    HostRunCalls(true);
     EXPECT(adreno830_status.state==A830Lost && adreno830_status.reason==A830ReasonHang);
     EXPECT(adreno830_status.hangs==1 && rig->gpu.maskNow()==0);
     /* a second loss while the first is handled is only recorded */
@@ -412,11 +412,11 @@ void ifpcKeepalive()
     /* the AHB fence never opens: no GX access, a GMU fault from thread context (KGSL gen8_irq_poll_fence) */
     rig->gmu.set(fence,1);
     rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
-    const uint64_t delayed=a830HostDelayed(),accesses=rig->gpu.accessCount();
+    const uint64_t delayed=HostDelayed(),accesses=rig->gpu.accessCount();
     EXPECT(gGic.pulse(kGpuIntid));
-    EXPECT(rig->gpu.accessCount()==accesses && a830HostDelayed()-delayed==100 && rig->irq.stats().keepalive_timeouts==1);
+    EXPECT(rig->gpu.accessCount()==accesses && HostDelayed()-delayed==100 && rig->irq.stats().keepalive_timeouts==1);
     EXPECT(rig->gmu.get(keepalive)==0);
-    a830HostRunCalls(true);
+    HostRunCalls(true);
     EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultAhbFence && sink.report.reason==A830ReasonGmuFault);
     EXPECT(adreno830_status.gmu_faults==1);
 }
@@ -437,6 +437,27 @@ void escalateFromElsewhere()
     EXPECT(sink.lost==2 && sink.report.kind==A830IrqFaultGmu && adreno830_status.gmu_faults==1);
 }
 
+void ifpcGxOffNoKeepalive()
+{
+    Rig *rig=fresh(true,nullptr,false,true);
+    EXPECT(rig->irq.attach(kGpuIntid)==kIOReturnSuccess);
+    rig->irq.setIfpc(true);
+    EXPECT(rig->irq.quiesce(true)==kIOReturnSuccess);
+    {
+        std::lock_guard<std::mutex> g(rig->gmu.m);
+        rig->gmu.writes.clear();
+    }
+    A830FaultReport r{};
+    rig->irq.snapshot(&r);
+    EXPECT(!r.gx_read);
+    rig->irq.escalate(A830IrqFaultGmu,A830ReasonGmuFault,0x1234);
+    const uint32_t keepalive=A830_GMU_REG_BYTE(A8XX_GMUCX_PWR_COL_KEEPALIVE);
+    {
+        std::lock_guard<std::mutex> g(rig->gmu.m);
+        for(const auto &w:rig->gmu.writes) EXPECT(w.dword!=keepalive);
+    }
+}
+
 /* fallBack(): 332 stays off for the boot, whatever a later recovery restores, and the fence's waiters poll. */
 void fallBack()
 {
@@ -451,7 +472,7 @@ void fallBack()
     EXPECT(rig->fence.polling());
     rig->irq.kickRetire();
     rig->memptrs[1]=1;
-    EXPECT(rig->fence.waitNs(1,0)==kIOReturnSuccess && a830HostRunCalls(true)==1 && sink.last_completed==1);
+    EXPECT(rig->fence.waitNs(1,0)==kIOReturnSuccess && HostRunCalls(true)==1 && sink.last_completed==1);
 }
 
 /* Neither attach() nor restore() writes RBBM_INT_0_MASK: it is A830Cp's. */
@@ -493,7 +514,7 @@ void mmioDirect()
 
 int main()
 {
-    a830HostManualCalls(true);
+    HostManualCalls(true);
     runtimeControl();
     mmioDirect();
     attachClearsAndWires();
@@ -511,11 +532,12 @@ int main()
     cxHost();
     quiesceAndRestore();
     ifpcKeepalive();
+    ifpcGxOffNoKeepalive();
     escalateFromElsewhere();
     fallBack();
     maskIsNotOurs();
-    a830HostRunCalls(true);
-    a830HostShutdown();
+    HostRunCalls(true);
+    HostShutdown();
     std::printf("PASS: A830Irq %u checks: 332 wiring and top half (0x6A/0x61/0x62 only), errors to faultWork, fatal masking "
                 "and global loss, storm guards with and without armcpu_spi_disable, optional lines, cx_host, quiesce/restore, "
                 "IFPC, fallBack for the boot, runtime control\n",checks);

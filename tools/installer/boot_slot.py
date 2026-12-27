@@ -183,7 +183,7 @@ def keep_on_esp(shell, esp_device, disk, sector, copies):
     """Save the sectors of COPIES on the ESP, each run in a file named after its first sector, and read them back. DISK, which
     they are from, is opened to writes with the ESP's: an environment may start with every disk read-only."""
     shell.run(f'blockdev --setrw {disk} && blockdev --setrw {CFG["disk"]} && mkdir -p {ESP_MOUNT} && '
-              f'mount -t vfat -o rw {esp_device} {ESP_MOUNT}', quiet=True)
+              f'mount -t vfat -w {esp_device} {ESP_MOUNT}', quiet=True)
     try:
         directory = shell.path(ESP_MOUNT) / SAVED
         directory.mkdir(parents=True, exist_ok=True)

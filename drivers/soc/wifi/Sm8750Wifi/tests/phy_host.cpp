@@ -85,6 +85,24 @@ int main()
     for (int i = 3; i < 13; ++i) empty.htCap[i] = 0;
     const PhyChoice ec = phyChoose(empty, kPhyHt, 2, true, 5180);
     CHECK(ec.htRateCount == 8 && ec.nss == 1);
+    // the old encoding of 160 MHz: width 2, centre channel 50; the primary 80 MHz is centred on channel 42
+    ScanEntry vht160 = ap;
+    vht160.vhtOp[0] = 2;
+    vht160.vhtOp[1] = 50;
+    vht160.vhtOp[2] = 0;
+    const PhyChoice c160 = phyChoose(vht160, kPhyVht, 2, true, 5180);
+    CHECK(c160.kind == kPhyVht && c160.bw80 && c160.phyMode == kWmiModeVht80 && c160.centerFreq == 5210);
+    // a reserved width and a centre whose 80 MHz do not hold the primary channel both leave 40 MHz
+    ScanEntry badWidth = ap;
+    badWidth.vhtOp[0] = 4;
+    badWidth.vhtOp[1] = 42;
+    const PhyChoice bw = phyChoose(badWidth, kPhyVht, 2, true, 5180);
+    CHECK(bw.kind == kPhyVht && !bw.bw80 && bw.phyMode == kWmiModeVht40);
+    ScanEntry badSeg = ap;
+    badSeg.vhtOp[0] = 1;
+    badSeg.vhtOp[1] = 58;
+    const PhyChoice bs = phyChoose(badSeg, kPhyVht, 2, true, 5180);
+    CHECK(bs.kind == kPhyVht && !bs.bw80 && bs.phyMode == kWmiModeVht40);
   }
   // ---- the association request: the three elements, in order after RSN
   {

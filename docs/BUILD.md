@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | 本地编译 | 不编译。启动固件、内核、驱动目标文件、用户态组件和 APFS 工具取自 Release 的预构建包 | 全部组件在本地编译 |
 | 仍在本地做 | 从 Apple 下载系统文件，链接内核集合，组装系统盘，扫描生成信任缓存，打包启动载荷和安装包 | 同左 |
-| 需要 | 见[构建用的电脑](#构建用的电脑) | 另需 Docker、Xcode SDK、KDK 和编译工具，见[源码构建](#源码构建) |
+| 需要 | 见[构建用的电脑](#构建用的电脑) | 另需 Docker、Xcode SDK 和 KDK，见[源码构建](#源码构建) |
 | 输出目录空间 | 35 GiB | 75 GiB，另加 Docker 所在文件系统 8 GiB |
 
 只有 `bundle` 目标接受 `--prebuilt` 和 `--from-source`；其他目标都从源码构建。
@@ -441,16 +441,16 @@ python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos 
 
 ### 用 update 升级
 
-`update` 保留你的文件和设置：它从不写存放它们的 Data 卷，也不改分区布局、不动 Android 和 Linux。它换启动组件：ESP 上的 `BOOT.BIN`、`VERSION`、`UniXNU.efi`（含 Linux 时还有 `Ext4Dxe.efi`）和平板更新要用的系统扫描结果，必要时还有 `boot_a`。新版本带来另一个 macOS（或另一种组装方式）时，它还换掉 `macos` 分区上的系统：与 Data 卷同在一个 APFS 容器里的 System 卷和 Preboot 卷。它读已装的系统盘来判断：布局不同的系统盘（大小不同，或者 System、Preboot 卷不在这一版更换的位置）会被拒绝，什么都不写，这时要[只重装 macOS](#只重装-macos)。
+`update` 保留你的文件和设置：它从不写存放它们的 Data 卷，也不改分区布局、不动 Android 和 Linux。它换启动组件：ESP 上的 `BOOT.BIN`、`VERSION`、`UniXNU.efi`（含 Linux 时还有 `Ext4Dxe.efi`）和平板更新要用的系统扫描结果，必要时还有 `boot_a`。新版本带来另一个 macOS（或另一种组装方式）时，它还换掉 `macos` 分区上的系统：与 Data 卷同在一个 APFS 容器里的 System 卷和 Preboot 卷。旧版本装的 iBoot 系统容器缺 iSCPreboot 卷，每次开机多等 30 秒，它也补上。它读已装的系统盘来判断：布局不同的系统盘（大小不同，或者 System、Preboot 卷不在这一版更换的位置）会被拒绝，什么都不写，这时要[只重装 macOS](#只重装-macos)。
 
-换系统要用带系统盘的安装包 `bundle-<布局>`，容器里要有新系统那么大的空闲空间（约 20 GiB），主机上要有安装包里 `disk.sparse` 那么大的空间。`tools/build bundle` 加 `--update-only` 输出的 `update-<布局>` 不含系统盘，只能更新同一个系统的启动组件。平板进 fastboot，先预览：
+换系统要用带系统盘的安装包 `bundle-<布局>`，容器里要有新系统那么大的空闲空间（约 20 GiB），主机上要有安装包里 `disk.sparse` 那么大的空间。`tools/build bundle` 加 `--update-only` 输出的 `update-<布局>` 不含系统盘，只能更新同一个系统的启动组件，并补上 iBoot 系统容器缺的卷。平板进 fastboot，先预览：
 
 ```sh
 python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
   --work ~/erhai-macos/update
 ```
 
-预览打印 `Installed VERSION: …`、`Candidate VERSION: …`、`Project image: … -> …`、一行 `System: …`（换系统时是 `System: 旧 -> 新: the System and Preboot volumes are replaced …` 和要写多少，不换时写明不写 macos 分区），以及 `boot_a: unchanged` 或 `boot_a: re-hook required`，最后是 `Read-only update plan. Add --execute to apply updates; the Android partitions and the Data volume are untouched.`。再执行：
+预览打印 `Installed VERSION: …`、`Candidate VERSION: …`、`Project image: … -> …`、一行 `System: …`（换系统时是 `System: 旧 -> 新: the System and Preboot volumes are replaced …` 和要写多少，不换时写明不写 System 和 Preboot 卷），以及 `boot_a: unchanged` 或 `boot_a: re-hook required`，最后是 `Read-only update plan. Add --execute to apply updates; the Android partitions and the Data volume are untouched.`。再执行：
 
 ```sh
 python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
@@ -474,7 +474,7 @@ python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle
 
 **含 Linux 的布局**：启动守卫的计数从 0.14.0 起存在 `macos_nvram` 分区，Ubuntu 里的 `boot-switch` 要跟着更新，否则 Ubuntu 连续开两次后会停在启动菜单。升级后在平板的 Ubuntu 里取得同一版本的源码，执行 `sudo apt install gcc python3`，再在源码目录执行 `sudo tools/boot-switch/linux/install`。
 
-**回退**：新版本连续启动失败时，启动固件自动改用上一个版本 `BOOT.PREV.BIN`（这次升级换了系统时没有它）。要回到旧版本，用它的安装包再运行一次 `update`：保留 Data 卷，旧版本的 macOS 不同时连 macOS 一起换回去。新 macOS 的应用升级过的数据（如照片、邮件的资料库）在旧版本里可能打不开。
+**回退**：新版本连续启动失败时，启动固件自动改用上一个版本 `BOOT.PREV.BIN`（这次升级换了系统时没有它）。要回到旧版本，用它的安装包和同版本的 `tools/install` 再运行一次 `update`：保留 Data 卷，旧版本的 macOS 不同时连 macOS 一起换回去。新 macOS 的应用升级过的数据（如照片、邮件的资料库）在旧版本里可能打不开。
 
 ### 只重装 macOS
 
@@ -539,7 +539,7 @@ python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-androi
   ```
 
   它启动 RAM 安装环境，打印当前分区表，检查内存表，然后回到 fastboot。
-- 刚升级完出的问题：用旧版本的安装包再运行一次 `update`。
+- 刚升级完出的问题：用旧版本的安装包和同版本的 `tools/install` 再运行一次 `update`。
 - 回到原厂 Android：见[恢复 Android](#从电脑恢复-android)，会清空数据。
 - 重新安装：按[安装](#从电脑安装)重来，用新的 `--work`，会清空数据。
 
@@ -601,7 +601,7 @@ python3 tools/install restore-android --serial SERIAL \
 
 下表按工具打印的信息开头查找。安装器出错时终端最后是 Python 的错误信息，看最后一行；构建检查的问题以 `  - ` 开头逐条列出。没有列出的信息，保留完整输出提 Issue，见[怎么取日志](FAQ.md#怎么取日志)。
 
-安装器启动 RAM 安装环境之后出错时（预览也一样），平板留在 RAM 安装环境，900 秒内没有新命令就自动回到 fastboot。在那之前再运行安装器会停在 `HOST fastboot … getvar current-slot`，120 秒后报 `TimeoutExpired`；可以等它回到 fastboot，或长按电源键强制重启后再[进入 fastboot](INSTALL.md#进入-fastboot)。
+安装器启动 RAM 安装环境之后出错时（预览也一样），平板留在 RAM 安装环境，900 秒内没有新命令就自动回到 fastboot。在那之前再运行安装器会停在 `HOST fastboot … getvar is-userspace`，120 秒后报 `TimeoutExpired`；可以等它回到 fastboot，或长按电源键强制重启后再[进入 fastboot](INSTALL.md#进入-fastboot)。
 
 ### 构建时
 
@@ -615,7 +615,6 @@ python3 tools/install restore-android --serial SERIAL \
 | `host: Python package cryptography not found` | 缺 Python cryptography | 装 `python3-cryptography` |
 | `host: /dev/kvm is missing or not readable and writable by this user` | KVM 不可用 | 在 BIOS 里打开虚拟化（Intel VT-x 或 AMD-V），运行 `sudo usermod -aG kvm $USER`，重新登录 |
 | `input: … missing from …`、`host: docker not found`、`the Docker daemon is not usable` | 这是源码构建才要的 SDK、KDK 和 Docker | 多半是漏了 `--prebuilt auto`；确实要源码构建见[源码构建](#源码构建) |
-| `host: the C compiler finds no C library headers`、`host: libelf.so.1 not found` | 源码构建缺少编译工具 | 装 `libc6-dev`、`libelf1t64`，或改用 `--prebuilt auto` |
 | `disk: … has N GiB free; this build needs about M GiB` | 输出目录空间不够 | 腾出空间，或把 `--output` 换到空间足够的盘 |
 | `project: pins/kernel-build.lock.toml [container] image must end in …` | 源码被改过，和锁文件不一致 | 用未修改的发布版源码 |
 | `Build outside the source repository to keep Apple and stock files local` | `--output` 在源码目录里 | 换到源码目录之外 |
@@ -639,7 +638,7 @@ python3 tools/install restore-android --serial SERIAL \
 | `--android-gib and --linux-gib apply to install`、`--linux-gib requires a Linux layout` | 容量参数用错了地方 | 只在安装（不含 `update`）时给，`--linux-gib` 只用于含 Linux 的布局 |
 | `--next-boot … is not in layout …` | 这个布局里没有该系统 | 换一个布局里有的系统 |
 | `Only active slot A is supported` | 活动槽是 B | 没装过本项目的，按[平板](INSTALL.md#平板)里的办法回到 A 槽；已经装好的，运行 `fastboot --set-active=a` |
-| `Use bootloader fastboot, not fastbootd` | 平板在 fastbootd | `fastboot -s SERIAL reboot bootloader` |
+| `Use bootloader fastboot, not fastbootd` | 平板在 fastbootd | `fastboot -s SERIAL reboot bootloader`，再按[进入 fastboot](INSTALL.md#进入-fastboot)核对 |
 | `Unlock the tablet before installation` | Bootloader 没解锁 | 先解锁 |
 | `TimeoutExpired`（停在 `HOST fastboot … getvar`） | 平板不在 fastboot，或序列号写错 | 核对 `fastboot devices` |
 | `… digest differs`、`… file size differs`、`Missing …` | 安装包损坏或不完整 | 重新构建，或重新复制安装包目录 |
@@ -721,7 +720,7 @@ python3 tools/install restore-android --serial SERIAL \
 在[构建用的电脑](#构建用的电脑)的要求之外，还需要：
 
 - Docker，当前用户能使用（在 `docker` 组里）。编译器都在构建容器 `erhai-macos-build` 里运行。它是普通的非特权容器，CPU 限额按主机可用核数设置；设置 `ERHAI_PULL_IMAGE=1` 时从 GHCR 拉取锁定的镜像，否则用 `tools/build-support/Dockerfile` 在本地构建；
-- 编译工具：Ubuntu 24.04 上运行 `sudo apt install git patch tar xz-utils cpio dpkg zstd file make gcc libc6-dev gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io`；
+- 主机工具：Ubuntu 24.04 上运行 `sudo apt install git patch tar xz-utils cpio dpkg zstd file busybox-static qemu-system-x86 mtools python3-cryptography liblzfse1 docker.io`；
 - 空间：输出目录 75 GiB，Docker 所在的文件系统 8 GiB，`--inputs` 里的 SDK 和 KDK 另算。
 
 并行度默认是主机可用的 CPU 核数，用环境变量 `ERHAI_BUILD_JOBS` 可以改。
@@ -730,7 +729,7 @@ python3 tools/install restore-android --serial SERIAL \
 
 随仓提供的原厂固件在 `firmware/vendor/erhai/`：C.34 的 UEFI 配置、四个 Adreno 固件、六个 WCN7860 文件、NT36536 触控固件和 Iris VPU 视频固件。构建直接读取并核对它们。原厂分区、成员路径和 SHA-256 见[固件清单](../pins/vendor-firmware.lock.toml)。另有一些固件不打包，由驱动在平板上从原厂分区读取：ADSP 固件来自 `modem_a`（读不到时用 `modem_b`），蓝牙固件来自 `bluetooth_a`；传感器校准由安装器从 `persist` 读取后为每台平板生成。
 
-其余输入放在 `--inputs` 指定的目录，缺少的固定依赖由构建按需下载。版本、URL、文件名和 SHA-256 见 `pins/kernel-build.lock.toml`、`pins/apple.lock.toml` 和 `pins/firmware.lock.toml`；图形用的 Mesa 和 LLVM 见 `pins/mesa.lock.toml` 和 `pins/metal-compiler.lock.toml`。
+其余输入放在 `--inputs` 指定的目录，缺少的固定依赖由构建按需下载。版本、URL、文件名和 SHA-256 见 `pins/kernel-build.lock.toml`、`pins/apple.lock.toml` 和 `pins/firmware.lock.toml`；Metal 驱动 TurnipMetal 见 `pins/turnipmetal.lock.toml`，它用的 Mesa 和 LLVM 由它自己的 `pins/` 固定。
 
 | `--inputs` 里的路径 | 来源和用途 |
 | --- | --- |
@@ -742,7 +741,7 @@ python3 tools/install restore-android --serial SERIAL \
 
 SDK 只按锁文件里 `settings_sha256` 核对 `SDKSettings.json`，不核对整个 SDK。
 
-离线构建时，把其余锁定文件按 `filename` 放进输入目录；LLVM 的三个源码包（`pins/metal-compiler.lock.toml`）按下载地址里的文件名放：`llvm-21.1.8.src.tar.xz`、`cmake-21.1.8.src.tar.xz` 和 `third-party-21.1.8.src.tar.xz`。可选的 Git 缓存放在 `git/` 下，名称为 `builder`、`xnu`、`refer-libdispatch`、`refer-libplatform`、`refer-AvailabilityVersions`、`ArmCpu`、`ArmDTPlatform` 和 `mesa`；`git/uefi/` 是 UEFI 源码及按固件锁文件路径检出的子模块。辅助虚拟机的三个 Ubuntu 包（`pins/image-tools.lock.toml` 的 `guest.debs`）和 APFS 工具源码（`apfsprogs-1bd1c1c2.tar.gz`、`linux-apfs-rw-03187127.tar.gz`）也可以按原名放进输入目录。
+离线构建时，把其余锁定文件按 `filename` 放进输入目录；TurnipMetal 用的三个 LLVM 源码包按下载地址里的文件名放：`llvm-21.1.8.src.tar.xz`、`cmake-21.1.8.src.tar.xz` 和 `third-party-21.1.8.src.tar.xz`。可选的 Git 缓存放在 `git/` 下，名称为 `builder`、`xnu`、`refer-libdispatch`、`refer-libplatform`、`refer-AvailabilityVersions`、`ArmCpu`、`ArmDTPlatform`、`TurnipMetal` 和 `mesa`；`git/uefi/` 是 UEFI 源码及按固件锁文件路径检出的子模块。辅助虚拟机的三个 Ubuntu 包（`pins/image-tools.lock.toml` 的 `guest.debs`）和 APFS 工具源码（`apfsprogs-1bd1c1c2.tar.gz`、`linux-apfs-rw-03187127.tar.gz`）也可以按原名放进输入目录。
 
 ### 在 Linux 上取得 Apple SDK
 
@@ -837,7 +836,7 @@ fastboot -s SERIAL boot /path/to/ram.img
 tools/build volumes --inputs /path/to/inputs --output /path/to/build --layout linux-macos
 ```
 
-主机不能直接写 APFS，所以卷内的文件在一次性的 Linux 辅助虚拟机里写：构建从锁定的 Ubuntu 快照取辅助虚拟机的内核和头文件（三个包，约 31.5 MiB），编译 APFS 模块（预构建模式直接用预构建包里的模块），用 QEMU/KVM 启动它。容器布局、扩容、加卷和入组由 `image/system_disk.py` 直接改映像文件；卷内写文件只经过 `image/apfs_vm.py` 的 `volume_job`。
+主机不能直接写 APFS，所以卷内的文件在一次性的 Linux 辅助虚拟机里写：构建从锁定的 Ubuntu 快照取辅助虚拟机的内核和头文件（三个包，约 31.5 MiB），在构建容器里编译 APFS 模块（预构建模式直接用预构建包里的模块），用 QEMU/KVM 启动它。容器布局、扩容、加卷和入组由 `image/system_disk.py` 直接改映像文件；卷内写文件只经过 `image/apfs_vm.py` 的 `volume_job`。
 
 产物：`volumes/disk.img`（系统盘）、`volumes/disk.json`（两个容器的位置和各卷）、`volumes/scratch-disk.img`（空种子）、`volumes/scratch-project.img`（项目映像）和 `volumes/apple.trustcache`（Apple 的信任缓存）。
 
@@ -847,13 +846,15 @@ tools/build volumes --inputs /path/to/inputs --output /path/to/build --layout li
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-它在构建容器里依次做三步，各步按自己的输入核对，没有变的不重做：
+它取得 `pins/turnipmetal.lock.toml` 固定的 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal)，放在输出目录的 `turnipmetal/source`，用它自己的 `tools/build` 编出 `TurnipMetal.bundle`，再编译固件加载程序和探针。TurnipMetal 怎么构建、改了哪里要重做什么，见它的[构建文档](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/BUILDING.zh-CN.md)；容器、SDK、下载缓存和编译缓存与本仓共用。
 
-1. **后端**：取 `pins/mesa.lock.toml` 锁定的上游 Mesa，按 `userland/metal/mesa/series` 打补丁，把 `userland/metal/backend` 放进 Turnip 的源码树，编出 `metal-backend/` 下的两个静态库：驱动用的 `driver/libadreno.a`（不含着色器编译器）和编译器用的 `compiler/libturnip.a`。Turnip 自用的内置着色器由宿主机版的同一个编译器先编好；
-2. **编译器**：用 `userland/metal/compiler`、`libturnip.a` 和 LLVM 读位码的部分（`pins/metal-compiler.lock.toml`）编出 `metal-compiler/libMetalCompiler.dylib`；
-3. **驱动**：编译 `userland/metal/driver`，链接 `libadreno.a`，和编译器一起装进 `TurnipMetal.bundle` 并签名，再编译固件加载程序和探针。
+同时改 TurnipMetal 时，用本地检出代替固定的提交，没有提交的改动也算在内：
 
-改 `userland/metal/driver` 只重做第 3 步；改 `userland/metal/compiler` 重做第 2、3 步；改 `userland/metal/backend` 重做第 1、3 步；改 Mesa 的补丁、它的提交或 `shader_abi.h`，三步都重做。编译器和驱动必须出自同一份 Mesa，因为编译好的着色器就是 Turnip 内存里的结构体；构建用同一棵打过补丁的源码树编两个库。`git/mesa` 可以作 Mesa 的本地镜像。
+```sh
+tools/build graphics --turnipmetal /path/to/TurnipMetal --inputs /path/to/inputs --output /path/to/build
+```
+
+`--turnipmetal` 可以用于每个目标：内核的 GPU 扩展和显示驱动也从那里取源码。改好以后先在 TurnipMetal 提交，再改固定的提交。
 
 `graphics`、`utilities` 和 `rotate` 都在构建容器里用 `ld64` 和 `apple-libtapi` 链接 arm64e Mach-O，用 `rcodesign` 签名。`utilities` 里的 [ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus) 不在这里编译：取 `pins/erhaistatus.lock.toml` 钉住的发布包，用 `rcodesign` 加上辅助功能权限重签。
 
@@ -952,7 +953,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 还没有 ESP 的设备，用不带 `--esp` 的 `tools/build boot`，内核集合跟在 UEFI 后面，不带系统盘；再用 `tools/boot-hook.py --no-android --ram` 在前面加上 Stage 0，得到只供 `fastboot boot` 用的镜像。这种镜像的 Stage 0 可以用 `tools/build stage0 --reboot-to-bootloader` 构建：它一开始就把 PMIC 的重启原因写成 bootloader，之后任何复位都停在 fastboot。装进 `boot_a` 的不要带这个选项。
 
-`tools/build bundle` 默认构建平板的安装环境。板有自己的安装环境时，用 `--installer-image <文件>` 给出：一份 AVB 封装、填满 `boot_a` 的启动镜像，镜像头和运行时的内核命令行里都有 `erhai.installer=1`，`fastboot boot` 之后在 USB 串口上运行 `boot/installer/server`，并带有 `boot/installer/device`、`boot/installer/reboot-bootloader.S` 和运行 `tools/installer/boot_slot.py` 所需的 Python。
+`tools/build bundle` 默认构建平板的安装环境。板有自己的安装环境时，用 `--installer-image <文件>` 给出：一份 AVB 封装、填满 `boot_a` 的启动镜像，镜像头和运行时的内核命令行里都有 `erhai.installer=1`，`fastboot boot` 之后在 USB 串口上运行 `boot/installer/server`，并带有 `boot/installer/device`、`boot/installer/reboot-bootloader.S` 和运行 `tools/installer/boot_slot.py`、`tools/installer/isc_volumes.py` 所需的 Python、`mkapfs` 和 `unshare`；仓库源码在 `/opt/erhai/src`，`mkapfs` 在 `/opt/erhai/bin`。
 
 板自己的驱动放在 `modules.toml` 的 `drivers` 目录下，每组一个子目录和一个 `compile.py`。背光、触屏和键盘驱动以 `drivers/common/include/Sm8750BoardServices.h` 里的服务名注册，共用的驱动和工具按这些名字找它们。触控芯片的驱动共用 `drivers/common/touch`：引脚上的 SPI 总线、HID 触摸屏和睡眠唤醒的状态机；用到它的组在 `uses` 里写上这个目录。
 
@@ -964,16 +965,9 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## 检查
 
-`tools/pr-check` 是改动的唯一门槛：贡献者、CI 和发版运行同一条命令（见[贡献指南](../CONTRIBUTING.md#提交前自审)）。它运行的主机测试另需 `tests/host-tests.toml` 开头列出的工具（`sudo apt install mtools llvm libssl-dev libfdt-dev gcc-aarch64-linux-gnu meson ninja-build bison flex python3-mako python3-yaml python3-packaging zlib1g-dev pkgconf glslang-tools`）；`pins/` 中锁定的输入由它自行取得。
+`tools/pr-check` 是改动的唯一门槛：贡献者、CI 和发版运行同一条命令（见[贡献指南](../CONTRIBUTING.md#提交前自审)）。它运行的主机测试另需 `tests/host-tests.toml` 开头列出的工具（`sudo apt install mtools llvm libssl-dev libfdt-dev gcc-aarch64-linux-gnu`）；`pins/` 中锁定的输入由它自行取得。
 
-改动 `userland/metal/compiler`、`userland/metal/mesa` 或 `shader_abi.h` 时，要先编出着色器编译器的测试环境，否则 `metal-compiler` 测试会跳过。另需 `llvm-21-dev` 和 `libdrm-dev`：
-
-```sh
-python3 tests/metal/compiler/build.py MESA_STORE /usr/lib/llvm-21 /path/to/lab
-METAL_COMPILER_LAB=/path/to/lab tools/pr-check
-```
-
-`MESA_STORE` 是含有 `pins/mesa.lock.toml` 所列提交的 Mesa Git 仓库。
+`gpu-*` 和 `display` 测试要用固定的 TurnipMetal 提交。它自己的测试在它的仓库里运行（`tools/test`），见它的[测试文档](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.zh-CN.md)。`TURNIPMETAL_DIR=/path/to/TurnipMetal` 让这里的测试改用本地检出。
 
 离线回归不触碰设备：
 

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef A830_FENCE_H
 #define A830_FENCE_H
-#include "A830Sched.h"
+#include "GpuPlatform.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -24,7 +24,7 @@ struct A830WaitStats {
     uint32_t woken;       /* blocks ended by a wakeup (the fence interrupt) */
     uint32_t slices;      /* blocks ended by the safety slice */
     bool late;            /* completed only after a safety slice: the interrupt did not wake the waiter */
-    uint64_t returned;    /* a830Now() at return */
+    uint64_t returned;    /* GpuNow() at return */
 };
 
 class A830Fence final {
@@ -40,12 +40,12 @@ public:
     /* No lock and no MMIO: the bring-up's own submissions. deadline_abs is mach absolute time (a past one checks once). Timeout also
      * when the thread was interrupted. */
     IOReturn wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats=nullptr);
-    IOReturn waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats=nullptr) {return wait(seq,a830DeadlineAfterNs(timeout_ns),stats);}
+    IOReturn waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats=nullptr) {return wait(seq,GpuDeadlineAfterNs(timeout_ns),stats);}
     /* NativeAdrenoRingWaiter::wait: cookie = the fence; observed = the completed number. */
     static IOReturn ringWaiter(void *cookie,uint32_t seq,uint32_t timeout_us,uint32_t *observed);
     /* Primary interrupt context (A830Irq on bit20). */
     void signal();
-    void wakeAll() {a830Wakeup(&event_);}
+    void wakeAll() {GpuWakeup(&event_);}
     uint32_t completed() const {return config_.memptrs?__atomic_load_n(&config_.memptrs[1],__ATOMIC_ACQUIRE):0;}
     bool passed(uint32_t seq) const {return static_cast<int32_t>(completed()-seq)>=0;}
     /* No fence interrupt comes: never attached, turned off, or polled. */

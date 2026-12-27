@@ -563,22 +563,25 @@ static void pllFails()
   noViolations(m);
 }
 
-// A power-off step that fails (VBIF never acknowledges) stops there; the undo from Report::reached gives the boot's state back.
+// A power-off step that fails (VBIF never acknowledges) releases the halt and stays at kLink; the undo rebuilds only the link and
+// panel without touching MDP or VBIF on the uncollapsed MDSS GDSC, giving the boot's state back.
 static void offFailsUndo()
 {
   Model m;
   Boot b = boot(m);
+  b.set(m, kMdp + kTopIntrEn, 0x100);
   slaveAsLinux(b);
   Snapshot s;
   const char *why = "";
   CHECK(capture(m, kMdssDepth, s, &why));
   m.failVbif = true;
   const Report off = powerOff(m, s);
-  CHECK(!off.ok && off.reached == kMdssDepth && std::string(off.failed) == "VBIF's AXI port did not halt" && m.gdscOn());
+  CHECK(!off.ok && off.reached == kLink && std::string(off.failed) == "VBIF's AXI port did not halt" && m.gdscOn());
+  CHECK(!(m.get(kVbif + kVbifAxiHalt0) & 1u) && m.get(kVbif + kVbifClkOn) == 0);
   m.failVbif = false;
+  m.stored.clear();
   const Report undo = powerOn(m, s, off.reached);
-  interruptsOn(m, s);
-  CHECK(undo.ok && differences(m, b, true) == 0);
+  CHECK(undo.ok && m.storesIn(kMdp, kMdp + kMdpBytes) == 0 && m.storesIn(kVbif, kVbif + 0x1000) == 0 && differences(m, b, true) == 0);
   noViolations(m);
 }
 

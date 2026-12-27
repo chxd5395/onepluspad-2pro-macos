@@ -22,7 +22,7 @@ constexpr DpExternalTiming kTest2160p60{{4000, 3840, 32, 80, 48, true}, {2222, 2
 
 // Host supplies DpSource's Hw and
 //   hold()                                        the display subsystem's power; false: not yet, another pass comes for it
-//   scanout(Sm8750DpuOutputOp, timing or null)    the DPU's start, stop and release; false: it did not
+//   scanout(Sm8750DpuOutputOp, timing or null, compression)   the DPU's start, stop and release; false: it did not
 //   power(on)                                     the controller's
 //   plugged(display), unplugged()                 the client
 //   sound(Sm8750DpSound, display), soundAsked()   the client of its sound
@@ -108,10 +108,11 @@ class DpOutput {
   void setPattern(DpTrainingPattern pattern) { source_.setPattern(pattern); }
   void delayUs(unsigned us) { source_.delayUs(us); }
   bool wanted() { return host_.wanted(); }
+  bool compress(const Sm8750DpuDscConfig &dsc) { return source_.compress(dsc); }
   bool startStream(DpLink link, const DpExternalTiming &timing)
   {
     const Sm8750DpuTiming scanned = dpuTiming(timing);
-    return black_ = scanning_ = source_.videoOn(link, timing) && host_.scanout(kSm8750DpuOutputStart, &scanned);
+    return black_ = scanning_ = source_.videoOn(link, timing) && host_.scanout(kSm8750DpuOutputStart, &scanned, source_.dsc());
   }
   // msm's order: the sound stopped while the link still takes it, the sink told, the DPU stopped at a frame's end, then the clocks it ran on.
   void teardown()
@@ -177,7 +178,11 @@ class DpOutput {
 
   bool testStream()
   {
-    if (source_.setPhy(kTestLink.rateKhz, kTestLink.lanes, true, 0, 0) && startStream(kTestLink, *test)) return true;
+    constexpr uint32_t rates[] = {kDpRbrKhz, kDpHbrKhz, kDpHbr2Khz, kDpHbr3Khz};
+    bool locks = true;   // the PLL, at every rate
+    for (const uint32_t rate : rates)
+      locks = locks && source_.setPhy(rate, kTestLink.lanes, true, 0, 0);
+    if (locks && startStream(kTestLink, *test)) return true;
     teardown();
     return false;
   }
@@ -215,8 +220,14 @@ class DpOutput {
       d.audio = e.audio;
       d.widthMm = e.widthMm;
       d.heightMm = e.heightMm;
-      for (size_t i = 0; i < m.count; ++i) add(m.modes[i], m.timingId(i));
-      d.current = uint32_t(hotplug_.mode());
+      // NativeGopDisplay takes the native size from the first entry. Keep the EDID-order IDs and actual scanout.
+      auto publish = [&](size_t i) {
+        if (i == hotplug_.mode()) d.current = d.count;
+        add(m.modes[i], m.timingId(i));
+      };
+      publish(m.preferred);
+      for (size_t i = 0; i < m.count; ++i)
+        if (i != m.preferred) publish(i);
     }
     shown_.current = d.current;
     const bool known = announced_ && d == shown_;

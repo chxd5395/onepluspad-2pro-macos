@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830Gmu.cpp A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp core/GpuMemory.cpp platform/sm8750/Sm8750Rpmh.c
+/* host-test: A830Gmu.cpp A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp kernel/GpuMemory.cpp platform/sm8750/Sm8750Rpmh.c
  * A830Gmu over a GMU register model keyed by physical addresses written out here (an oracle independent of A830Regs.h): B1-B8
  * with a synthetic gen80000_gmu.bin (A830_GMU_FW names a real one), the fatal conditions and the residues that are only
  * recorded, OOB reference counting, the GX confirmation that never touches GX, the counters, force-off in KGSL order, RSCC

@@ -34,7 +34,7 @@ IOReturn NativeAdrenoGmuContext::bringUp(const NativeAdrenoGmuContextConfig &con
         return programmed;
     });
     run(Attach,[&] {return smmu_.attach();});
-    run(VmAttach,[&] {return space_.attach(smmu_.binding());});
+    run(VmAttach,[&] {return smmu_.walk(space_);});
     run(Map,[&] {return config.map(&space_);});
     if(!status)report->step=Ready;
     report->streams=uint32_t(smmu_.streamCount());

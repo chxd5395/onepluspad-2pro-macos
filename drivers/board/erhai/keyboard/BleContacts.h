@@ -13,6 +13,7 @@ struct Decoder {
     static constexpr unsigned reportSize = 1 + 5 * slots + 2 + 1 + 1;
     erhaiwire::Contacts state{};
     uint8_t ids[slots]{};
+    uint16_t scan = 0;
 
     // Invalid reports leave the entire decoder unchanged. Read the tip bit
     // independently of count since lifts can also contribute to count.
@@ -23,6 +24,7 @@ struct Decoder {
         Decoder next{};
         next.state = state.released();
         next.state.buttons = report[29] & 3;
+        next.scan = uint16_t(erhaiwire::little16(report + 26));
 
         // Claim continuing slots before assigning any new fingers. IDs are
         // four-bit values and cannot be used as indices into a five-slot array.
@@ -55,6 +57,11 @@ struct Decoder {
         }
         *this = next;
         return true;
+    }
+
+    // For FrameClock::sampled: between touches the pad may stop or restart its clock.
+    uint16_t scanSince(const Decoder &old) const {
+        return old.state.occupied() ? uint16_t(scan - old.scan) : 0;
     }
 
     // An old and a new finger cannot share a physical slot in one MT2

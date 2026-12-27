@@ -15,14 +15,13 @@ Git 输入以 URL 和提交固定，下载文件以 SHA-256 固定。SDK setting
 - [kernel-build.lock.toml](kernel-build.lock.toml)
 - [kernel.lock.toml](kernel.lock.toml)
 - [keyboard.lock.toml](keyboard.lock.toml)
-- [mesa.lock.toml](mesa.lock.toml)
-- [metal-compiler.lock.toml](metal-compiler.lock.toml)
 - [perf-benchmarks.lock.toml](perf-benchmarks.lock.toml)
 - [sensors.lock.toml](sensors.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
+- [turnipmetal.lock.toml](turnipmetal.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
 
-kernel-build.lock.toml 固定的 builder 通过自身锁文件固定 XNU 宿主机工具链与相关构建依赖。mesa.lock.toml 固定 Metal 驱动和着色器编译器共用的 Mesa，metal-compiler.lock.toml 固定编译器读位码用的 LLVM。
+kernel-build.lock.toml 固定的 builder 通过自身锁文件固定 XNU 宿主机工具链与相关构建依赖。turnipmetal.lock.toml 固定 Metal 驱动 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal)，它用的 Mesa 和 LLVM 由它自己的 `pins/` 固定。
 
 erhaistatus.lock.toml 固定状态栏 App [ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus) 的发布包；构建时用 rcodesign 重签，加上辅助功能权限。
 

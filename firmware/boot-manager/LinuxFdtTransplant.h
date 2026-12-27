@@ -32,6 +32,8 @@ typedef UINT32 lfdt_u32;
 #define lfdt_del_node(fdt, node)                 FdtDelNode((fdt), (node))
 #define lfdt_setprop(fdt, node, name, val, len)  FdtSetProp((fdt), (node), (name), (val), (UINT32)(len))
 #define lfdt_streq(a, b)                         (AsciiStrCmp((a), (b)) == 0)
+#define lfdt_same_bytes(a, b, n)                 (AsciiStrnCmp((a), (b), (n)) == 0)
+typedef UINT64 lfdt_u64;
 #else
 #include <stdint.h>
 #include <string.h>
@@ -63,6 +65,8 @@ static inline lfdt_u32 lfdt_32_to_cpu(lfdt_u32 v) { return __builtin_bswap32(v);
 #define lfdt_del_node(fdt, node)                 fdt_del_node((fdt), (node))
 #define lfdt_setprop(fdt, node, name, val, len)  fdt_setprop((fdt), (node), (name), (val), (len))
 #define lfdt_streq(a, b)                         (strcmp((a), (b)) == 0)
+#define lfdt_same_bytes(a, b, n)                 (strncmp((a), (b), (n)) == 0)
+typedef uint64_t lfdt_u64;
 #endif
 
 struct lfdt_prop {
@@ -157,4 +161,23 @@ static inline int linux_fdt_set_installed_os(void *linux_fdt, lfdt_u32 installed
     be[2] = (unsigned char)((installed_os >> 8) & 0xFFu);
     be[3] = (unsigned char)(installed_os & 0xFFu);
     return lfdt_setprop(linux_fdt, chosen, "erhai,installed-os", be, 4);
+}
+
+/*
+ * Put Linux's ramoops region where XNU writes its log. Its own address is the last MiB of a 12 GB tablet, which one with
+ * 8 GB does not have.
+ */
+static inline int linux_fdt_set_ramoops(void *linux_fdt, lfdt_u64 base)
+{
+    lfdt_i32 reserved = lfdt_subnode_offset(linux_fdt, 0, "reserved-memory");
+    for (lfdt_i32 node = reserved < 0 ? -1 : lfdt_first_subnode(linux_fdt, reserved); node >= 0;
+         node = lfdt_next_subnode(linux_fdt, node)) {
+        lfdt_i32 nlen = 0;
+        const char *name = lfdt_get_name(linux_fdt, node, &nlen);
+        if (!name || nlen < 8 || !lfdt_same_bytes(name, "ramoops@", 8)) continue;
+        const lfdt_u32 reg[4] = {lfdt_32_to_cpu((lfdt_u32)(base >> 32)), lfdt_32_to_cpu((lfdt_u32)base),
+                                 0, lfdt_32_to_cpu(0x100000u)};
+        return lfdt_setprop(linux_fdt, node, "reg", reg, sizeof(reg));
+    }
+    return 0;
 }

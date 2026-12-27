@@ -157,12 +157,12 @@ display_off_ms = 10
 sleep_in_ms = 65
 
 [display.hidpi]
-# Built-in Retina scaled modes (percent of the 3392x2400 panel, rounded to integer logical points
-# at 2x backing): native icon recommendations 250% -> 225% -> 200% (default) -> 175%, plus 150% in
-# the mode list. Vendor 0x610 and product 0x8750 match the DisplayVendorID-610 override directory.
+# The panel's five sizes in Displays, in points at 2x: 9 to 5 eighths of 1696x1200, so each has the panel's exact shape and Displays
+# lists all five. The largest is also the driver's render limit.
+# Vendor 0x610 and product 0x8750 match the DisplayVendorID-610 override directory.
 vendor_id = 0x610
 product_id = 0x8750
-scales_percent = [150, 175, 200, 225, 250]
+logical_sizes = [[1908, 1350], [1696, 1200], [1484, 1050], [1272, 900], [1060, 750]]
 
 # The DisplayPort output of the USB-C port. The panel has mixers 0 to 3 with their DSPPs.
 [display.external]
@@ -626,7 +626,7 @@ reserved = [
     ["trust-ui-vm", 0xf3800000, 0x4400000],
     ["oem-vm", 0xf7c00000, 0x4c00000],
     ["llcc-lpi", 0xff800000, 0x800000],
-    ["ramoops", 0xafff00000, 0x100000],
+    ["ramoops", 0x9fff00000, 0x100000],
 ]
 
 [adt.chosen.erhai-torch.u64]
@@ -802,7 +802,7 @@ product = "OnePlus Pad 2 Pro"
 project_ids = ["24926", "24976"]
 super_last_lba = 3617585
 
-# Community port, not verified by the maintainer: super from the tablet's GPT (github.com/cescqh-cloud/pad4pro-macos
+# super from the tablet's GPT (github.com/cescqh-cloud/pad4pro-macos
 # DEVICE_AUDIT.md 3.2). Every other board parameter and the stock firmware the build carries match the OPD2413 (its
 # HARDWARE_DIFF.md 1 and 2). Some OPD2413 carry this partition table, so its project IDs are accepted here too.
 [[variants]]
@@ -811,7 +811,7 @@ product = "OPPO Pad 4 Pro"
 project_ids = ["24924", "24926", "24976"]
 super_last_lba = 3643623
 
-# Community port, not verified by the maintainer: super from OPD2415_EDL.zip IMAGES/rawprogram0.xml, confirmed on the
+# super from OPD2415_EDL.zip IMAGES/rawprogram0.xml, confirmed on the
 # tablet (github.com/nadelacruz-00/oneplus-pad3-macos PORT-OPD2415.md); the Wi-Fi board data of the OPD2415
 # 16.0.1.302(EX01) odm.img.
 [[variants]]
@@ -870,8 +870,8 @@ recovery_bootargs = ["oplusboot.mode=recovery", "androidboot.mode=recovery"]
 # Where ABL loads the UEFI image (firmware/erhai/uefi-erhai.patch is built for it) and its size.
 base = 0xA7000000
 size = 0x2A8000
-# The ramoops region of erhai.dts, and the console record in it.
-ramoops_base = 0xAFFF00000
+# The ramoops region of erhai.dts, and the console record in it. The boot menu gives Linux the same region.
+ramoops_base = 0x9FFF00000
 console_offset = 0xA0000
 console_size = 0x40000
 # SecParti.cfg of the vendor firmware, as the stock UEFI holds it.

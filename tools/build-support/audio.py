@@ -17,7 +17,7 @@ KERNEL_BUILD_KEYS = ('builder', 'container', 'kdk', 'sdk', 'mac_sdk',
                      'desktop_collection', 'mac17j_segments')
 DRIVER_GROUP_FUNCTIONS = {
     'display-abi': ('display_abi',),
-    'gpu': ('graphics', 'compile_graphics'),
+    'gpu': ('graphics',),
     'display': ('display_driver',),
     'usb': ('usb_driver', 'usb_host'),
     'storage': ('storage_group', 'platform_standin', 'storage_driver', 'software_aes'),

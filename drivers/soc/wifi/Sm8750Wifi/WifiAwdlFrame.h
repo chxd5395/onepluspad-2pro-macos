@@ -381,12 +381,13 @@ struct WifiPeerTable {
     const int idx = findByVdevMac(vdevId, mac);
     if (idx < 0) return false;
     PeerSlot &s = slots[idx];
-    if (s.state != PeerState::Creating && s.state != PeerState::Active) return false;
+    const bool hadNoPeerId = (s.peerId == 0xffffu);
     s.peerId = peerId;
     s.hwPeerId = hwPeerId;
     s.astHash = astHash;
     s.hasSearch = hasSearch;
-    s.state = PeerState::Active;
+    if (s.state == PeerState::Creating) s.state = PeerState::Active;
+    else if (s.state == PeerState::Deleting && hadNoPeerId) s.unmapSeen = false;
     return true;
   }
 

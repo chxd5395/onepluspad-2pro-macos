@@ -165,7 +165,7 @@ IOReturn A830SelfTest::memWrite(uint64_t iova,volatile uint32_t *cpu,uint32_t va
         report->scratch=readback;report->fence_irqs=after;report->irq_count=env_.irq->count();
         report->readback=env_.irq->readback();report->router=env_.irq->router();
         const uint64_t irq=env_.irq->lastFenceIrq();
-        report->wake_us=irq && stats.returned>irq?uint32_t(a830AbsToNs(stats.returned-irq)/1000):0;
+        report->wake_us=irq && stats.returned>irq?uint32_t(GpuAbsToNs(stats.returned-irq)/1000):0;
     }
     if(readback!=value) {f={A830S8StepReadback,A830ReasonUnexpectedState,iova,readback,value};return kIOReturnIOError;}
     /* ARCHITECTURE 4.12.1: the criterion of the 332 wiring is "count + 1, waiter woken", not the GIC readback. */

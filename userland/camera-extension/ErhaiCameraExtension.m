@@ -876,7 +876,8 @@ static const ErhaiDeviceSpec kDevices[] = {
   (void)outError;
   CMIOExtensionProviderProperties *p = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
   if ([properties containsObject:CMIOExtensionPropertyProviderName]) p.name = @"Erhai Camera";
-  if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) p.manufacturer = @"OnePlus Pad 2 Pro";
+  // -[AVCaptureDALDevice deviceType] is BuiltInWideAngleCamera only for a 'bltn' device whose maker starts with "Apple".
+  if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) p.manufacturer = @"Apple Inc.";
   return p;
 }
 

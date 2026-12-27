@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#define ADRENO830_HOST_TEST 1
+#define GPU_HOST_TEST 1
 #include "A830PowerFakes.h"
 
 /* The kernel's side of Sm8750Rpmh.c, which nothing here votes through. */

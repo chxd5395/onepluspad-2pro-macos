@@ -214,7 +214,7 @@ struct HostHw {
   DpuModel &dpu;
   SmmuModel &smmu;
   Ram &ram;
-  uint64_t now = 0, nextFrame = 8333;
+  uint64_t now = 0, nextFrame = 8333, frameUs = 8333;
   bool irq = true, deliver = true, irqDead = false;
   unsigned misses = 0, handled = 0, strays = 0;
   uint32_t gen = 0, armed = 0, sticky = 0;
@@ -259,7 +259,7 @@ struct HostHw {
   void tick()   // one frame start: the DPU, then the interrupt when live
   {
     now = nextFrame;
-    nextFrame += 8333;
+    nextFrame += frameUs;
     dpu.frame();
     if (irqLive() && deliver && (dpu.rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) {
       const uint32_t bits = serviceIrq([&](uint64_t pa) { return dpu.rd(pa); }, [&](uint64_t pa, uint32_t v) { wr(pa, v); });

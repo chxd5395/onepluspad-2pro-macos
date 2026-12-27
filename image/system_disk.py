@@ -102,14 +102,14 @@ def copy_into(source, disk, offset):
     """Copy the data regions of SOURCE into DISK at OFFSET; its holes stay holes (on a block device: are not written)."""
     size = Path(source).stat().st_size
     with open(source, 'rb') as src, open(disk, 'r+b') as dst:
-        device = stat.S_ISBLK(os.fstat(dst.fileno()).st_mode)
+        copy_range = getattr(os, 'copy_file_range', None) if stat.S_ISREG(os.fstat(dst.fileno()).st_mode) else None
         for start, end in data_ranges(src, size):
             done = start
             while done < end:
-                if device:   # copy_file_range copies between regular files only
-                    done += os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
+                if copy_range:
+                    done += copy_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
                 else:
-                    done += os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                    done += os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
 
 
 def volume_tools(mkapfs=None):
@@ -444,7 +444,10 @@ class StoreImage:
                 blocks, offset = self.chunks[i]
                 n = min(end, self.starts[i] + blocks) - block
                 self.handle.seek(offset + (block - self.starts[i]) * PAGE)
-                out += self.handle.read(n * PAGE)
+                data = self.handle.read(n * PAGE)
+                if len(data) != n * PAGE:
+                    raise OSError(f'{self.handle.name}: short read at block {block} of the store image')
+                out += data
             else:
                 n = min(end, self.starts[i + 1] if i + 1 < len(self.starts) else end) - block
                 out += bytes(n * PAGE)
@@ -600,7 +603,7 @@ class SystemUpdate:
         try:
             yield
         except SystemExit as refusal:
-            raise ValueError(f'{refusal}; the installed system disk was not changed') from None
+            raise ValueError(f'{refusal}; nothing of this change was written to the system disk') from None
 
     def system(self, volumes):
         return {slot: volumes[slot][1] for slot in SYSTEM_SLOTS}

@@ -4,7 +4,7 @@
 
 static bool validProgrammer(const NativeAdrenoSmmuProgrammer *p)
 {
-    return p && p->io && p->claim && p->program && p->route && p->verify && p->fault && p->disable;
+    return p && p->io && p->claim && p->program && p->route && p->verify && p->fault && p->disable && p->discard;
 }
 IOReturn NativeAdrenoSmmuContext::prepare(uint64_t root,unsigned bank,unsigned asid,unsigned output_bits,unsigned input_bits)
 {
@@ -82,8 +82,36 @@ IOReturn NativeAdrenoSmmuContext::addStream(const ArmSmmu4KStream &stream)
     routed_=stream_count_;
     return kIOReturnSuccess;
 }
-NativeAdrenoSmmuBinding NativeAdrenoSmmuContext::binding()
+/* bytes 0: everything of the bank. */
+IOReturn NativeAdrenoSmmuContext::flush(uint64_t iova,uint64_t bytes)
 {
-    if(!attached_ || poisoned_)return {};
-    return {&programmer_,&config_,bank_,report_.context_offset,streams_,stream_count_};
+    enum : unsigned {Budget=262144};                   /* TLBSTATUS reads before the SMMU is given up */
+    const uint64_t offset=report_.context_offset;
+    return (bytes && bytes<=uint64_t(ArmSmmu4KTlbPageLimit)*4096?
+        ArmSmmu4KSyncContextTlbPages(programmer_.io,offset,config_.asid,iova,bytes,Budget):
+        ArmSmmu4KSyncContextTlb(programmer_.io,offset,config_.asid,Budget))?kIOReturnIOError:kIOReturnSuccess;
+}
+IOReturn NativeAdrenoSmmuContext::walk(GpuSpace &space)
+{
+    if(!attached_ || poisoned_)return kIOReturnBadArgument;
+    const IOReturn status=programmer_.verify(programmer_.cookie,bank_,streams_,stream_count_);
+    if(status)return status;
+    return space.attach({this,tables_.table_physical,
+        [](void *self,uint64_t iova,uint64_t bytes) {
+            auto *const c=static_cast<NativeAdrenoSmmuContext *>(self);
+            return c->awake([&] {return c->flush(iova,bytes);});
+        },
+        [](void *self) {
+            auto *const c=static_cast<NativeAdrenoSmmuContext *>(self);
+            return c->power_.still(c->power_.context);
+        },
+        [](void *self) {return static_cast<NativeAdrenoSmmuContext *>(self)->flush(0,0);},
+        [](void *self) {
+            auto *const c=static_cast<NativeAdrenoSmmuContext *>(self);
+            c->programmer_.fault(c->programmer_.cookie,c->bank_,c->streams_,c->stream_count_);
+        },
+        [](void *self,uint64_t physical) {
+            auto *const c=static_cast<NativeAdrenoSmmuContext *>(self);
+            return c->awake([&] {return c->programmer_.discard(c->programmer_.cookie,c->bank_,physical);});
+        }});
 }

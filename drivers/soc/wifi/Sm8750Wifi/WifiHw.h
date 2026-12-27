@@ -455,7 +455,6 @@ enum WlfwMemType : uint32_t {
 };
 enum WlfwBdfType : uint8_t { kBdfTypeBin = 0, kBdfTypeElf = 1, kBdfTypeRegdb = 4, kBdfTypeCalibration = 5 };
 constexpr uint32_t kWlfwMaxMemSegments = 52, kWlfwMaxMemCfg = 2;
-constexpr uint32_t kWlfwChunkLimit = 2u << 20;   // a single region larger than this is answered with the "ask again smaller" form
 constexpr uint32_t kBoardFileLimit = 256 * 1024; // this chip's board-file size cap
 constexpr uint8_t kBoardIdDefault = 0xff;        // the file identifier when the firmware reports no board identifier
 constexpr uint32_t kFirmwareModeNormal = 0, kFirmwareModeOff = 4;
@@ -983,7 +982,9 @@ constexpr uint16_t kDot11CapEss = 0x0001, kDot11CapPrivacy = 0x0010, kDot11CapSh
 constexpr uint32_t kDot11ElementRates = 1, kDot11ElementTim = 5, kDot11ElementRsn = 48, kDot11ElementExtRates = 50,
                    kDot11ElementRsnxe = 244;
 constexpr uint8_t kRsnxeSaeH2e = 0x20;
-constexpr uint16_t kDot11ReasonLeaving = 3;
+// IEEE 802.11-2020 table 9-49.
+constexpr uint16_t kDot11ReasonLeaving = 3, kDot11ReasonClass2 = 6, kDot11ReasonClass3 = 7,
+                   kDot11ReasonGroupKeyTimeout = 16;
 // RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN
 // capability bits 6 (management frame protection required) and 7 (capable).
 constexpr uint32_t kRsnOui = 0x000fac;
@@ -1151,6 +1152,7 @@ constexpr uint32_t kDpEntrPushErrDetected = 0, kDpEntrPushRouting = 1, kDpEntrPu
 // msdu_limit(7), wifi_parse(8), amsdu_parse(9), flush_request(13).
 constexpr uint32_t kDpRxdmaFatalErrMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 7) | (1u << 8) |
                                           (1u << 9) | (1u << 13);
+constexpr uint32_t kDpRxdmaErrDecrypt = 3;   // HAL_REO_ENTR_RING_RXDMA_ECODE_DECRYPT_ERR
 // Cookie conversion (the hardware turning a cookie into a host address through tables in the chip's memory): this host does
 // not set it up, so the release and destination entries keep the address and cookie the host wrote. Its two enables are read
 // back for the log only: REO1_SW_COOKIE_CFG1 (REO + 0x70: enable 19, global enable 20) and WBM_SW_COOKIE_CONVERT_CFG (WBM +

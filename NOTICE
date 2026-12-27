@@ -11,7 +11,7 @@ Licences
   kernel/patches (XNU-derived)     APSL-2.0
   IONetworkingFamily headers       APSL-1.1
   Code from Linux and VoodooInput  GPL-2.0-only
-  Mesa patches                     MIT
+  Adreno 830 driver                MIT
   Boot picker bitmap font subset   OFL-1.1
   Bundled stock firmware           LicenseRef-OnePlus-C34-Stock and
                                    LicenseRef-LICENSE.qcom
@@ -32,7 +32,7 @@ Source only; build outputs must not be distributed
   BleContacts.h, BleReports.h),
   drivers/soc/audio/Aw88261.cpp and AwRegisters.h,
   drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/qmp-sm8750-dp.tbl,
-  DpSource.h and DpStreamMath.h, drivers/soc/camera/SmartSens.h, SmartSensTables.h
+  DpSource.h, DpStreamMath.h and DpDsc.h, drivers/soc/camera/SmartSens.h, SmartSensTables.h
   and CameraTables.h, drivers/soc/thermal/Thermistor.h,
   drivers/soc/power/ChargeCell.h,
   drivers/board/erhai/charge/ChargeEnvelope.h,
@@ -210,19 +210,11 @@ Native build inputs
   Copyright (c) 1998-2008, 2021 Apple Inc.; section 7 of that licence also
   permits use under APSL-2.0).
 
-  The Metal driver's backend and shader compiler build Mesa (MIT)
-  410402205e4a54f6b596f30afbfa48903b2a574b from
-  https://gitlab.freedesktop.org/mesa/mesa (pins/mesa.lock.toml) with the
-  series in userland/metal/mesa (MIT, as the Mesa files). Three of its
-  patches take changes, each with an Origin: line naming its source: 0006
-  from lenzhang/UniXNU-xiaomipad8pro
-  2438556c77c90c22c7b76e57eb8b40c44b35f1af (Leo Zhang), 0007 and 0010 from
-  Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 (HuJK), and 0007
-  also from Thxsry/unixnu-elden 07f558214c57ed651e75227e763ea5b6a12387c5
-  (Thxsry).
-  The shader compiler contains the bitcode reader of LLVM 21.1.8
-  (Apache-2.0 WITH LLVM-exception), built unchanged from the release
-  archives in pins/metal-compiler.lock.toml.
+  The Metal driver, its shader compiler and the core of the GPU kernel
+  driver come from TurnipMetal (BSD-2-Clause-Patent, kernel MIT) at the
+  commit in pins/turnipmetal.lock.toml, which the build fetches. Its NOTICE
+  names what it takes from other work, Mesa (MIT), LLVM (Apache-2.0 WITH
+  LLVM-exception) and ArmSmmu4K (MIT) among it.
 
   Graphics and userland arm64e linking runs natively on Linux inside the
   container using cctools-port ld64-957.1 and apple-libtapi 1600.0.11.8.
@@ -676,6 +668,10 @@ Native peripheral and display integration:
   e87020348141086978e542fcd9661fbf4359e82a; DpSource.h's first form is
   hvp4cjj6yj's DpBridge, https://github.com/yzddmr6/onepluspad-2pro-macos
   pull request 533);
+  drivers/soc/dp/DpDsc.h (from drivers/gpu/drm/display/drm_dsc_helper.c,
+  copyright 2018 Intel Corp, MIT, and msm/dp/dp_panel.c of Qualcomm's display
+  driver, copyright 2012-2021 The Linux Foundation and 2022-2024 Qualcomm
+  Innovation Center, Inc.);
   drivers/soc/camera/SmartSens.h and SmartSensTables.h,
   adapted sc1300cs.c/sc820cs.c register sequences with the original
   MediaTek gain encoding attribution retained in the source files. The gain

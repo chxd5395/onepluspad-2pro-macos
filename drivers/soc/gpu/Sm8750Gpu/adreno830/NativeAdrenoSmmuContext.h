@@ -3,6 +3,7 @@
 #define NATIVE_ADRENO_SMMU_CONTEXT_H
 #include <IOKit/IOTypes.h>
 #include "ArmSmmu4KProgram.h"
+#include "GpuSpace.h"
 
 /* The board's SMMU register programmer, injected into a context (ARCHITECTURE 2.2): the context keeps the qualified table pool
  * preparation of the kit (ArmSmmu4KLivePrepare through NativeAdrenoPrepareSmmuMemory) and the kit's image encoder, and asks the
@@ -44,15 +45,15 @@ struct NativeAdrenoSmmuProgrammer {
     IOReturn (*fault)(void *cookie,unsigned bank,const ArmSmmu4KStream *streams,size_t count);
     /* SCTLR = 0, TLBIALL and TLBSYNC; only after fault. Tables may be freed only when this succeeded. */
     IOReturn (*disable)(void *cookie,unsigned bank);
+    /* As GpuWalker's. */
+    IOReturn (*discard)(void *cookie,unsigned bank,uint64_t physical);
 };
-/* What a GpuSpace needs to update the tables of a programmed, routed context. */
-struct NativeAdrenoSmmuBinding {
-    const NativeAdrenoSmmuProgrammer *programmer;
-    ArmSmmu4KContextConfig *context;   /* the kit configuration the regions were prepared with */
-    unsigned bank;
-    uint64_t context_offset;           /* from the programmer's report */
-    const ArmSmmu4KStream *streams;    /* every stream routed to the bank */
-    size_t stream_count;
+/* The registers answer only while the GPU is awake. */
+struct NativeAdrenoSmmuPower {
+    void *context;
+    bool (*begin)(void *);                             /* false: they do not answer */
+    void (*end)(void *);
+    bool (*still)(void *);                             /* as GpuWalker's */
 };
 
 /* One SMMU context bank translating through a GpuSpace's tables (TTBR0): claim the streams, program the bank through the programmer,
@@ -67,8 +68,18 @@ class NativeAdrenoSmmuContext final {
     ArmSmmu4KStream streams_[8]{};
     size_t stream_count_=0,routed_=0;
     uint64_t upper_guard_=0;
+    NativeAdrenoSmmuPower power_{};
     unsigned bank_=0;
     bool prepared_=false,programmed_=false,attached_=false,poisoned_=false;
+    IOReturn flush(uint64_t iova,uint64_t bytes);
+    template<class F> IOReturn awake(F f)
+    {
+        if(!power_.begin)return f();
+        if(!power_.begin(power_.context))return kIOReturnNotReady;
+        const IOReturn done=f();
+        power_.end(power_.context);
+        return done;
+    }
 public:
     enum : size_t {MaxStreams=8};
     NativeAdrenoSmmuContext()=default;
@@ -85,8 +96,9 @@ public:
     IOReturn attach();
     /* One more stream on the enabled, attached bank: claim then route (the LPAC stream, ARCHITECTURE 4.5.5). */
     IOReturn addStream(const ArmSmmu4KStream &stream);
-    /* Only after attach. */
-    NativeAdrenoSmmuBinding binding();
+    /* Only after attach: the bank walks the space's tables from here on. */
+    IOReturn walk(GpuSpace &space);
+    void setPower(const NativeAdrenoSmmuPower &power) {power_=power;}
     /* The programmer's report of the program step (zero before it ran). */
     const NativeAdrenoSmmuProgramReport *programReport() const {return &report_;}
     size_t streamCount() const {return attached_?stream_count_:0;}

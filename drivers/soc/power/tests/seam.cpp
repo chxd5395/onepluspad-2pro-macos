@@ -73,7 +73,7 @@ struct World {
     unsigned usbMaxUA = 0;
     uint64_t cutUntil = 0;
     // cell
-    int cellMv = 3900, soc = 50, tempDdc = 250, cpExtraMv = 0, buckMa = 2000;
+    int cellMv = 3900, soc = 50, tempDdc = 250, cpExtraMv = 0, buckMa = 2000, loadMa = 0;
     // The gauge's thermistor reads whole degrees and rises with the current: on the tablet 1 C from 3 A, 2 C from
     // 6 A and 4 C from 10 A, gone with the current.
     bool tempFollowsLoad = false;
@@ -93,6 +93,7 @@ struct World {
     unsigned modelPeriodRising = 1000;
     uint64_t readyAfter = 0;
     unsigned limit = 0;
+    bool pumpSuspended = false;
     // adapter
     enum AState { AIdle, AHand, AAsk, AVbus, ACur, ARun } as = AIdle;
     size_t si = 0;
@@ -143,7 +144,7 @@ struct World {
     bool pumpOn() const { return chip[0].on() || chip[1].on(); }
     int pumpBusMa(int c) const { return chip[c].on() ? chip[c].ibusMa : 0; }
     bool buckActive() const { return online() && icl != 0 && chgEn; }
-    int batteryMa() const { return 2 * (pumpBusMa(0) + pumpBusMa(1)) + (buckActive() ? buckMa : 0); }
+    int batteryMa() const { return 2 * (pumpBusMa(0) + pumpBusMa(1)) + (buckActive() ? buckMa : 0) - loadMa; }
     unsigned buckInMa() const {
         if (!buckActive() || vbusMv <= 0) return 0;
         const unsigned ma = unsigned(buckMa * cellMv / vbusMv), cap = icl / 1000;
@@ -331,6 +332,7 @@ struct World {
         }
     }
     void pumpStep() {
+        if (pumpSuspended) { nextPump = ~0ULL; return; }
         Input in;
         in.want = m.pumpWant;
         in.gauge = {true, soc, gaugeTemp(), cellMv, batteryMa(), 0};
@@ -562,13 +564,15 @@ int main(int argc, char **argv) {
                    "no session, 9 V at once, a pump retry owed",
                    "delivering %d, opens %u, VBUS %d mV, retry owed %d", delivered, w.opens, w.vbusMv, w.m.supply.pump.missing);
     }
-    if (want("held")) {   // The model closes the session itself: the user's 80 % limit.
+    if (want("held")) {   // At the user's 80 % limit a SUPERVOOC session enters bypass; a 1 % drift pauses it cleanly.
         World w;
         w.delivering();
         w.run(3000);
         const size_t mark = w.events.size();
         w.logModel = true;
         w.limit = 80; w.soc = 80;
+        const bool bypassed = w.until([&] { return w.m.bypassActive && w.pumpOn(); }, 6000);
+        w.soc = 81;
         uint64_t pumpOff = 0, iclBack = 0;
         w.until([&] {
             if (!pumpOff && !w.pumpOn()) pumpOff = w.now;
@@ -577,10 +581,11 @@ int main(int argc, char **argv) {
         }, 6000);
         w.run(6000);
         if (verbose) w.dump(mark);
-        report("held", !w.overlapMs && pumpOff && iclBack >= pumpOff && !w.chgEn && !w.m.pumpWant.session,
-               "no overlap, ICL released after the pump stopped, buck output off, no session",
-               "overlap %llu ms, pump off at %llu, ICL back at %llu, CHG_EN %d, session %d", (unsigned long long)w.overlapMs,
-               (unsigned long long)pumpOff, (unsigned long long)iclBack, w.chgEn, w.m.pumpWant.session);
+        report("held", bypassed && !w.overlapMs && pumpOff && iclBack >= pumpOff && !w.chgEn && !w.m.pumpWant.session,
+               "bypass at 80 %, then at 81 % no overlap, ICL released after the pump stopped, buck output off, no session",
+               "bypassed %d, overlap %llu ms, pump off at %llu, ICL back at %llu, CHG_EN %d, session %d", bypassed,
+               (unsigned long long)w.overlapMs, (unsigned long long)pumpOff, (unsigned long long)iclBack, w.chgEn,
+               w.m.pumpWant.session);
     }
     if (want("reset")) {   // A USB-A brick drops its link mid-CC (VBUS cut 1.15 s): no backoff, the pump starts again.
         World w; w.ccFromVbus = true;
@@ -1019,6 +1024,47 @@ int main(int argc, char **argv) {
         if (verbose) w.dump();
         report("outage", tail && gone && right, "offline after 3 s, then the pumps again; a computer keeps its own limit",
                "computer %d: tail %d, offline %d, pump %d, ICL %u, routed %d", computer, tail, gone, w.chip[0].on(), w.icl, w.routed);
+    }
+    // At the 80 % limit the session goes on and follows the load, with a pause from 81 to 79 % and one for a sleep.
+    if (want("bypass")) {
+        World w; w.logModel = true; w.limit = 80; w.soc = 79; w.cellMv = 4200; w.loadMa = 2200;
+        const bool chg = w.delivering();
+        const unsigned opens1 = w.opens;
+        w.soc = 80;
+        const bool inBypass = w.until([&] { return w.m.bypassActive && w.st.delivering && w.pumpOn(); }, 10000);
+        const bool seamless = w.opens == opens1;
+        // 2200 mA of load are 1100 mA of bus, code 11.
+        const bool lightReg = w.until([&] { return w.batteryMa() >= -100 && w.batteryMa() <= 100; }, 10000);
+        const unsigned lightCode = w.curCode;
+        // 4400 mA of load are code 22.
+        w.loadMa = 4400;
+        const bool heavyReg = w.until([&] { return w.batteryMa() >= -100 && w.batteryMa() <= 100; }, 10000);
+        const unsigned heavyCode = w.curCode;
+        w.soc = 81;
+        const bool paused = w.until([&] { return !w.pumpOn() && w.icl != 0 && !w.chgEn && !w.m.supply.suspended; }, 10000);
+        w.soc = 80; w.run(3000);
+        const bool heldAtLimit = !w.pumpOn() && w.m.bypassCapped;
+        w.soc = 79;
+        const bool resumed = w.until([&] { return w.m.bypassActive && w.st.delivering && w.pumpOn(); }, 15000);
+        // What ErhaiPump does for a sleep.
+        w.s->suspend();
+        w.st = w.s->currentStatus();
+        w.st.suspended = true;
+        w.pumpSuspended = true;
+        w.nextModel = w.now;
+        const bool slept = w.until([&] { return !w.pumpOn() && w.icl != 0 && !w.chgEn && !w.m.supply.suspended; }, 10000);
+        w.run(5000);
+        const bool stayedOff = !w.pumpOn() && !w.m.pumpWant.session;
+        w.pumpSuspended = false; w.st.suspended = false; w.nextPump = w.now; w.nextModel = w.now; w.m.wake(60000);
+        const bool woke = w.until([&] { return w.m.bypassActive && w.st.delivering && w.pumpOn(); }, 15000);
+        if (verbose) w.dump();
+        report("bypass", chg && inBypass && seamless && lightReg && heavyReg &&
+               lightCode >= 10 && lightCode <= 12 && heavyCode >= 20 && heavyCode <= 24 &&
+               paused && heldAtLimit && resumed && slept && stayedOff && woke && !w.overlapMs,
+               "seamless bypass at 80%, IBAT ~ 0 under light/heavy load, paused at 81% and resumed at 79%, exited before sleep and woke, zero overlap",
+               "chg %d, bypass %d (seamless %d), light %d (code %u), heavy %d (code %u), paused %d (held80 %d), resumed %d, slept %d (off %d), woke %d, overlap %llu ms",
+               chg, inBypass, seamless, lightReg, lightCode, heavyReg, heavyCode, paused, heldAtLimit, resumed, slept, stayedOff, woke,
+               (unsigned long long)w.overlapMs);
     }
     if (failed) { printf("FAIL: %u scenario(s)\n", failed); return 1; }
     puts("PASS: pump session and charge model through the seam");

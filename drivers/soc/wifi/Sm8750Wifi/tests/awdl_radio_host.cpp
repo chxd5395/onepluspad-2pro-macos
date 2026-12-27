@@ -502,6 +502,32 @@ static void testAwdlRx()
                dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++seenOther; }, false) == 1u);
     assert(seenOther == 0u && dp.st.errDstLinks == 4u && dp.st.errDstBufRecycled == 4u);
     assert(dp.st.excLinksReturned == linksBefore + 4u);
+    // A group frame of the station's access point that did not decrypt comes this way too while AWDL receives: counted for
+    // the stale group key (WifiSta.h staGroupFrames); another network's is not.
+    std::memset(dp.bssid, 0x3c, 6);
+    for (const uint8_t from : {uint8_t(0x3c), uint8_t(0x3d)}) {
+      prepRxBuf(23u, 0u, kRxDescFirstMsdu | kRxDescLastMsdu);
+      uint8_t *b = rx.refillVa[23u];
+      put32(b + kRxDescInfo10, 80u);
+      put32(b + kRxDescInfo13, kRxDescMcbc | 1u << 29);
+      uint8_t *raw = b + kRxDescBytes;
+      std::memset(raw, 0, 80u);
+      raw[0] = 0x08;
+      raw[1] = 0x42;
+      std::memset(raw + 4, 0xff, 6);
+      std::memset(raw + 10, from, 6);
+      uint8_t *ent = errors.va + errors.ours * errors.entryWords * 4;
+      std::memset(ent, 0, errors.entryWords * 4);
+      put32(ent + 0, uint32_t(rx.refillBus[23u]));
+      put32(ent + 4, (uint32_t(rx.refillBus[23u] >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (23u << 12));
+      put32(ent + kDpEntrInfo1At, kDpEntrPushErrDetected | kDpRxdmaErrDecrypt << kDpEntrRxdmaErrShift);
+      *errors.head = ((errors.ours + 1u) % errors.entries) * errors.entryWords;
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      const uint32_t missed = dp.st.groupMissed;
+      assert(dpPollEx(
+                 dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++seenOther; }, false) == 1u);
+      assert(dp.st.groupMissed == missed + (from == 0x3c ? 1u : 0u) && seenOther == 0u);
+    }
 
     // Clean hardware-decrypted AP->STA Ethernet MSDU (push=ROUTING_INSTRUCTION, err=0, decap=Ethernet, 0 errors)
     // in kHttErrDst sets meta.fromErrDst=true and MUST pass fail-closed dpAllowEn0Frame(); unencrypted/spoofed/
@@ -566,7 +592,7 @@ static void testAwdlRx()
     assert(seenEth == 1u && seenEapol == 1u && rejectedEn0 == 3u && seenOther == 0u);
     assert(dp.st.excLinksReturned == linksBefore + 10u);
 
-    // Sparse link descriptor (slot 0 = 0, slot 1 = valid) + >16-link chain (20 links) must return all links & buffers.
+    // A chain of 20 links returns every link and buffer; an empty slot ends a link's list, so what follows it is left alone.
     const uint32_t recBefore = dp.st.errDstBufRecycled;
     const uint32_t retBefore = dp.st.excLinksReturned;
     constexpr uint32_t kChainLen = 20u;
@@ -582,13 +608,15 @@ static void testAwdlRx()
         put32(lk + kDpLinkNextAt + 0, uint32_t(nb));
         put32(lk + kDpLinkNextAt + 4, (uint32_t(nb >> 32) & 0xffu) | (kDpRbmIdleDescDev0 << 8) | (nextLid << 12));
       }
-      // Put the MSDU in slot 1 (leaving slot 0 empty) on even links to exercise sparse link descriptors!
-      const uint32_t mSlot = (i % 2u == 0u) ? 1u : 0u;
-      uint8_t *det = lk + kDpLinkMsduAt + mSlot * kDpLinkMsduBytes;
-      const uint64_t mb = rx.refillBus[bufC];
-      put32(det + 0, uint32_t(mb));
-      put32(det + 4, (uint32_t(mb >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (bufC << 12));
-      put32(det + kDpLinkMsduInfoAt, kDpMsduFirst | kDpMsduLast);
+      auto putDet = [&](uint32_t slot, uint32_t c) {
+        uint8_t *det = lk + kDpLinkMsduAt + slot * kDpLinkMsduBytes;
+        const uint64_t mb = rx.refillBus[c];
+        put32(det + 0, uint32_t(mb));
+        put32(det + 4, (uint32_t(mb >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (c << 12));
+        put32(det + kDpLinkMsduInfoAt, kDpMsduFirst | kDpMsduLast);
+      };
+      putDet(0u, bufC);
+      if (i == 0u) putDet(2u, 60u);   // an entry of an earlier use, whose buffer the hardware holds
     }
     {
       uint8_t *ent = errors.va + errors.ours * errors.entryWords * 4;
@@ -1167,6 +1195,29 @@ static void testDeterministicPeerLifecycle()
   assert(t.beginFlush(1, macA) && t.beginDelete(idx2));
   assert(!t.onPeerDeleteResp(1, macA));
   assert(t.onPeerUnmap(3, macA));
+  assert(t.vdevCount(1) == 0u && t.usedCount() == 1u);
+
+  // Late HTT_PEER_MAP arriving while Flushing must keep TX blocked and still wait for HTT_PEER_UNMAP.
+  const uint8_t macB[6] = {0x02, 0xaa, 0x05, 0x06, 0x07, 0x08};
+  const int idx3 = t.beginCreate(1, macB);
+  assert(idx3 >= 0 && t.beginFlush(1, macB));
+  assert(t.onPeerMap(1, macB, 4, 0x22, 0x5, true));
+  assert(!t.canSubmitTx(idx3));
+  assert(t.beginDelete(idx3));
+  assert(!t.onPeerDeleteResp(1, macB));
+  assert(t.vdevCount(1) == 1u);
+  assert(t.onPeerUnmap(4, macB));
+  assert(t.vdevCount(1) == 0u && t.usedCount() == 1u);
+
+  // Late HTT_PEER_MAP arriving after beginDelete() clears premature unmapSeen=true and waits for HTT_PEER_UNMAP.
+  const uint8_t macC[6] = {0x02, 0xaa, 0x09, 0x0a, 0x0b, 0x0c};
+  const int idx4 = t.beginCreate(1, macC);
+  assert(idx4 >= 0 && t.beginFlush(1, macC) && t.beginDelete(idx4));
+  assert(t.onPeerMap(1, macC, 5, 0x23, 0x6, true));
+  assert(!t.canSubmitTx(idx4));
+  assert(!t.onPeerDeleteResp(1, macC));
+  assert(t.vdevCount(1) == 1u);
+  assert(t.onPeerUnmap(5, macC));
   assert(t.vdevCount(1) == 0u && t.usedCount() == 1u);
 }
 

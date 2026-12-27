@@ -244,7 +244,8 @@ void testOrdinaryStoresUnchanged (const Case &c)
   persist::Overlay o;
   std::vector<uint8_t> bits;
   assert (openWith (d, o, bits, c.pages, seed, false) == persist::Open::Fresh && o.generation == 1 && !o.system);
-  assert (openWith (d, o, bits, c.pages, seed, false) == persist::Open::Resumed && o.generation == 1);
+  assert (bits == std::vector<uint8_t> (bits.size ()));   // the header it was made in is not left there as presence bits
+  assert (openWith (d, o, bits, c.pages, seed, false) == persist::Open::Resumed && o.generation == 1 && !o.present);
 }
 
 void testAnotherSeedsStoreKept (const Case &c)

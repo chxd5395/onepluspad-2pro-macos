@@ -3,7 +3,7 @@
 
 [中文](AGENT-INSTALL.md)
 
-This page is for an AI assistant that builds, installs, upgrades or recovers macOS on a OnePlus Pad 2 Pro (OPD2413) for its user, and covers the computer route. Without a need for preset files, nothing has to be built: have the user follow [Installation](INSTALL.en.md#installation) on the tablet, where the computer only runs `fastboot boot installer.img` once and the language, region, administrator account and the size of each system are set on the tablet. A system installed with the tablet installer has no `--work` directory: the backup of stock Android is on the tablet's ESP, and updating, reinstalling macOS and restoring Android are done on the tablet too. This page gives only the order of decisions: what to check at each step, which command to run and what output means success. Facts, options and error handling are in [Installation, upgrades and recovery](INSTALL.en.md), linked section by section below; on an error, follow [Messages](BUILD.en.md#messages-on-the-computer-route) instead of guessing.
+This page is for an AI assistant that builds, installs, upgrades or recovers macOS on a OnePlus Pad 2 Pro (OPD2413), OPPO Pad 4 Pro (OPD2409) or OnePlus Pad 3 (OPD2415) for its user, and covers the computer route. Without a need for preset files, nothing has to be built: have the user follow [Installation](INSTALL.en.md#installation) on the tablet, where the computer only runs `fastboot boot installer.img` once and the language, region, administrator account and the size of each system are set on the tablet. A system installed with the tablet installer has no `--work` directory: the backup of stock Android is on the tablet's ESP, and updating, reinstalling macOS and restoring Android are done on the tablet too. This page gives only the order of decisions: what to check at each step, which command to run and what output means success. Facts, options and error handling are in [Installation, upgrades and recovery](INSTALL.en.md), linked section by section below; on an error, follow [Messages](BUILD.en.md#messages-on-the-computer-route) instead of guessing.
 
 ## Practices
 
@@ -39,7 +39,7 @@ Before touching the tablet, ask the user each of these and wait for the answers:
    - reinstall macOS only: keeps Android and Linux, erases macOS;
    - recovery: inspect the state, resume an interrupted installation, restore stock Android.
 2. **Model and storage**: OnePlus Pad 2 Pro (OPD2413), OPPO Pad 4 Pro (OPD2409) or OnePlus Pad 3 (OPD2415), 256 GB or 512 GB. For the OPD2409 and OPD2415 the build needs `--model opd2409` or `--model opd2415`. Not every 256 GB tablet has the same number of sectors: before building, have the tablet in fastboot and run the read-only `inspect` with the Release's `installer.img` to read `Disk: N sectors` (see [Capacity and partitions](BUILD.en.md#capacity-and-partitions)); build with `--disk-gib 256` when it is 60817408, otherwise with `--disk-sectors N`.
-3. **Memory**: 12 GB or 16 GB works; 8 GB is not supported.
+3. **Memory**: 8 GB, 12 GB and 16 GB all work; there is nothing to choose.
 4. **Layout**: one of four, see the table in [Building the bundle](BUILD.en.md#building-the-bundle). `update` and a macOS-only reinstallation must use the installed layout.
 5. **Partition sizes**: for a fresh installation, whether to keep the defaults; for `update` and a macOS-only reinstallation, whether the installation used `--android-gib` or `--linux-gib`, and the values.
 6. **Installed version, layout and backups**: whether this project is installed, which version and which layout, and where the `--work` directory of that installation is. The user can see the version by running `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` in Terminal on the tablet; the layout follows from the systems the boot menu lists (with the `macos` layout the menu appears only when a volume key is held at power-on). `update` reads the installed system disk and says in its preview whether it can upgrade it, keeping the files on macOS; see [Upgrading with update](BUILD.en.md#upgrading-with-update). If this project was installed before, every execution needs `--android-backup <earlier --work>/backup/android`; if that directory is lost, see [Preview first](BUILD.en.md#preview-first).
@@ -73,7 +73,7 @@ fastboot -s SERIAL getvar unlocked 2>&1
 | Output | Meaning | Next |
 | --- | --- | --- |
 | `is-userspace: no`, `current-slot: a`, `unlocked: yes` | Ready | Step 2 |
-| `is-userspace: yes` | In fastbootd | `fastboot -s SERIAL reboot bootloader`, then check again |
+| `is-userspace: yes` | In fastbootd | `fastboot -s SERIAL reboot bootloader`, then check again, see [Entering fastboot](INSTALL.en.md#entering-fastboot); stop if Android starts. Judge the slot only once it says `is-userspace: no` |
 | `current-slot: b` | Slot B is active | Without this project installed, return to slot A as described under [Tablet](INSTALL.en.md#tablet) and do not use `--set-active`; with it installed, recover as the [FAQ](FAQ.en.md#the-tablet-stops-in-fastboot-or-starts-android-without-the-boot-menu) describes, and do not install a ColorOS package |
 | `unlocked: no` | Locked | Have the user unlock the bootloader first |
 | `fastboot devices` prints nothing | The tablet is not in fastboot, or the cable or USB port is at fault | Have the user enter fastboot again |

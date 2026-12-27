@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import types
 import unittest
 from unittest import mock
 import uuid
@@ -17,6 +18,9 @@ import uuid
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'image'))
 import system_disk  # noqa: E402
+sys.path.insert(0, str(REPO / 'tools/installer'))
+import isc_volumes  # noqa: E402
+from transport import LocalSerial  # noqa: E402
 from packed_ramdisk import data_ranges  # noqa: E402
 
 PAGE, GIB = system_disk.PAGE, 1 << 30
@@ -247,6 +251,11 @@ class Replace(unittest.TestCase):
         self.assertEqual([installed[slot] for slot in (1, 3)], [system.installed[slot] for slot in (1, 3)])
         self.assertEqual({run: self.partition.read(range(run[0], sum(run))) for run in kept}, kept)
         self.assertEqual([self.partition.volumes()[slot] for slot in (1, 3)], [volumes[slot] for slot in (1, 3)])
+        # The iBoot system container's volumes go into the store the new system has just marked.
+        self.assertTrue(self.add_volumes())
+        self.check(0)
+        self.check()
+        self.assertEqual(self.partition.data(), {**self.contents[OLD], **{s: self.contents[NEW][s] for s in (0, 2)}})
 
     def test_the_iboot_system_container_gets_the_volumes_it_lacks(self):
         tools = system_disk.volume_tools()
@@ -264,6 +273,21 @@ class Replace(unittest.TestCase):
             self.check(0)
         self.assertIsNone(self.partition.system().complete_isc(self.mkapfs, UUIDS))
         self.check()
+
+    def add_volumes(self):
+        """What the installer's tool does to the partition; the commands it runs for it."""
+        shell = LocalSerial(self.root)
+        assembly = dict(PROGRAMS=self.mkapfs.parent, build_volumes=types.SimpleNamespace(UUID=UUIDS))
+        with mock.patch.object(isc_volumes, 'macos_device', return_value=self.partition.path.name), \
+                mock.patch.object(shell, 'run') as run:
+            isc_volumes.main(shell, assembly)
+        return run.call_args_list
+
+    def test_the_installer_adds_the_volumes_once(self):
+        self.assertTrue(self.add_volumes())
+        self.check(0)
+        self.assertIsNone(self.partition.system().complete_isc(self.mkapfs, UUIDS))
+        self.assertFalse(self.add_volumes())
 
     def test_the_pieces_set_aside_are_the_last_that_hold_them(self):
         self.assertIsNone(self.partition.system().set_aside([BESIDE] * 5))

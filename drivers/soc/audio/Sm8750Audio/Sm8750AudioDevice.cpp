@@ -142,6 +142,7 @@ public:
     uint32_t timingMode = SM8750_AUDIO_TIMING_LEGACY;
     uint32_t volumePercent = 100;
     bool masterMute = false;
+    int16_t period[SM8750_AUDIO_PERIOD_FRAMES * (InputChannels > OutputChannels ? InputChannels : OutputChannels)];   // run()'s
 
     bool initRole(const Role &role);
     void free() override;
@@ -648,7 +649,6 @@ void Sm8750AudioDevice::run() {
     int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
     const uint32_t ch = channels();
     const TimingProfile &tp = timingProfile(timingMode);
-    int16_t period[SM8750_AUDIO_PERIOD_FRAMES * (InputChannels > OutputChannels ? InputChannels : OutputChannels)];
     uint64_t done = 0, soundPeriods = 0, latePeriods = 0, maxLate = 0;
     uint64_t inputDelivered = 0, firstInput = 0;
     for (;;) {

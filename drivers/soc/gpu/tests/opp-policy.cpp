@@ -274,7 +274,7 @@ static void testVoteFailures()
     for(unsigned i=0;i<20;++i)step();
     CHECK(dcvs.level()==14 && dcvs.stats().voteFailures==1);
     dcvs.setAcd(false);step();
-    gOps.fail["perfVote"]=A830ReturnNotResponding;
+    gOps.fail["perfVote"]=kIOReturnNotResponding;
     dcvs.setAcd(true);step();
     CHECK(dcvs.stats().voteTimeouts==1 && recovery.pending());
 }

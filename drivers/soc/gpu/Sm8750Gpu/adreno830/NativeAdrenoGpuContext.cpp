@@ -14,12 +14,12 @@ static Layout layoutOf(unsigned buffer)
     static const Layout single[GpuBufferRing]={{GpuSqeIova,GpuSqeBytes,Code},{GpuAqeIova,GpuAqeBytes,Code},{GpuPwrupIova,GpuPageSize,ReadWrite},
         {GpuScratchIova,GpuPageSize,ReadWrite},{GpuSmmuInfoIova,GpuPageSize,ReadOnly},{GpuPostambleIova,GpuPageSize,ReadOnly}};
     if(buffer<GpuBufferRing)return single[buffer];
-    const uint64_t ring=(buffer-GpuBufferRing)%GpuRings;
+    const uint64_t ring=(buffer-GpuBufferRing)%GpuRings::Count;
     if(buffer<GpuBufferMemptrs)return {GpuRingIova+ring*GpuRingBytes,GpuRingBytes,ReadOnly};
     if(buffer<GpuBufferRecord)return {GpuMemptrsIova+ring*GpuPageSize,GpuPageSize,ReadWrite};
     return {GpuRecordIova+ring*GpuRecordStride,A830_PREEMPT_RECORD_BYTES,ReadWrite};
 }
-static_assert(A830_PREEMPT_RECORD_BYTES<=GpuRecordStride && GpuRecordIova+uint64_t(GpuRings)*GpuRecordStride<=GpuGmemIova,"the records end before the GMEM");
+static_assert(A830_PREEMPT_RECORD_BYTES<=GpuRecordStride && GpuRecordIova+uint64_t(GpuRings::Count)*GpuRecordStride<=GpuGmemIova,"the records end before the GMEM");
 /* The input size a stage-1 context can take, from IDR2.UBS (bits 11:8, {32,36,40,42,44,48}): the bound the kit's encoder checks the
  * context's input bits against (ArmSmmu4KEncodeContext). IDR2.IAS (bits 3:0) is the stage-2 input size and bounds nothing here. 0 for
  * an encoding the kit cannot use. SM8750 reports UBS 48 bits, IAS 36 (A830_SMMU_IDR2_SM8750 0x5511). */
@@ -82,7 +82,7 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
      * (PC 0xE3/0x4A) and the RPTR never moves. */
     run(Lpac,[&] {return smmu_.addStream({config.lpac_slot,config.lpac_sid});});
     report->streams=uint32_t(smmu_.streamCount());
-    run(VmAttach,[&] {return space_.attach(smmu_.binding());});
+    run(VmAttach,[&] {return smmu_.walk(space_);});
     run(Map,[&] {return mapBuffers();});
     if(!status)report->step=Ready;
     return report->status=status;

@@ -33,10 +33,6 @@ PROGRAMS = [
     ('tar', 'tar', 'source archives and the APFS helper VM', True),
     ('xz', 'xz-utils', 'source archives', False),
     ('cpio', 'cpio', 'the APFS helper VM', True),
-    ('make', 'make', 'APFS tools and module', False),
-    ('cc', 'gcc', 'APFS tools (mkapfs, apfsck)', False),
-    # The pinned guest kernel headers (pins/image-tools.lock.toml) set CC = gcc-13 for the APFS module.
-    ('gcc-13', 'gcc-13', 'APFS module for the pinned helper kernel', False),
     ('file', 'file', 'APFS helper VM', True),
     ('qemu-system-x86_64', 'qemu-system-x86', 'APFS helper VM', True),
     ('mformat', 'mtools', 'install bundle ESP image', True),
@@ -136,14 +132,6 @@ def check(output, inputs, pin, digest, *, prebuilt=False):
     if not busybox:
         problems.append('host: a statically linked busybox is needed (APFS helper VM; Debian/Ubuntu package '
                         'busybox-static)')
-    if not prebuilt and shutil.which('cc') and subprocess.run(['cc', '-E', '-x', 'c', '-o', os.devnull, '-'],
-                                                              input='#include <stdlib.h>\n',
-                                                              capture_output=True, text=True).returncode:
-        problems.append('host: the C compiler finds no C library headers (APFS tools; Debian/Ubuntu package '
-                        'libc6-dev)')
-    if not prebuilt and not library('elf'):
-        problems.append('host: libelf.so.1 not found (objtool of the pinned helper kernel headers; '
-                        'Debian/Ubuntu package libelf1t64 or libelf1)')
     if not library('lzfse'):
         problems.append('host: liblzfse not found (decompresses Apple\'s kernel collection for linking and decrypts '
                         'AEA members; Debian/Ubuntu package liblzfse1)')

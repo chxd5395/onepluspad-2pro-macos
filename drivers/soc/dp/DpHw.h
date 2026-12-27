@@ -33,10 +33,11 @@ constexpr uint32_t kAuxDataNeverRead = 0x34, kAuxHpdAckNeverRead = 0x08;
 // CONFIGURATION_CTRL lanes - 1 in 5:4, bpc code in 10:8; lane map 0x38 (2 bits a lane); MAINLINK_READY bit 0 ready for video.
 constexpr uint32_t kLinkMainlinkCtrl = 0x00, kLinkStateCtrl = 0x04, kLinkConfigCtrl = 0x08, kLinkTotalHorVer = 0x1c,
                    kLinkActiveHorVer = 0x28, kLinkMisc = 0x2c, kLinkLaneMap = 0x38, kLinkMainlinkReady = 0x40, kLinkLevels = 0x44,
-                   kLinkTu = 0x4c;
+                   kLinkTu = 0x4c, kLinkCompressionCtrl = 0x180, kLinkPpsHeader = 0x184, kLinkPpsParity = 0x188, kLinkPps = 0x1a8,
+                   kLinkFlush = 0x2f8;
 // p0 (msm dp_reg.h, MMSS_DP_*): TIMING_ENGINE_EN bit 0, INTF_CONFIG, HSYNC_CTL, VSYNC_PERIOD_F0, DISPLAY_HCTL, TPG_MAIN_CONTROL.
 constexpr uint32_t kP0BistEnable = 0x00, kP0TimingEngineEn = 0x10, kP0IntfConfig = 0x14, kP0HsyncCtl = 0x18, kP0VsyncPeriodF0 = 0x1c,
-                   kP0DisplayHctl = 0x4c, kP0TpgMain = 0x60;
+                   kP0DisplayHctl = 0x4c, kP0TpgMain = 0x60, kP0DscDto = 0x7c, kP0DscDtoCount = 0x84, kP0AsyncFifo = 0x88;
 
 // ---------------------------------------------------------------------------------------------------- DISPCC's DP clocks (cc)
 // Branch CBCRs (bit 31 CLK_OFF, bit 0 enable): DPTX0 LINK 0x804c, USB_ROUTER_LINK_INTF 0x8050, LINK_INTF 0x8054, CRYPTO 0x8058,

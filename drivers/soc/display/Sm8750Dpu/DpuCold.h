@@ -325,7 +325,8 @@ bool readCcPlls(Io &io, Snapshot &s)
 template <class Io>
 bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
 {
-  s = Snapshot();
+  static constexpr Snapshot kEmpty;   // 5.7 KB: not for the stack
+  s = kEmpty;
   s.depth = depth;
   for (unsigned i = 0; i < 3; ++i) {
     s.pinCfg[i] = io.rd(pinCfg(kPins[i]));
@@ -810,13 +811,18 @@ struct Run {
   bool mdssOff()
   {
     at("MDSS off");
-    r.reached = kMdssDepth;
     // VBIF's AXI port halted, then dpu_runtime_suspend's clocks (vsync, LUT; MDP is aon, its source parked), msm_mdss's (GCC's
     // display AXI, the MDSS AHB, its source parked), the escape sources, the GDSC, the DISPCC PLLs in use to standby (both sources
-    // are on XO by then).
+    // are on XO by then). Only advance r.reached after VBIF halts; on timeout, release the halt and stay at kLink so the undo
+    // rebuilds only the link and panel without running mdssOn() / dpuOn() against an uncollapsed MDSS GDSC.
     set(kVbif + kVbifClkOn, 1);
     wr(kVbif + kVbifAxiHalt0, 1);
-    if (!poll(kVbif + kVbifAxiHalt1, 1, 1, 100, 4000, "VBIF's AXI port did not halt")) return false;
+    if (!poll(kVbif + kVbifAxiHalt1, 1, 1, 100, 4000, "VBIF's AXI port did not halt")) {
+      wr(kVbif + kVbifAxiHalt0, 0);
+      wr(kVbif + kVbifClkOn, s.vbifClkOn);
+      return false;
+    }
+    r.reached = kMdssDepth;
     if (!branch(kCcVsync, false) || !branch(kCcMdpLut, false) || !rcgPark(kRcgMdp, true) || !rcgPark(kRcgEsc0, true) ||
         !rcgPark(kRcgEsc1, true))
       return false;

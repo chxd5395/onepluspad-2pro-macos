@@ -15,7 +15,7 @@ It holds **numbers and symbol names only**, and only what `drivers/soc/wifi/tool
 | `IO80211AWDLProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **585** slots (base 521), **65** pure virtuals (slot 504 + slots 521–584) |
 | `IO80211InfraInterface` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **484** slots (base 475), **1** pure virtual (slot 483 `setMacAddress(mloAddrArray &)`) |
 | `IO80211InfraProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **690** slots (base 484), **207** pure virtuals (slot 483 + slots 484–689) |
-| Linked symbols | 68 uniquely exported symbols across `com.apple.kernel`, `IO80211Family`, `IOSkywalkFamily`, `corecapture` |
+| Linked symbols | 70 uniquely exported symbols across `com.apple.kernel`, `IO80211Family`, `IOSkywalkFamily`, `corecapture` |
 
 ## Build-Time Gates (`drivers/soc/wifi/tooling/awdl-abi.py`)
 

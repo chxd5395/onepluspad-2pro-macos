@@ -35,6 +35,7 @@ def render_boot_board_header(board_cfg):
         ("ERHAI_INPUT_GPIO_VOL_DOWN_BIT", inp["gpio_vol_down_bit"], "U"),
         ("ERHAI_INPUT_GPIO_VOL_UP_BIT", inp["gpio_vol_up_bit"], "U"),
         ("ERHAI_MAILBOX_BASE", mailbox, "UL"),
+        ("ERHAI_RAMOOPS_BASE", boot["firmware"]["ramoops_base"], "ULL"),
         ("ERHAI_SDAM_PPID", sdam_ppid, "U"),
         ("ERHAI_SDAM_OFFSET", sdam_offset, "U"),
         ("ERHAI_SDAM_STAGE_OFFSET", sdam_stage_offset, "U"),

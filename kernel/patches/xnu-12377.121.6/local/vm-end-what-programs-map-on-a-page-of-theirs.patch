@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:30:09 +0800
+Subject: [PATCH] vm: end what programs map on a page of theirs
+
+The kernel sizes an object to its own 4 KiB pages, and a map of 16 KiB pages
+maps whole pages of its own. A program could touch what the mapping has past
+the object's end, and a fault there is a panic.
+
+vm_map_enter() knows of such mappings. The object now grows to the end of
+the mapping's last page, which reads as zeros, and its compressor pager has
+room for that. The size of a kernel allocation is that of its map entry, for
+its object may have grown. An offset into a memory entry that is inside a
+page of the map is refused, as where the kernel's pages are as large: such
+mappings would let an object grow again and again.
+
+IOKit could not map a pageable buffer into a program when its size did not
+fill the last page there: it looked for more entries behind the last one.
+The object of such a buffer now ends on a program's page, and so does the
+mapping.
+
+shmget() counted a segment in kernel pages and shmctl() took it off the
+count in pages of the process.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/kern/sysv_shm.c b/bsd/kern/sysv_shm.c
+index 0ceac0a..921554f 100644
+--- a/bsd/kern/sysv_shm.c
++++ b/bsd/kern/sysv_shm.c
+@@ -782,6 +782,7 @@ shmget_allocate_segment(struct proc *p, struct shmget_args *uap, int mode,
+ 	if (mach_vm_round_page_overflow(uap->size, &total_size)) {
+ 		return EINVAL;
+ 	}
++	total_size = vm_map_round_page(total_size, vm_map_page_mask(current_map()));
+ 	if ((user_ssize_t)(shm_committed + btoc(total_size)) > shminfo.shmall) {
+ 		return ENOMEM;
+ 	}
+diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
+index cc2c1af..009b123 100644
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -696,6 +696,10 @@ IOGeneralMemoryDescriptor::memoryReferenceCreate(
+ 					break;
+ 				}
+ 				actualSize = entrySize;
++				if (MAP_MEM_NAMED_CREATE & prot) {
++					// The new object ends on a page of the program that maps it.
++					actualSize = round_page_mask_64(entrySize, PAGE_MAX_MASK);
++				}
+ 
+ 				cloneEntry = MACH_PORT_NULL;
+ 				if (MAP_MEM_NAMED_REUSE & prot) {
+@@ -723,7 +727,7 @@ IOGeneralMemoryDescriptor::memoryReferenceCreate(
+ 					DEBUG4K_ERROR("make_memory_entry(map %p, addr 0x%llx, size 0x%llx, prot 0x%x) err 0x%x\n", map, entryAddrForVm, actualSize, prot, err);
+ 					break;
+ 				}
+-				if (MAP_MEM_USE_DATA_ADDR & prot) {
++				if ((MAP_MEM_USE_DATA_ADDR | MAP_MEM_NAMED_CREATE) & prot) {
+ 					if (actualSize > entrySize) {
+ 						actualSize = entrySize;
+ 					}
+@@ -1247,7 +1251,8 @@ IOGeneralMemoryDescriptor::memoryReferenceMap(
+ 				break;
+ 			}
+ 			remain -= chunk;
+-			if (!remain) {
++			// The object of the last entry goes on to the end of the map's page.
++			if (!remain || (_task && (entryIdx + 1 == ref->count) && (remain <= vm_map_page_mask(map)))) {
+ 				break;
+ 			}
+ 			mapAddr  += chunk;
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index 4cd0e24..ec9c607 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -263,9 +263,9 @@ __pure2
+ static inline vm_size_t
+ __kmem_entry_orig_size(vm_map_entry_t entry)
+ {
++#if KASAN
+ 	vm_object_t object = VME_OBJECT(entry);
+ 
+-#if KASAN
+ 	if (entry->vme_kernel_object) {
+ 		return entry->vme_end - entry->vme_start -
+ 		       entry->vme_object_or_delta;
+@@ -273,11 +273,8 @@ __kmem_entry_orig_size(vm_map_entry_t entry)
+ 		return object->vo_size - object->vo_size_delta;
+ 	}
+ #else
+-	if (entry->vme_kernel_object) {
+-		return entry->vme_end - entry->vme_start;
+-	} else {
+-		return object->vo_size;
+-	}
++	/* The object may have grown to the last page of a program that maps it. */
++	return entry->vme_end - entry->vme_start;
+ #endif
+ }
+ 
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index 3317611..f2e27e8 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -3008,6 +3008,24 @@ vm_map_enter_large_telemetry_ast(void)
+ }
+ #endif /* CONFIG_LARGE_SIZE_TELEMETRY */
+ 
++/*
++ * The kernel sizes objects to its own pages and a map maps whole pages of its
++ * own.  What a mapping adds to its last page becomes the object's, zero
++ * filled: a fault past an object's end is a panic.
++ */
++static void
++vm_map_enter_fill_last_page(
++	vm_map_t                map,
++	vm_object_t             object,
++	vm_object_offset_t      end)
++{
++	vm_object_lock(object);
++	if (end > object->vo_size && end - object->vo_size < VM_MAP_PAGE_SIZE(map)) {
++		vm_object_set_size(object, end, end);
++	}
++	vm_object_unlock(object);
++}
++
+ uint64_t vm_map_enter_RLIMIT_AS_count = 0;
+ uint64_t vm_map_enter_RLIMIT_DATA_count = 0;
+ /*
+@@ -3696,6 +3714,8 @@ proceed_with_enter_mte_memory_request:
+ 				    vm_map_address_t, tmp_end,
+ 				    vm_object_offset_t, offset,
+ 				    vm_object_size_t, object->vo_size);
++				vm_map_enter_fill_last_page(map, object,
++				    offset + (tmp_end - tmp_start));
+ 			}
+ 			vm_map_entry_t new_entry = vm_map_entry_create_locked_and_insert(map,
+ 			    tmp_start, tmp_end,
+@@ -5006,6 +5026,11 @@ vm_map_enter_mem_object(
+ 				obj_offs -= offset_in_mapping;
+ 				map_size  = vm_map_round_page(initial_size +
+ 				    offset_in_mapping, map_mask);
++			} else if (!VM_MAP_PAGE_ALIGNED(VM_SANITIZE_UNSAFE_UNWRAP(offset_u), map_mask)) {
++				/* vm_map_enter() would only hold it to the kernel's pages. */
++				named_entry_unlock(named_entry);
++				vmlp_api_end(VM_MAP_ENTER_MEM_OBJECT, KERN_INVALID_ARGUMENT);
++				return KERN_INVALID_ARGUMENT;
+ 			}
+ 
+ 			object = vm_named_entry_to_vm_object(named_entry);
+diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
+index da261ba..c3c018a 100644
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -4615,8 +4615,11 @@ vm_object_compressor_pager_create(
+ 		return;
+ 	}
+ 
+-	if ((uint32_t) (object->vo_size / PAGE_SIZE) !=
+-	    (object->vo_size / PAGE_SIZE)) {
++	/* With room for what vm_map_enter_fill_last_page() may add. */
++	const vm_object_size_t pager_size = object->vo_size + PAGE_MAX_SIZE - PAGE_SIZE;
++
++	if ((uint32_t) (pager_size / PAGE_SIZE) !=
++	    (pager_size / PAGE_SIZE)) {
+ #if DEVELOPMENT || DEBUG
+ 		printf("vm_object_compressor_pager_create(%p): "
+ 		    "object size 0x%llx >= 0x%llx\n",
+@@ -4658,9 +4661,7 @@ vm_object_compressor_pager_create(
+ 		/* create our new memory object */
+ 		assert((uint32_t) (object->vo_size / PAGE_SIZE) ==
+ 		    (object->vo_size / PAGE_SIZE));
+-		(void) compressor_memory_object_create(
+-			(memory_object_size_t) object->vo_size,
+-			&pager);
++		(void) compressor_memory_object_create(pager_size, &pager);
+ 		if (pager == NULL) {
+ 			panic("vm_object_compressor_pager_create(): "
+ 			    "no pager for object %p size 0x%llx\n",

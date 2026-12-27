@@ -14,16 +14,12 @@ def main():
     hidpi = board['display']['hidpi']
     pw, ph = panel['active']
 
-    modes = []
-    for pct in hidpi['scales_percent']:
-        lw = (pw * 100 + pct // 2) // pct
-        lh = (ph * 100 + pct // 2) // pct
-        modes.append((2 * lw, 2 * lh))
-    assert modes == [(4522, 3200), (3876, 2742), (3392, 2400), (3016, 2134), (2714, 1920)], modes
+    modes = [(2 * w, 2 * h) for w, h in hidpi['logical_sizes']]
+    assert all(w * ph == h * pw for w, h in modes), modes
 
     max_w = (max(w for w, _ in modes) + 127) & ~127
     max_h = (max(h for _, h in modes) + 127) & ~127
-    assert (max_w, max_h) == (4608, 3200)
+    assert (max_w, max_h) == (3840, 2816)
 
     needed = max_w * max_h * 4 + 5 * 4096
     slot_bytes = 32 << 20

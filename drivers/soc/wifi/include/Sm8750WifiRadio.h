@@ -94,11 +94,12 @@ struct sm8750_wifi_awdl_ops {
 };
 
 // VIRTUAL_IF_CREATE (IOC 94) handoff between Sm8750Wifi80211 (en0) and Sm8750AirLinkController.
-typedef int (*sm8750_wifi_airlink_create_fn)(void *ctx, const uint8_t mac[6], uint32_t role);
+// parent is the BSD name of the interface that took the request.
+typedef int (*sm8750_wifi_airlink_create_fn)(void *ctx, const char *parent, const uint8_t mac[6], uint32_t role);
 int sm8750_wifi_airlink_register_create(sm8750_wifi_airlink_create_fn fn, void *ctx);
 void sm8750_wifi_airlink_unregister_create(void *ctx);
 int sm8750_wifi_airlink_available(void);
-int sm8750_wifi_airlink_request_create(const uint8_t mac[6], uint32_t role);
+int sm8750_wifi_airlink_request_create(const char *parent, const uint8_t mac[6], uint32_t role);
 
 struct sm8750_wifi_sta_state {
   uint8_t associated;  // 1 when en0 STA VDEV is up and associated

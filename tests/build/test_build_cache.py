@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import runpy
 import shutil
 import struct
@@ -399,29 +400,56 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_linker_changes_invalidate_local_and_shared_graphics(self):
-        repo = cloned_repo(self.root, ['tools'])
+    def test_graphics_are_built_again_for_another_container_or_turnipmetal(self):
+        repo = cloned_repo(self.root, ['pins', 'tools'])
         build = runpy.run_path(str(repo / 'tools/build'))
-        out = self.root / 'out'
+        out, inputs, built = self.root / 'out', self.root / 'inputs', []
+
+        def turnipmetal_build(program, _, work, *arguments):
+            built.append(program)
+            (work / 'TurnipMetal.bundle').mkdir(parents=True, exist_ok=True)
+
+        def graphics_compile(output, *_):
+            for name in ('adreno-firmware', 'erhai-metal-probe'):
+                (output / 'graphics' / name).write_bytes(b'linked')
+
+        def graphics():
+            with patch.dict(build['graphics'].__globals__, run=turnipmetal_build, graphics_compile=graphics_compile,
+                            graphics_image=lambda *_, **__: 'sha256:' + '1' * 64, ensure_mac_sdk=lambda *_: self.root,
+                            turnipmetal_source=lambda *_: self.root), patch.dict(os.environ):
+                os.environ.pop('TURNIPMETAL_DIR', None)
+                build['graphics'](out, inputs)
+            return len(built)
+
         out.mkdir()
-        artifact = out / 'linked'
-        artifact.write_bytes(b'linked')
-        items = [('linked', artifact)]
-        image = 'sha256:' + '1' * 64
-        initial = build['graphics_versions'](image=image)
+        self.assertEqual([graphics(), graphics()], [1, 1])
+        shutil.rmtree(out / 'graphics')
+        self.assertEqual(graphics(), 1)
         with patch.dict(build['PIN']['container'], image='erhai-macos-build:' + 'a' * 16):
-            upgraded = build['graphics_versions'](image=image)
-        for name in ('metal-compiler', 'graphics'):
-            self.assertNotEqual(initial[name], upgraded[name])
-            stamp = out / f'{name}.inputs.sha256'
-            inputs = self.root / f'inputs-{name}'
-            stamp.write_text(f'{initial[name]}\n{image}')
-            product_cache.store_tree(product_cache.resolve(inputs), name, initial[name], items)
-            rebuilt = []
-            with patch.dict(build['PIN']['container'], image='erhai-macos-build:' + 'a' * 16):
-                build['graphics_product'](out, inputs, name, items, image, rebuilt.append)
-            self.assertEqual(rebuilt, [image])
-            self.assertEqual(stamp.read_text(), f'{upgraded[name]}\n{image}')
+            self.assertEqual([graphics(), graphics()], [2, 2])
+        pin = repo / 'pins/turnipmetal.lock.toml'
+        pin.write_text(re.sub('commit = ".*"', f'commit = "{"2" * 40}"', pin.read_text()))
+        self.assertEqual([graphics(), graphics()], [3, 3])
+
+    def test_a_local_turnipmetal_stands_in_keys_as_its_content(self):
+        local = self.root / 'TurnipMetal'
+        local.mkdir()
+        (local / '.gitignore').write_text('build/\n')
+        subprocess.run(['git', 'init', '-q', local], check=True)
+        header = local / 'gpu_abi.h'
+        header.write_text('1\n')
+
+        def versions():
+            with patch.dict(os.environ, TURNIPMETAL_DIR=str(local)):
+                build = runpy.run_path(str(REPO / 'tools/build'))
+                return build['graphics_version'](), build['gpu_version'](), build['display_version']()
+
+        before = versions()
+        (local / 'build').mkdir()
+        (local / 'build/product').write_text('')
+        self.assertEqual(versions(), before)
+        header.write_text('2\n')
+        self.assertTrue(all(new != old for new, old in zip(versions(), before)))
 
     def test_desktop_recipe_changes_invalidate_utilities_and_rotate(self):
         repo = cloned_repo(self.root, ['tools'])
@@ -445,7 +473,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         def snap():
             return {
-                'graphics': build_mod['graphics_versions']()['graphics'],
+                'graphics': build_mod['graphics_version'](),
                 'torch': build_mod['extra_version']('torch'),
                 'dp': build_mod['extra_version']('dp'),
                 'camera': build_mod['extra_version']('camera'),
@@ -508,9 +536,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         base_digests = recipe_digests()
         modes = plistlib.loads((self.root / 'display-override.plist').read_bytes())['scale-resolutions']
         self.assertEqual([struct.unpack('>II', m) for m in modes],
-                         [(4522, 3200), (3876, 2742), (3392, 2400), (3016, 2134), (2714, 1920)])
-        board_path.write_text(original.replace('scales_percent = [150, 175, 200, 225, 250]',
-                                               'scales_percent = [150, 200, 250]'))
+                         [(3816, 2700), (3392, 2400), (2968, 2100), (2544, 1800), (2120, 1500)])
+        board_path.write_text(original.replace('[1908, 1350], ', ''))
         s = snap()
         digests = recipe_digests()
         self.assertNotEqual(s['display'], base['display'])
@@ -518,55 +545,6 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(digests['Data'], base_digests['Data'])
         for k in ('graphics', 'torch', 'dp', 'camera', 'thermal'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
-
-    def test_each_part_of_the_metal_driver_rebuilds_only_what_holds_it(self):
-        repo = cloned_repo(self.root, ['drivers', 'pins', 'tools', 'userland'])
-        versions = runpy.run_path(str(repo / 'tools/build'))['graphics_versions']
-        backend, compiler, everything = {'metal-backend', 'graphics'}, {'metal-compiler', 'graphics'}, {'metal-backend', 'metal-compiler', 'graphics'}
-        for name, rebuilt in (('userland/metal/driver/Device.mm', {'graphics'}),
-                              ('userland/metal-probe/main.m', {'graphics'}),
-                              ('userland/metal/compiler/air.cpp', compiler),
-                              ('pins/metal-compiler.lock.toml', compiler),
-                              ('userland/metal/backend/queue.cc', backend),
-                              ('drivers/soc/gpu/Sm8750Gpu/gpu_abi.h', backend),
-                              ('userland/metal/mesa/series', everything),
-                              ('pins/mesa.lock.toml', everything),
-                              ('userland/metal/shader_abi.h', everything)):
-            with self.subTest(name):
-                before = versions()
-                file = repo / name
-                file.write_bytes(file.read_bytes() + b'\n')
-                after = versions()
-                self.assertEqual({stage for stage in after if after[stage] != before[stage]}, rebuilt)
-
-    def test_ninja_trees_of_the_metal_driver_start_over_with_another_toolchain_or_llvm(self):
-        def ninja_tree(script, tree, make):
-            """Whether MAKE, a build in TREE, kept what an earlier one left there."""
-            def run(*command, **_):
-                tree.mkdir(parents=True, exist_ok=True)
-                (tree / 'compile_commands.json').write_text('[]')
-
-            def kept(toolchain):
-                with patch.dict(script['main'].__globals__, run=run, ROOT=self.root), patch.dict(os.environ, TOOLCHAIN=toolchain):
-                    make(script)
-                left = (tree / 'object.o').is_file()
-                (tree / 'object.o').write_bytes(b'')
-                return left
-            return kept
-
-        support = REPO / 'tools/build-support'
-        archive = self.root / 'llvm/llvm.sha256'
-        archive.parent.mkdir()
-        archive.write_text('1' * 64)
-        compiler = ninja_tree(runpy.run_path(str(support / 'metal_compiler.py')), self.root / 'llvm-build',
-                              lambda script: script['build_llvm']('/macos-sdk', [], '1'))
-        backend = ninja_tree(runpy.run_path(str(support / 'metal_backend.py')), self.root / 'driver',
-                             lambda script: script['Build'](self.root / 'mesa', self.root / 'driver', []))
-        for kept in (compiler, backend):
-            self.assertEqual([kept('image-a sdk'), kept('image-a sdk'), kept('image-b sdk'), kept('image-b sdk')],
-                             [False, True, False, True])
-        archive.write_text('2' * 64)
-        self.assertEqual([compiler('image-b sdk'), compiler('image-b sdk')], [False, True])
 
     def test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
         repo = cloned_repo(self.root, ['image', 'tools', 'pins', 'boards'])

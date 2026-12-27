@@ -16,12 +16,14 @@
         #address-cells = <2>;
         #size-cells = <2>;
         ranges;
-        ramoops@afff00000 { compatible = "ramoops"; reg = <0xa 0xfff00000 0 0x100000>; no-map; };
+        /* The last MiB of an 8 GB tablet; 12 and 16 GB ones have it too. */
+        ramoops@9fff00000 { compatible = "ramoops"; reg = <0x9 0xfff00000 0 0x100000>; no-map; };
         framebuffer@fc800000 { reg = <0 0xfc800000 0 0x2b00000>; no-map; };
         gunyah-hyp@80000000 { reg = <0 0x80000000 0 0x1200000>; no-map; };
         /* Stock no-map regions the mainline device tree lacks; ABL lists them as RAM. */
         lost-reg-mem@9b09c000 { reg = <0 0x9b09c000 0 0x4000>; no-map; };
         lost-reg-mem2@9eb80000 { reg = <0 0x9eb80000 0 0x80000>; no-map; };
+        device-info-mem@a4f00000 { reg = <0 0xa4f00000 0 0x8000>; no-map; };
     };
 };
 &cpu0 { unixnu,cluster-type = "E"; };

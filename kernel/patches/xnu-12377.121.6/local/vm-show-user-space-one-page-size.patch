@@ -1,0 +1,700 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:30:09 +0800
+Subject: [PATCH] vm: show user space one page size
+
+A 64-bit process has pages of 16 KiB here and the kernel has pages of 4 KiB.
+On every Mac the two are the same, and programs take either for the other:
+they multiply a count of pages by getpagesize(), and free memory in pages of
+vm_kernel_page_size.
+
+User space now sees 16 KiB only. The commpage gives that size as the
+kernel's, which is where vm_kernel_page_size and host_page_size() come from,
+and each count of pages that leaves the kernel is in such pages: the host's
+statistics, vm.pages and its relatives, the memory status snapshot, and the
+region and page range calls. A lock in shared memory is still known by the
+kernel page it is on, which is what a copy on write replaces.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 6f8a417..d3ac7e0 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -5728,44 +5728,44 @@ memorystatus_get_task_phys_footprint_page_counts(task_t task,
+ 	assert(task);
+ 
+ 	if (internal_pages) {
+-		*internal_pages = (get_task_internal(task) / PAGE_SIZE_64);
++		*internal_pages = (get_task_internal(task) / PAGE_MAX_SIZE);
+ 	}
+ 
+ 	if (internal_compressed_pages) {
+-		*internal_compressed_pages = (get_task_internal_compressed(task) / PAGE_SIZE_64);
++		*internal_compressed_pages = (get_task_internal_compressed(task) / PAGE_MAX_SIZE);
+ 	}
+ 
+ 	if (purgeable_nonvolatile_pages) {
+-		*purgeable_nonvolatile_pages = (get_task_purgeable_nonvolatile(task) / PAGE_SIZE_64);
++		*purgeable_nonvolatile_pages = (get_task_purgeable_nonvolatile(task) / PAGE_MAX_SIZE);
+ 	}
+ 
+ 	if (purgeable_nonvolatile_compressed_pages) {
+-		*purgeable_nonvolatile_compressed_pages = (get_task_purgeable_nonvolatile_compressed(task) / PAGE_SIZE_64);
++		*purgeable_nonvolatile_compressed_pages = (get_task_purgeable_nonvolatile_compressed(task) / PAGE_MAX_SIZE);
+ 	}
+ 
+ 	if (alternate_accounting_pages) {
+-		*alternate_accounting_pages = (get_task_alternate_accounting(task) / PAGE_SIZE_64);
++		*alternate_accounting_pages = (get_task_alternate_accounting(task) / PAGE_MAX_SIZE);
+ 	}
+ 
+ 	if (alternate_accounting_compressed_pages) {
+-		*alternate_accounting_compressed_pages = (get_task_alternate_accounting_compressed(task) / PAGE_SIZE_64);
++		*alternate_accounting_compressed_pages = (get_task_alternate_accounting_compressed(task) / PAGE_MAX_SIZE);
+ 	}
+ 
+ 	if (iokit_mapped_pages) {
+-		*iokit_mapped_pages = (get_task_iokit_mapped(task) / PAGE_SIZE_64);
++		*iokit_mapped_pages = (get_task_iokit_mapped(task) / PAGE_MAX_SIZE);
+ 	}
+ 
+ 	if (page_table_pages) {
+-		*page_table_pages = (get_task_page_table(task) / PAGE_SIZE_64);
++		*page_table_pages = (get_task_page_table(task) / PAGE_MAX_SIZE);
+ 	}
+ 
+ 	if (neural_nofootprint_total_pages) {
+-		*neural_nofootprint_total_pages = (get_task_neural_nofootprint_total(task) / PAGE_SIZE_64);
++		*neural_nofootprint_total_pages = (get_task_neural_nofootprint_total(task) / PAGE_MAX_SIZE);
+ 	}
+ 
+ #if CONFIG_FREEZE
+ 	if (frozen_to_swap_pages) {
+-		*frozen_to_swap_pages = (get_task_frozen_to_swap(task) / PAGE_SIZE_64);
++		*frozen_to_swap_pages = (get_task_frozen_to_swap(task) / PAGE_MAX_SIZE);
+ 	}
+ #else /* CONFIG_FREEZE */
+ #pragma unused(frozen_to_swap_pages)
+@@ -5914,9 +5914,9 @@ memorystatus_update_jetsam_snapshot_entry_locked(proc_t p, uint32_t kill_cause,
+ 			uint32_t purgeable_pages    = 0;
+ 
+ 			memorystatus_get_task_page_counts(proc_task(p), &pages, &max_pages_lifetime, &purgeable_pages);
+-			entry->pages              = (uint64_t)pages;
+-			entry->max_pages_lifetime = (uint64_t)max_pages_lifetime;
+-			entry->purgeable_pages    = (uint64_t)purgeable_pages;
++			entry->pages              = VM_USER_PAGES((uint64_t)pages);
++			entry->max_pages_lifetime = VM_USER_PAGES((uint64_t)max_pages_lifetime);
++			entry->purgeable_pages    = VM_USER_PAGES((uint64_t)purgeable_pages);
+ 
+ 			uint64_t internal_pages                        = 0;
+ 			uint64_t internal_compressed_pages             = 0;
+@@ -6105,9 +6105,9 @@ memorystatus_init_jetsam_snapshot_entry_locked(proc_t p, memorystatus_jetsam_sna
+ 	entry->priority = p->p_memstat_effectivepriority;
+ 
+ 	memorystatus_get_task_page_counts(proc_task(p), &pages, &max_pages_lifetime, &purgeable_pages);
+-	entry->pages              = (uint64_t)pages;
+-	entry->max_pages_lifetime = (uint64_t)max_pages_lifetime;
+-	entry->purgeable_pages    = (uint64_t)purgeable_pages;
++	entry->pages              = VM_USER_PAGES((uint64_t)pages);
++	entry->max_pages_lifetime = VM_USER_PAGES((uint64_t)max_pages_lifetime);
++	entry->purgeable_pages    = VM_USER_PAGES((uint64_t)purgeable_pages);
+ 
+ 	memorystatus_get_task_phys_footprint_page_counts(proc_task(p), &internal_pages, &internal_compressed_pages,
+ 	    &purgeable_nonvolatile_pages, &purgeable_nonvolatile_compressed_pages,
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 0961ea4..8724a7f 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2716,14 +2716,34 @@ SYSCTL_INT(_vm, OID_AUTO, dyld_pager_count_max,
+ /* sysctl overflow room */
+ 
+ SYSCTL_INT(_vm, OID_AUTO, pagesize, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    (int *) &page_size, 0, "vm page size");
++    (int *)NULL, PAGE_MAX_SIZE, "vm page size");
++
++static int
++sysctl_user_pages SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp)
++	if (arg2 == sizeof(uint64_t)) {
++		uint64_t pages = VM_USER_PAGES(*(uint64_t *)arg1);
++
++		return SYSCTL_OUT(req, &pages, sizeof(pages));
++	}
++
++	unsigned int count = VM_USER_PAGES(*(unsigned int *)arg1);
++
++	return SYSCTL_OUT(req, &count, sizeof(count));
++}
++/* A count of pages, in the pages of vm.pagesize. */
++#define SYSCTL_USER_PAGES(parent, name, count, descr) \
++	SYSCTL_PROC(parent, OID_AUTO, name, CTLFLAG_RD | CTLFLAG_LOCKED | \
++	    (sizeof(count) == sizeof(uint64_t) ? CTLTYPE_QUAD : CTLTYPE_INT), \
++	    &(count), sizeof(count), sysctl_user_pages, \
++	    sizeof(count) == sizeof(uint64_t) ? "QU" : "IU", descr)
+ 
+ /* vm_page_free_target is provided as a makeshift solution for applications that want to
+  *       allocate buffer space, possibly purgeable memory, but not cause inactive pages to be
+  *       reclaimed. It allows the app to calculate how much memory is free outside the free target. */
+ extern unsigned int     vm_page_free_target;
+-SYSCTL_INT(_vm, OID_AUTO, vm_page_free_target, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &vm_page_free_target, 0, "Pageout daemon free target");
++SYSCTL_USER_PAGES(_vm, vm_page_free_target, vm_page_free_target, "Pageout daemon free target");
+ 
+ SYSCTL_INT(_vm, OID_AUTO, memory_pressure, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &vm_pageout_state.vm_memory_pressure, 0, "Memory pressure indicator");
+@@ -2734,7 +2754,7 @@ vm_ctl_page_free_wanted SYSCTL_HANDLER_ARGS
+ #pragma unused(oidp, arg1, arg2)
+ 	unsigned int page_free_wanted;
+ 
+-	page_free_wanted = mach_vm_ctl_page_free_wanted();
++	page_free_wanted = VM_USER_PAGES(mach_vm_ctl_page_free_wanted());
+ 	return SYSCTL_OUT(req, &page_free_wanted, sizeof(page_free_wanted));
+ }
+ SYSCTL_PROC(_vm, OID_AUTO, page_free_wanted,
+@@ -2742,12 +2762,20 @@ SYSCTL_PROC(_vm, OID_AUTO, page_free_wanted,
+     0, 0, vm_ctl_page_free_wanted, "I", "");
+ 
+ SCALABLE_COUNTER_DECLARE(vm_page_purgeable_count);
+-SYSCTL_SCALABLE_COUNTER(_vm, page_purgeable_count,
+-    vm_page_purgeable_count, "Purgeable page count");
++static int
++sysctl_user_pages_counter SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg2)
++	uint64_t count = VM_USER_PAGES(counter_load((scalable_counter_t *)arg1));
++
++	return SYSCTL_OUT(req, &count, sizeof(count));
++}
++SYSCTL_PROC(_vm, OID_AUTO, page_purgeable_count, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &vm_page_purgeable_count, 0, sysctl_user_pages_counter, "Q", "Purgeable page count");
+ 
+ SCALABLE_COUNTER_DECLARE(vm_page_purgeable_wired_count);
+-SYSCTL_SCALABLE_COUNTER(_vm, page_purgeable_wired_count,
+-    vm_page_purgeable_wired_count, "Wired purgeable page count");
++SYSCTL_PROC(_vm, OID_AUTO, page_purgeable_wired_count, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &vm_page_purgeable_wired_count, 0, sysctl_user_pages_counter, "Q", "Wired purgeable page count");
+ 
+ extern unsigned int vm_page_kern_lpage_count;
+ SYSCTL_INT(_vm, OID_AUTO, kern_lpage_count, CTLFLAG_RD | CTLFLAG_LOCKED,
+@@ -2809,8 +2837,7 @@ extern int madvise_free_debug_sometimes;
+ SYSCTL_INT(_vm, OID_AUTO, madvise_free_debug_sometimes, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &madvise_free_debug_sometimes, 0, "sometimes zero-fill on madvise(MADV_FREE*)");
+ 
+-SYSCTL_INT(_vm, OID_AUTO, page_reusable_count, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &vm_page_stats_reusable.reusable_count, 0, "Reusable page count");
++SYSCTL_USER_PAGES(_vm, page_reusable_count, vm_page_stats_reusable.reusable_count, "Reusable page count");
+ SYSCTL_QUAD(_vm, OID_AUTO, reusable_success, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &vm_page_stats_reusable.reusable_pages_success, "");
+ SYSCTL_QUAD(_vm, OID_AUTO, reusable_failure, CTLFLAG_RD | CTLFLAG_LOCKED,
+@@ -2843,22 +2870,18 @@ SYSCTL_QUAD(_vm, OID_AUTO, free_shared, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &vm_page_stats_reusable.free_shared, "");
+ 
+ 
+-SYSCTL_UINT(_vm, OID_AUTO, page_free_count, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &vm_page_free_count, 0, "The number of pages which are free");
+-SYSCTL_UINT(_vm, OID_AUTO, page_speculative_count, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &vm_page_speculative_count, 0,
++SYSCTL_USER_PAGES(_vm, page_free_count, vm_page_free_count, "The number of pages which are free");
++SYSCTL_USER_PAGES(_vm, page_speculative_count, vm_page_speculative_count,
+     "The number of pages which hold content read speculatively (due to "
+     "read-around)");
+-SYSCTL_UINT(_vm, OID_AUTO, page_cleaned_count, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &vm_page_cleaned_count, 0,
++SYSCTL_USER_PAGES(_vm, page_cleaned_count, vm_page_cleaned_count,
+     "The number of inactive pages which have been cleaned");
+-SYSCTL_UINT(_vm, OID_AUTO, page_throttled_count, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &vm_page_throttled_count, 0,
++SYSCTL_USER_PAGES(_vm, page_throttled_count, vm_page_throttled_count,
+     "The number of inactive pages which are throttled");
+ 
+ extern unsigned int vm_page_pageable_internal_count, vm_page_pageable_external_count;
+-SYSCTL_UINT(_vm, OID_AUTO, page_pageable_internal_count, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_pageable_internal_count, 0, "");
+-SYSCTL_UINT(_vm, OID_AUTO, page_pageable_external_count, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_pageable_external_count, 0, "");
++SYSCTL_USER_PAGES(_vm, page_pageable_internal_count, vm_page_pageable_internal_count, "");
++SYSCTL_USER_PAGES(_vm, page_pageable_external_count, vm_page_pageable_external_count, "");
+ 
+ /* pageout counts */
+ SYSCTL_UINT(_vm, OID_AUTO, pageout_clean_but_shadowing, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_pageout_state.vm_pageout_clean_but_shadowing, 0, "");
+@@ -2878,13 +2901,12 @@ SYSCTL_ULONG(_vm, OID_AUTO, pageout_forcereclaimed_sharedcache, CTLFLAG_RD | CTL
+ SYSCTL_ULONG(_vm, OID_AUTO, pageout_protected_realtime, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_pageout_vminfo.vm_pageout_protected_realtime, "");
+ SYSCTL_ULONG(_vm, OID_AUTO, pageout_forcereclaimed_realtime, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_pageout_vminfo.vm_pageout_forcereclaimed_realtime, "");
+ extern unsigned int vm_page_realtime_count;
+-SYSCTL_UINT(_vm, OID_AUTO, page_realtime_count, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_realtime_count, 0, "");
++SYSCTL_USER_PAGES(_vm, page_realtime_count, vm_page_realtime_count, "");
+ extern int vm_pageout_protect_realtime;
+ SYSCTL_INT(_vm, OID_AUTO, pageout_protect_realtime, CTLFLAG_RW | CTLFLAG_LOCKED, &vm_pageout_protect_realtime, 0, "");
+ 
+ extern _Atomic unsigned int vm_page_shared_region_count;
+-SYSCTL_UINT(_vm, OID_AUTO, page_shared_region_count,
+-    CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_shared_region_count, 0,
++SYSCTL_USER_PAGES(_vm, page_shared_region_count, vm_page_shared_region_count,
+     "The number of resident pages backed by a shared region");
+ 
+ /* counts of pages prefaulted when entering a memory object */
+@@ -2932,11 +2954,11 @@ extern unsigned int vm_page_secluded_count;
+ extern unsigned int vm_page_secluded_count_free;
+ extern unsigned int vm_page_secluded_count_inuse;
+ extern unsigned int vm_page_secluded_count_over_target;
+-SYSCTL_UINT(_vm, OID_AUTO, page_secluded_target, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_secluded_target, 0, "");
+-SYSCTL_UINT(_vm, OID_AUTO, page_secluded_count, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_secluded_count, 0, "");
+-SYSCTL_UINT(_vm, OID_AUTO, page_secluded_count_free, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_secluded_count_free, 0, "");
+-SYSCTL_UINT(_vm, OID_AUTO, page_secluded_count_inuse, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_secluded_count_inuse, 0, "");
+-SYSCTL_UINT(_vm, OID_AUTO, page_secluded_count_over_target, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_secluded_count_over_target, 0, "");
++SYSCTL_USER_PAGES(_vm, page_secluded_target, vm_page_secluded_target, "");
++SYSCTL_USER_PAGES(_vm, page_secluded_count, vm_page_secluded_count, "");
++SYSCTL_USER_PAGES(_vm, page_secluded_count_free, vm_page_secluded_count_free, "");
++SYSCTL_USER_PAGES(_vm, page_secluded_count_inuse, vm_page_secluded_count_inuse, "");
++SYSCTL_USER_PAGES(_vm, page_secluded_count_over_target, vm_page_secluded_count_over_target, "");
+ 
+ extern struct vm_page_secluded_data vm_page_secluded;
+ SYSCTL_UINT(_vm, OID_AUTO, page_secluded_eligible, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_secluded.eligible_for_secluded, 0, "");
+@@ -3230,7 +3252,9 @@ vm_pressure_monitor(
+ 		return EINVAL;
+ 	}
+ 
++	pages_wanted = VM_USER_PAGES_ROUND(pages_wanted);
+ 	if (uap->pages_reclaimed) {
++		pages_reclaimed = VM_USER_PAGES(pages_reclaimed);
+ 		if (copyout((void *)&pages_reclaimed,
+ 		    uap->pages_reclaimed,
+ 		    sizeof(pages_reclaimed)) != 0) {
+@@ -3390,11 +3414,11 @@ SYSCTL_ULONG(_vm, OID_AUTO, vm_max_kernel_address, CTLFLAG_RD, (unsigned long *)
+ #pragma clang diagnostic pop
+ 
+ extern uint32_t vm_page_pages;
+-SYSCTL_UINT(_vm, OID_AUTO, pages, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_pages, 0, "");
++SYSCTL_USER_PAGES(_vm, pages, vm_page_pages, "");
+ 
+ /* Pages inside the managed span that are not usable memory (ranges the loader excluded); vm.pages leaves them out. */
+ extern uint32_t vm_page_excluded_pages;
+-SYSCTL_UINT(_vm, OID_AUTO, pages_excluded, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_excluded_pages, 0, "");
++SYSCTL_USER_PAGES(_vm, pages_excluded, vm_page_excluded_pages, "");
+ 
+ extern uint32_t vm_page_busy_absent_skipped;
+ SYSCTL_UINT(_vm, OID_AUTO, page_busy_absent_skipped, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_busy_absent_skipped, 0, "");
+@@ -4392,41 +4416,41 @@ extern int c_report_age_enabled;
+ SYSCTL_INT(_vm_compressor, OID_AUTO, report_age, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &c_report_age_enabled, 0, "Enable compressor age telemetry reporting");
+ 
+-SYSCTL_UINT(_vm_compressor, OID_AUTO, pages_compressed, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_segment_pages_compressed, 0, "The amount of uncompressed data stored in the compressor + swapfile (in pages)");
+-SYSCTL_UINT(_vm_compressor, OID_AUTO, pages_compressed_incore, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_segment_pages_compressed_incore, 0, "The amount of uncompressed data stored in the in-core compressor (in pages)");
+-SYSCTL_UINT(_vm_compressor, OID_AUTO, pages_compressed_incore_late_swapout, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_segment_pages_compressed_incore_late_swapout, 0, "The amount of uncompressed data stored in the in-core compressor and queued for late-swapout (in pages)");
+-SYSCTL_UINT(_vm_compressor, OID_AUTO, pages_compressed_limit, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_segment_pages_compressed_limit, 0, "The limit on the amount of uncompressed data the compressor will store (in pages)");
+-
+-SYSCTL_UINT(_vm_compressor, OID_AUTO, pages_swapped, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &vm_page_swapped_count, 0, "The amount of uncompressed data stored in the swapfile (in pages)");
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swapped_pressure, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_pages_swapped_by_reason[C_SWAPOUT_REG], "");
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swapped_freezer, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_pages_swapped_by_reason[C_SWAPOUT_FREEZER], "");
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swapped_scavenger, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_pages_swapped_by_reason[C_SWAPOUT_RIPE], "");
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swapped_donated, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_pages_swapped_by_reason[C_SWAPOUT_DONATE], "");
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swapped_darkwake, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_pages_swapped_by_reason[C_SWAPOUT_DARKWAKE], "");
+-
+-
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swap, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &vm_page_swap_count, "The number of pages occupied by swapped data in the swapfile");
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swap_pressure, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_pages_swap_by_reason[C_SWAPOUT_REG], "");
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swap_freezer, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_pages_swap_by_reason[C_SWAPOUT_FREEZER], "");
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swap_scavenger, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_pages_swap_by_reason[C_SWAPOUT_RIPE], "");
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swap_donated, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_pages_swap_by_reason[C_SWAPOUT_DONATE], "");
+-SYSCTL_QUAD(_vm_compressor, OID_AUTO, pages_swap_darkwake, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    &c_pages_swap_by_reason[C_SWAPOUT_DARKWAKE], "");
++SYSCTL_USER_PAGES(_vm_compressor, pages_compressed, c_segment_pages_compressed,
++    "The amount of uncompressed data stored in the compressor + swapfile (in pages)");
++SYSCTL_USER_PAGES(_vm_compressor, pages_compressed_incore, c_segment_pages_compressed_incore,
++    "The amount of uncompressed data stored in the in-core compressor (in pages)");
++SYSCTL_USER_PAGES(_vm_compressor, pages_compressed_incore_late_swapout, c_segment_pages_compressed_incore_late_swapout,
++    "The amount of uncompressed data stored in the in-core compressor and queued for late-swapout (in pages)");
++SYSCTL_USER_PAGES(_vm_compressor, pages_compressed_limit, c_segment_pages_compressed_limit,
++    "The limit on the amount of uncompressed data the compressor will store (in pages)");
++
++SYSCTL_USER_PAGES(_vm_compressor, pages_swapped, vm_page_swapped_count,
++    "The amount of uncompressed data stored in the swapfile (in pages)");
++SYSCTL_USER_PAGES(_vm_compressor, pages_swapped_pressure, c_pages_swapped_by_reason[C_SWAPOUT_REG],
++    "");
++SYSCTL_USER_PAGES(_vm_compressor, pages_swapped_freezer, c_pages_swapped_by_reason[C_SWAPOUT_FREEZER],
++    "");
++SYSCTL_USER_PAGES(_vm_compressor, pages_swapped_scavenger, c_pages_swapped_by_reason[C_SWAPOUT_RIPE],
++    "");
++SYSCTL_USER_PAGES(_vm_compressor, pages_swapped_donated, c_pages_swapped_by_reason[C_SWAPOUT_DONATE],
++    "");
++SYSCTL_USER_PAGES(_vm_compressor, pages_swapped_darkwake, c_pages_swapped_by_reason[C_SWAPOUT_DARKWAKE],
++    "");
++
++
++SYSCTL_USER_PAGES(_vm_compressor, pages_swap, vm_page_swap_count,
++    "The number of pages occupied by swapped data in the swapfile");
++SYSCTL_USER_PAGES(_vm_compressor, pages_swap_pressure, c_pages_swap_by_reason[C_SWAPOUT_REG],
++    "");
++SYSCTL_USER_PAGES(_vm_compressor, pages_swap_freezer, c_pages_swap_by_reason[C_SWAPOUT_FREEZER],
++    "");
++SYSCTL_USER_PAGES(_vm_compressor, pages_swap_scavenger, c_pages_swap_by_reason[C_SWAPOUT_RIPE],
++    "");
++SYSCTL_USER_PAGES(_vm_compressor, pages_swap_donated, c_pages_swap_by_reason[C_SWAPOUT_DONATE],
++    "");
++SYSCTL_USER_PAGES(_vm_compressor, pages_swap_darkwake, c_pages_swap_by_reason[C_SWAPOUT_DARKWAKE],
++    "");
+ 
+ 
+ SYSCTL_NODE(_vm_compressor, OID_AUTO, segment, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "VM Compressor Segment Counts");
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 1f9ca1a..d10161c 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -148,8 +148,9 @@ commpage_populate(void)
+ 	ml_map_cpus_to_clusters((uint8_t*)(_COMM_PAGE_CPU_TO_CLUSTER + _COMM_PAGE_RW_OFFSET));
+ 
+ 	*((uint8_t*)(_COMM_PAGE_CONT_HWCLOCK + _COMM_PAGE_RW_OFFSET)) = (uint8_t)user_cont_hwclock_allowed();
+-	*((uint8_t*)(_COMM_PAGE_KERNEL_PAGE_SHIFT_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift;
+-	*((uint8_t*)(_COMM_PAGE_KERNEL_PAGE_SHIFT + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift;
++	/* User space has one page size: what the kernel counts for it, it counts in these. */
++	*((uint8_t*)(_COMM_PAGE_KERNEL_PAGE_SHIFT_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) PAGE_MAX_SHIFT;
++	*((uint8_t*)(_COMM_PAGE_KERNEL_PAGE_SHIFT + _COMM_PAGE_RO_OFFSET)) = (uint8_t) PAGE_MAX_SHIFT;
+ 
+ #if __arm64__
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift_user32;
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+index 1db72ad..2cb2b0b 100644
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -464,7 +464,7 @@ host_statistics(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_ty
+ 
+ 		stat32 = (vm_statistics_t)info;
+ 
+-		stat32->free_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_free_count + speculative_count);
++		stat32->free_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(vm_page_free_count + speculative_count));
+ 		stat32->active_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_active_count);
+ 
+ 		if (vm_page_local_q) {
+@@ -472,16 +472,17 @@ host_statistics(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_ty
+ 				stat32->active_count += VM_STATISTICS_TRUNCATE_TO_32_BIT(lq->vpl_count);
+ 			}
+ 		}
+-		stat32->inactive_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_inactive_count);
++		stat32->active_count = VM_USER_PAGES(stat32->active_count);
++		stat32->inactive_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(vm_page_inactive_count));
+ #if !XNU_TARGET_OS_OSX
+-		stat32->wire_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_wire_count);
++		stat32->wire_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(vm_page_wire_count));
+ #else /* !XNU_TARGET_OS_OSX */
+-		stat32->wire_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_wire_count + vm_page_throttled_count + vm_lopage_free_count);
++		stat32->wire_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(vm_page_wire_count + vm_page_throttled_count + vm_lopage_free_count));
+ #endif /* !XNU_TARGET_OS_OSX */
+-		stat32->zero_fill_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(host_vm_stat.zero_fill_count);
+-		stat32->reactivations = VM_STATISTICS_TRUNCATE_TO_32_BIT(host_vm_stat.reactivations);
+-		stat32->pageins = VM_STATISTICS_TRUNCATE_TO_32_BIT(host_vm_stat.pageins);
+-		stat32->pageouts = VM_STATISTICS_TRUNCATE_TO_32_BIT(host_vm_stat.pageouts);
++		stat32->zero_fill_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(host_vm_stat.zero_fill_count));
++		stat32->reactivations = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(host_vm_stat.reactivations));
++		stat32->pageins = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(host_vm_stat.pageins));
++		stat32->pageouts = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(host_vm_stat.pageouts));
+ 		stat32->faults = VM_STATISTICS_TRUNCATE_TO_32_BIT(host_vm_stat.faults);
+ 		stat32->cow_faults = VM_STATISTICS_TRUNCATE_TO_32_BIT(host_vm_stat.cow_faults);
+ 		stat32->lookups = VM_STATISTICS_TRUNCATE_TO_32_BIT(host_vm_stat.lookups);
+@@ -497,14 +498,14 @@ host_statistics(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_ty
+ 		if (original_count >= HOST_VM_INFO_REV1_COUNT) {
+ 			/* rev1 added "purgeable" info */
+ 			stat32->purgeable_count =
+-			    VM_STATISTICS_TRUNCATE_TO_32_BIT(counter_load(&vm_page_purgeable_count));
+-			stat32->purges = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purged_count);
++			    VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(counter_load(&vm_page_purgeable_count)));
++			stat32->purges = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(vm_page_purged_count));
+ 			*count = HOST_VM_INFO_REV1_COUNT;
+ 		}
+ 
+ 		if (original_count >= HOST_VM_INFO_REV2_COUNT) {
+ 			/* rev2 added "speculative" info */
+-			stat32->speculative_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(speculative_count);
++			stat32->speculative_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(speculative_count));
+ 			*count = HOST_VM_INFO_REV2_COUNT;
+ 		}
+ 
+@@ -850,7 +851,8 @@ vm_stats(void *info, unsigned int *count)
+ 
+ 	vm_statistics64_t stat = (vm_statistics64_t)info;
+ 
+-	stat->free_count = vm_page_free_count + speculative_count;
++	/* Counts of pages are in the pages user space knows; faults and lookups are events. */
++	stat->free_count = VM_USER_PAGES(vm_page_free_count + speculative_count);
+ 	stat->active_count = vm_page_active_count;
+ 
+ 	local_q_internal_count = 0;
+@@ -862,11 +864,12 @@ vm_stats(void *info, unsigned int *count)
+ 			local_q_external_count += lq->vpl_external_count;
+ 		}
+ 	}
+-	stat->inactive_count = vm_page_inactive_count;
++	stat->active_count = VM_USER_PAGES(stat->active_count);
++	stat->inactive_count = VM_USER_PAGES(vm_page_inactive_count);
+ #if !XNU_TARGET_OS_OSX
+-	stat->wire_count = vm_page_wire_count;
++	stat->wire_count = VM_USER_PAGES(vm_page_wire_count);
+ #else /* !XNU_TARGET_OS_OSX */
+-	stat->wire_count = vm_page_wire_count + throttled_count + vm_lopage_free_count;
++	stat->wire_count = VM_USER_PAGES(vm_page_wire_count + throttled_count + vm_lopage_free_count);
+ #endif /* !XNU_TARGET_OS_OSX */
+ #if HAS_MTE
+ 	/*
+@@ -879,20 +882,20 @@ vm_stats(void *info, unsigned int *count)
+ 	 */
+ 	stat->wire_count -= mteinfo_tag_storage_active_zero_locked();
+ #endif /* HAS_MTE */
+-	stat->zero_fill_count = host_vm_stat.zero_fill_count;
+-	stat->reactivations = host_vm_stat.reactivations;
+-	stat->pageins = host_vm_stat.pageins;
+-	stat->pageouts = host_vm_stat.pageouts;
++	stat->zero_fill_count = VM_USER_PAGES(host_vm_stat.zero_fill_count);
++	stat->reactivations = VM_USER_PAGES(host_vm_stat.reactivations);
++	stat->pageins = VM_USER_PAGES(host_vm_stat.pageins);
++	stat->pageouts = VM_USER_PAGES(host_vm_stat.pageouts);
+ 	stat->faults = host_vm_stat.faults;
+ 	stat->cow_faults = host_vm_stat.cow_faults;
+ 	stat->lookups = host_vm_stat.lookups;
+ 	stat->hits = host_vm_stat.hits;
+ 
+ 	stat->purgeable_count =
+-	    VM_STATISTICS_TRUNCATE_TO_32_BIT(counter_load(&vm_page_purgeable_count));
+-	stat->purges = vm_page_purged_count;
++	    VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_USER_PAGES(counter_load(&vm_page_purgeable_count)));
++	stat->purges = VM_USER_PAGES(vm_page_purged_count);
+ 
+-	stat->speculative_count = speculative_count;
++	stat->speculative_count = VM_USER_PAGES(speculative_count);
+ 
+ 	/*
+ 	 * Fill in extra info added in later revisions of the
+@@ -907,28 +910,28 @@ vm_stats(void *info, unsigned int *count)
+ 	}
+ 
+ 	/* rev1 added "throttled count" */
+-	stat->throttled_count = throttled_count;
++	stat->throttled_count = VM_USER_PAGES(throttled_count);
+ 	/* rev1 added "compression" info */
+-	stat->compressor_page_count = VM_PAGE_COMPRESSOR_COUNT;
+-	stat->compressions = host_vm_stat.compressions;
+-	stat->decompressions = host_vm_stat.decompressions;
+-	stat->swapins = host_vm_stat.swapins;
+-	stat->swapouts = host_vm_stat.swapouts;
++	stat->compressor_page_count = VM_USER_PAGES(VM_PAGE_COMPRESSOR_COUNT);
++	stat->compressions = VM_USER_PAGES(host_vm_stat.compressions);
++	stat->decompressions = VM_USER_PAGES(host_vm_stat.decompressions);
++	stat->swapins = VM_USER_PAGES(host_vm_stat.swapins);
++	stat->swapouts = VM_USER_PAGES(host_vm_stat.swapouts);
+ 	/* rev1 added:
+ 	 * "external page count"
+ 	 * "anonymous page count"
+ 	 * "total # of pages (uncompressed) held in the compressor"
+ 	 */
+-	stat->external_page_count = (vm_page_pageable_external_count + local_q_external_count);
+-	stat->internal_page_count = (vm_page_pageable_internal_count + local_q_internal_count);
+-	stat->total_uncompressed_pages_in_compressor = c_segment_pages_compressed;
++	stat->external_page_count = VM_USER_PAGES(vm_page_pageable_external_count + local_q_external_count);
++	stat->internal_page_count = VM_USER_PAGES(vm_page_pageable_internal_count + local_q_internal_count);
++	stat->total_uncompressed_pages_in_compressor = VM_USER_PAGES(c_segment_pages_compressed);
+ 
+ 	if (original_count < HOST_VM_INFO64_REV2_COUNT) {
+ 		*count = HOST_VM_INFO64_REV1_COUNT;
+ 		return KERN_SUCCESS;
+ 	}
+ 
+-	stat->swapped_count = os_atomic_load(&vm_page_swapped_count, relaxed);
++	stat->swapped_count = VM_USER_PAGES(os_atomic_load(&vm_page_swapped_count, relaxed));
+ 
+ 	if (original_count < HOST_VM_INFO64_REV3_COUNT) {
+ 		*count = HOST_VM_INFO64_REV2_COUNT;
+diff --git a/osfmk/mach/vm_param.h b/osfmk/mach/vm_param.h
+index 7164c49..6cc74a3 100644
+--- a/osfmk/mach/vm_param.h
++++ b/osfmk/mach/vm_param.h
+@@ -267,6 +267,12 @@ extern uint64_t         sane_size;              /* Memory size to use for defaul
+ 
+ #ifdef  XNU_KERNEL_PRIVATE
+ 
++/* A count of the kernel's pages, in the pages user space knows. */
++#define VM_USER_PAGES(count)    ((count) >> (PAGE_MAX_SHIFT - PAGE_SHIFT))
++/* The same for a part of an address space: some of a page counts as the page. */
++#define VM_USER_PAGES_ROUND(count) \
++	VM_USER_PAGES((count) + (1 << (PAGE_MAX_SHIFT - PAGE_SHIFT)) - 1)
++
+ #include <kern/debug.h>
+ #include <vm/vm_memtag.h>
+ 
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index fd9e108..3317611 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -1045,10 +1045,6 @@ vm_self_region_page_shift_safely(
+ {
+ 	int effective_page_shift = 0;
+ 
+-	if (PAGE_SIZE == (4096)) {
+-		/* x86_64 and 4k watches: always use 4k */
+-		return PAGE_SHIFT;
+-	}
+ 	/* did caller provide an explicit page size for this thread to use? */
+ 	effective_page_shift = thread_self_region_page_shift();
+ 	if (effective_page_shift) {
+@@ -13989,6 +13985,9 @@ vm_map_region_top_walk(
+ 
+ 		vm_object_unlock(obj);
+ 
++		top->private_pages_resident = VM_USER_PAGES_ROUND(top->private_pages_resident);
++		top->shared_pages_resident = VM_USER_PAGES_ROUND(top->shared_pages_resident);
++
+ 		/* XXX K64: obj_id will be truncated */
+ 		top->obj_id = (unsigned int) (uintptr_t)VM_KERNEL_ADDRHASH(obj);
+ 	}
+@@ -14026,6 +14025,7 @@ vm_map_region_walk(
+ 	boolean_t         do_region_footprint;
+ 	int                     effective_page_size, effective_page_shift;
+ 	vm_map_offset_t         effective_page_mask;
++	int                     step_shift;
+ 
+ 	do_region_footprint = task_self_region_footprint();
+ 
+@@ -14054,8 +14054,10 @@ vm_map_region_walk(
+ 	effective_page_shift = vm_self_region_page_shift(map);
+ 	effective_page_size = (1 << effective_page_shift);
+ 	effective_page_mask = effective_page_size - 1;
++	/* A page of the caller's can be several of the kernel's: look at each of those. */
++	step_shift = MIN(effective_page_shift, PAGE_SHIFT);
+ 
+-	offset = vm_map_trunc_page(offset, effective_page_mask);
++	offset = vm_map_trunc_page(offset, (1 << step_shift) - 1);
+ 
+ 	obj = VME_OBJECT(entry);
+ 
+@@ -14069,7 +14071,7 @@ vm_map_region_walk(
+ 	if (look_for_pages) {
+ 		for (last_offset = offset + range;
+ 		    offset < last_offset;
+-		    offset += effective_page_size, va += effective_page_size) {
++		    offset += (1 << step_shift), va += (1 << step_shift)) {
+ 			if (do_region_footprint) {
+ 				int disp;
+ 
+@@ -14113,6 +14115,19 @@ vm_map_region_walk(
+ 			    0, extended, count);
+ 		}
+ 
++		if (step_shift != effective_page_shift) {
++			unsigned int shift = effective_page_shift - step_shift;
++			unsigned int round = (1 << shift) - 1;
++
++			extended->pages_resident = (extended->pages_resident + round) >> shift;
++			extended->pages_swapped_out = (extended->pages_swapped_out + round) >> shift;
++			extended->pages_shared_now_private = (extended->pages_shared_now_private + round) >> shift;
++			extended->pages_dirtied = (extended->pages_dirtied + round) >> shift;
++			if (count >= VM_REGION_EXTENDED_INFO_COUNT) {
++				extended->pages_reusable = (extended->pages_reusable + round) >> shift;
++			}
++		}
++
+ 		if (do_region_footprint) {
+ 			goto collect_object_info;
+ 		}
+@@ -18401,7 +18416,7 @@ vm_map_page_info(
+ 	return vm_map_page_range_info_internal(map,
+ 	           offset_u, /* start of range */
+ 	           vm_sanitize_compute_ut_end(offset_u, 1), /* this will get rounded in the call to the page boundary */
+-	           (int)-1, /* effective_page_shift: unspecified */
++	           PAGE_SHIFT, /* the lock keys need the object of the address itself */
+ 	           flavor,
+ 	           info,
+ 	           count);
+@@ -18456,13 +18471,18 @@ vm_map_page_info_populate(
+ 	vm_object_offset_t      offset,
+ 	os_ref_count_t          ref_count,
+ 	int                     depth,
+-	vm_page_disposition_t   disp)
++	vm_page_disposition_t   disp,
++	boolean_t               more_of_page)
+ {
+ 	vm_page_info_basic_t basic_info;
+ 
+ 	switch (flavor) {
+ 	case VM_PAGE_INFO_BASIC:
+ 		basic_info = (vm_page_info_basic_t)info_addr;
++		if (more_of_page) {
++			basic_info->disposition |= disp;
++			break;
++		}
+ 		basic_info->disposition = disp;
+ 		basic_info->ref_count = ref_count;
+ 		basic_info->depth = depth;
+@@ -18499,6 +18519,7 @@ vm_map_page_range_info_internal(
+ 	ledger_amount_t         ledger_resident = 0, ledger_compressed = 0;
+ 	int                     effective_page_size;
+ 	vm_map_offset_t         effective_page_mask;
++	vm_map_offset_t         step;            /* how far one look goes */
+ 	vm_map_offset_t         final_entry_end; /* end of the last entry in the map
+ 	                                          * if a request goes to this,
+ 	                                          * we report some information from
+@@ -18540,6 +18561,11 @@ vm_map_page_range_info_internal(
+ 	}
+ 	effective_page_size = (1 << effective_page_shift);
+ 	effective_page_mask = effective_page_size - 1;
++	/* A page of the caller's can be several of the kernel's: it has what any of those has. */
++	step = effective_page_size;
++	if (effective_page_shift <= VM_MAP_PAGE_SHIFT(original_map)) {
++		step = MIN(step, PAGE_SIZE);
++	}
+ 
+ 	kr = vm_map_page_range_info_sanitize(original_map,
+ 	    start_offset_u,
+@@ -18673,10 +18699,13 @@ vm_map_page_range_info_internal(
+ 
+ 			vm_map_page_info_populate(flavor, (uintptr_t)info,
+ 			    VM_OBJECT_ID_FAKE(original_map, task_ledgers.purgeable_nonvolatile),
+-			    0, 1, 0, disposition);
++			    0, 1, 0, disposition,
++			    (curr_s_offset & effective_page_mask) != 0);
+ 
+-			info          += stride;
+-			curr_s_offset += effective_page_size;
++			curr_s_offset += step;
++			if ((curr_s_offset & effective_page_mask) == 0) {
++				info  += stride;
++			}
+ 			vm_map_region_resolve_done(ctx, &map, resolve_kr);
+ 			continue;
+ 		}
+@@ -18802,9 +18831,12 @@ vm_map_page_range_info_internal(
+ 			vm_map_page_info_populate(flavor, (uintptr_t)info,
+ 			    (vm_object_id_t)VM_KERNEL_ADDRHASH(curr_object),
+ 			    curr_object_offs + offset_in_page,
+-			    object_ref, depth, disposition);
+-			info          += stride;
+-			curr_s_offset += effective_page_size;
++			    object_ref, depth, disposition,
++			    (curr_s_offset & effective_page_mask) != 0);
++			curr_s_offset += step;
++			if ((curr_s_offset & effective_page_mask) == 0) {
++				info  += stride;
++			}
+ 
+ 			/*
+ 			 * This doesn't really make sense for any offset
+@@ -18885,7 +18917,7 @@ vm_map_page_range_info_internal(
+ 
+ 		vm_map_page_info_populate(flavor, (uintptr_t)info,
+ 		    VM_OBJECT_ID_FAKE(original_map, task_ledgers.purgeable_nonvolatile),
+-		    0, 1, 0, disposition);
++		    0, 1, 0, disposition, FALSE);
+ 		info          += stride;
+ 		curr_s_offset += effective_page_size;
+ 	}

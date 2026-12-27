@@ -51,7 +51,7 @@ diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
 index 72f6039..8b27322 100644
 --- a/osfmk/arm64/sm8750_pm_policy.h
 +++ b/osfmk/arm64/sm8750_pm_policy.h
-@@ -117,17 +117,29 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+@@ -117,17 +117,31 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
  #define SM8750_PON_KPDPWR        0x80    /* PMK8550 PON INT_RT_STS: the power key */
  #define SM8750_PON_RESIN         0x40    /* volume-down */
  #define SM8750_TLMM_RAW_STATUS   0x10    /* INTR_CFG: edges latched into INTR_STATUS */
@@ -76,14 +76,16 @@ index 72f6039..8b27322 100644
 +static inline void
 +sm8750_pm_wake_usb(struct sm8750_pm_wake *b, uint8_t typec_misc)
 +{
-+	b->power_in = (typec_misc & (SM8750_TYPEC_VBUS | SM8750_TYPEC_SOURCE)) == SM8750_TYPEC_VBUS;
-+	b->power_out = (typec_misc & SM8750_TYPEC_SOURCE) != 0 && (typec_misc & SM8750_TYPEC_ATTACHED) != 0;
++	/* A port with nothing in it changes its role all the time: the other bits are of an attached partner. */
++	const bool attached = (typec_misc & SM8750_TYPEC_ATTACHED) != 0, source = (typec_misc & SM8750_TYPEC_SOURCE) != 0;
++	b->power_in = attached && !source && (typec_misc & SM8750_TYPEC_VBUS) != 0;
++	b->power_out = attached && source;
 +}
 +
  static inline void
  sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present, bool pon_ok, uint8_t pon, bool hall_ok, uint32_t hall_io,
      bool kbd_ok, uint32_t kbd_cfg, bool usb_ok, uint8_t typec_misc)
-@@ -137,7 +149,7 @@ sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present,
+@@ -137,7 +151,7 @@ sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present,
  	b->pon_known = pon_ok;
  	b->power_down = pon_ok && (pon & SM8750_PON_KPDPWR) != 0;
  	b->volume_down = pon_ok && (pon & SM8750_PON_RESIN) != 0;
@@ -92,7 +94,7 @@ index 72f6039..8b27322 100644
  	if (!pon_present) {
  		b->src &= ~(uint32_t)(SM8750_SRC_POWER | SM8750_SRC_VOLUME_DOWN);
  	}
-@@ -192,8 +204,12 @@ sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_
+@@ -192,8 +206,12 @@ sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_
  	if ((b->src & SM8750_SRC_KEYBOARD) && (kbd_status & 1)) {
  		return SM8750_PM_WAKE_KEYBOARD;
  	}

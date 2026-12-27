@@ -123,6 +123,22 @@ def checkout(name, pin, inputs, destination, *, objects_only=False):
     partial.rename(destination)
 
 
+def turnipmetal():
+    return runpy.run_path(str(REPO / 'tools/build-support/turnipmetal.py'))
+
+
+def turnipmetal_source(output, inputs):
+    """The directory with TurnipMetal's sources: the one --turnipmetal names, or a checkout of the pinned commit."""
+    module = turnipmetal()
+    if module['LOCAL']:
+        return Path(module['LOCAL'])
+    directory = output / 'turnipmetal/source'
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    checkout('TurnipMetal', module['PIN'], inputs, directory, objects_only=True)
+    run('git', '-C', directory, 'checkout', '-q', '--detach', module['PIN']['commit'])
+    return directory
+
+
 def build_jobs(requested=None):
     avail = os.cpu_count() or 1
     if requested is None:
@@ -133,9 +149,9 @@ def build_jobs(requested=None):
     return str(requested)
 
 
-def in_container(output, inputs, image, script, *args):
+def in_container(output, inputs, image, script, *args, mounts=()):
     jobs = build_jobs()
-    extra_mounts = []
+    extra_mounts = list(mounts)
     mac_sdk = (inputs / PIN['mac_sdk']['directory']).resolve()
     if (mac_sdk / 'SDKSettings.json').is_file():
         extra_mounts += ['-v', f'{mac_sdk}:/macos-sdk:ro', '-e', 'MACOS_SDK=/macos-sdk']
@@ -266,7 +282,7 @@ def storage_version():
 
 
 def gpu_version():
-    return driver_key('gpu', board()['gpu'], REPO / 'drivers/soc/frametrace/FrameTrace.h', REPO / 'drivers/soc/gpu',
+    return driver_key('gpu', [board()['gpu'], turnipmetal()['version']()], REPO / 'drivers/soc/frametrace/FrameTrace.h', REPO / 'drivers/soc/gpu',
                       board_files()['DRIVERS'] / 'gpu')
 
 
@@ -291,7 +307,7 @@ def board_driver_version(group):
 
 
 def display_version():
-    spec = [board()['display'], board()['adt']['product']['string']['product-name'], display_abi_version()]
+    spec = [board()['display'], board()['adt']['product']['string']['product-name'], display_abi_version(), turnipmetal()['version']()]
     return driver_key('display', spec, REPO / 'drivers/soc/display', REPO / 'userland/gop-shot/GopShot.h', board_files()['GOP'],
                       REPO / 'drivers/soc/frametrace/FrameTrace.h', REPO / 'drivers/soc/gpu/GpuFrame.h')
 
@@ -460,7 +476,8 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
     drivers_py_groups = [{'storage': 'storage-rw' if persistent else 'storage-ro'}.get(group, group)
                          for group in missing if group not in ('wifi', 'adsp', 'audio', 'power', *own)]
     if drivers_py_groups:
-        in_container(output, inputs, image, 'drivers.py', '--groups', ','.join(drivers_py_groups))
+        mounts = ['-v', f'{turnipmetal_source(output, inputs)}:/turnipmetal:ro'] if {'gpu', 'display'} & {*missing} else []
+        in_container(output, inputs, image, 'drivers.py', '--groups', ','.join(drivers_py_groups), mounts=mounts)
     if 'wifi' in missing:
         in_container(output, inputs, image, 'wifi-kexts.py')
     if 'adsp' in missing:
@@ -1067,6 +1084,10 @@ def boot_arguments(output, data, development=False, reset_after=300, boot_args=(
         # hypervisor's idle states and calls into the secure firmware can hold a CPU longer: 0 is the second that a virtual machine
         # gets (osfmk/arm/model_dep.c DebuggerXCallEnter).
         args += ' ml-timeout-debug-ack=0'
+        # This kernel's pages are 4 KiB and cannot be checked one by one against a signature over 16 KiB ones, so it reads and hashes all
+        # that such a signature covers before the file's first use (bsd/kern/ubc_subr.c cs_native4k_prepare); launchd waits on that for
+        # the dyld cache. Up to six threads for a file, the count its port measured, each reading up to 1 MiB at a time; every block is verified.
+        args += ' cs-native4k-threads=6'
         if rtc:
             args += f' sm8750-rtc=1 sm8750-rtc-sdam-offset={rtc["sdam_offset"]:#x}'
         if reset.get('cause_record'):
@@ -1139,15 +1160,11 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
             tools = output / 'desktop/volumes/tools'
             if tools.is_dir() and not (inventory_dir / 'tools').exists():
                 (inventory_dir / 'tools').symlink_to(tools.resolve(), target_is_directory=True)
-            if not os.environ.get('APFS_PREBUILT_DIR'):
-                container_image(inputs, inventory_dir)
-            scanner = trust_gate.prepare_scanner(inventory_dir)
             root_inv = output / 'desktop/volumes/root-inventory.json'
             same_root = root_inv.is_file() and trust_gate.root_matches(json.loads(root_inv.read_text()), root_image)
-            inventory = trust_gate.scan(
-                root_image, data, inventory_dir, scanner,
-                root_inventory=root_inv if same_root else None,
-                project_image=project)
+            volumes = runpy.run_path(str(REPO / 'tools/build-support/volumes.py'))
+            inventory = volumes['scan_inventory'](inventory_dir, inputs, root_image, data, project,
+                                                  root_inv if same_root else None)
         # The kernel mounts as root the volume with this UUID; Apple's System volume UUID changes with every macOS build.
         layout = json.loads((root_image.parent / 'disk.json').read_text())
         system = next(v for v in layout['main']['volumes'] if v['role'] == 1)
@@ -1196,8 +1213,6 @@ def graphics_image(tag, *, required=False):
 
 
 def graphics_compile(output, inputs, script, image):
-    """Run SCRIPT in IMAGE. TOOLCHAIN names what its ninja trees were built with: ninja sees only times and commands, and the files of
-    another image or SDK are older than the objects."""
     sdk = ensure_mac_sdk(output, inputs)
     (output / 'graphics-tmp').mkdir(exist_ok=True)
     jobs = build_jobs()
@@ -1206,75 +1221,26 @@ def graphics_compile(output, inputs, script, image):
         '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', '-v', f'{sdk}:/macos-sdk:ro',
         *compile_cache_args(inputs), *board_files()['docker_args'](),
         '-w', '/build', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
-        '-e', 'MACOS_SDK=/macos-sdk', '-e', f'TOOLCHAIN={image} {PIN["mac_sdk"]["settings_sha256"]}',
-        '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
+        '-e', 'MACOS_SDK=/macos-sdk', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
         image, 'python3', str(Path('/project/tools/build-support') / script))
 
 
-def graphics_versions(*, image=''):
-    """What each stage of the Metal driver is built from. One whose stamp differs is rebuilt; a file that exists is not thereby current."""
-    def key(*paths, after=()):
-        return product_key([PIN['mac_sdk'], PIN['container']['image'], image, *after], *paths)
-
-    metal, support = REPO / 'userland/metal', REPO / 'tools/build-support'
-    mesa = [REPO / 'pins/mesa.lock.toml', support / 'metal_backend.py', metal / 'mesa', metal / 'shader_abi.h']
-    backend = key(*mesa, metal / 'backend', REPO / 'drivers/soc/gpu/Sm8750Gpu/gpu_abi.h')
-    compiler = key(*mesa, REPO / 'pins/metal-compiler.lock.toml', support / 'metal_compiler.py', metal / 'compiler')
-    graphics = key(support / 'graphics.py', support / 'metal_driver.py', metal / 'driver', metal / 'shader_abi.h',
-                   REPO / 'drivers/common/include/SurfacePixels.h',
-                   REPO / 'userland/firmware-loader', REPO / 'userland/metal-probe', after=[backend, compiler])
-    return {'metal-backend': backend, 'metal-compiler': compiler, 'graphics': graphics}
+def graphics_version(*, image=''):
+    """What the Metal driver's bundle, its firmware loader and its probe are built from."""
+    return product_key([PIN['mac_sdk'], PIN['container']['image'], image, turnipmetal()['version']()],
+                       REPO / 'tools/build-support/graphics.py', REPO / 'userland/firmware-loader', REPO / 'userland/metal-probe')
 
 
-def metal_backend(output, inputs, image):
-    """The static libraries of the Metal driver that come from Mesa, and the source tree their headers are in. They stay in OUTPUT:
-    ninja and the compile cache redo what a change touches."""
-    directory = output / 'metal-backend'
-    stamp = directory / 'inputs.sha256'
-    version = graphics_versions(image=image)['metal-backend']
-    if stamp.is_file() and stamp.read_text() == version:
-        return
-    stamp.unlink(missing_ok=True)
-    directory.mkdir(parents=True, exist_ok=True)
-    backend = runpy.run_path(str(REPO / 'tools/build-support/metal_backend.py'))
-    checkout('mesa', backend['PIN'], inputs, directory / 'store', objects_only=True)
-    backend['prepare'](directory / 'store', directory / 'mesa')
-    graphics_compile(output, inputs, 'metal_backend.py', image)
-    stamp.write_text(version)
-
-
-def metal_compiler(output, inputs, image):
-    """The Metal driver's shader compiler, from the libraries of metal_backend and LLVM."""
-    directory = output / 'metal-compiler'
-    product = directory / 'libMetalCompiler.dylib'
-
-    def build(image):
-        llvm = tomllib.loads((REPO / 'pins/metal-compiler.lock.toml').read_text())['llvm']
-        directory.mkdir(parents=True, exist_ok=True)
-        for name, sha256 in llvm['sha256'].items():
-            url, tree = llvm['url'].format(name=name), directory / 'llvm' / name
-            archive = directory / url.rsplit('/', 1)[1]
-            stage_file({'filename': archive.name, 'url': url, 'sha256': sha256}, inputs, archive)
-            stamp = directory / 'llvm' / (name + '.sha256')
-            if not stamp.is_file() or stamp.read_text() != sha256:
-                shutil.rmtree(tree, ignore_errors=True)
-                tree.mkdir(parents=True)
-                run('tar', '-xJf', archive, '-C', tree, '--strip-components=1')
-                stamp.write_text(sha256)
-        graphics_compile(output, inputs, 'metal_compiler.py', image)
-
-    graphics_product(output, inputs, 'metal-compiler', [(product.name, product)], image, build)
-
-
-def graphics_product(output, inputs, name, items, image, build):
-    stamp = output / f'{name}.inputs.sha256'
+def graphics(output, inputs):
+    directory = output / 'graphics'
+    items = [(name, directory / name) for name in ('TurnipMetal.bundle', 'adreno-firmware', 'erhai-metal-probe')]
+    stamp = output / 'graphics.inputs.sha256'
     saved = stamp.read_text() if stamp.is_file() else ''
-    base_key = graphics_versions()[name]
+    base_key = graphics_version()
     present = all(p.is_dir() if rel.endswith('.bundle') else p.is_file() for rel, p in items)
     if saved == f'{base_key}\nprebuilt' and present:
         return
-    if image is None:
-        image = graphics_image(PIN['container']['image'])
+    image = graphics_image(PIN['container']['image'])
     pc = product_cache_tools()
     cache_root = pc['resolve'](inputs)
 
@@ -1283,7 +1249,7 @@ def graphics_product(output, inputs, name, items, image, build):
         if local_image:
             yield local_image
         candidates = []
-        for marker in (cache_root / name).glob('[0-9a-f]*/.complete'):
+        for marker in (cache_root / 'graphics').glob('[0-9a-f]*/.complete'):
             try:
                 metadata = json.loads(marker.read_text()).get('metadata', {})
                 cached_image = metadata.get('image_id')
@@ -1297,13 +1263,13 @@ def graphics_product(output, inputs, name, items, image, build):
             yield cached_image
 
     def check(candidate):
-        key = graphics_versions(image=candidate)[name]
+        key = graphics_version(image=candidate)
         version = f'{key}\n{candidate}'
         if saved == version and present:
             return key, version, True
         # A partial restore or build must not leave a stamp for the previous products.
         stamp.unlink(missing_ok=True)
-        hit = pc['restore_tree'](cache_root, name, key, items) is not None
+        hit = pc['restore_tree'](cache_root, 'graphics', key, items) is not None
         if hit:
             stamp.write_text(version)
         return key, version, hit
@@ -1318,23 +1284,14 @@ def graphics_product(output, inputs, name, items, image, build):
     if hit:
         return
 
-    build(image)
-    pc['store_tree'](cache_root, name, key, items, metadata={'base_key': base_key, 'image_id': image})
+    source, sdk = turnipmetal_source(output, inputs), ensure_mac_sdk(output, inputs)
+    work = output / 'turnipmetal/build'
+    run(source / 'tools/build', '--output', work, '--inputs', inputs, '--sdk', sdk, '--image', image, '--jobs', build_jobs())
+    shutil.rmtree(directory, ignore_errors=True)
+    shutil.copytree(work / 'TurnipMetal.bundle', directory / 'TurnipMetal.bundle')
+    graphics_compile(output, inputs, 'graphics.py', image)
+    pc['store_tree'](cache_root, 'graphics', key, items, metadata={'base_key': base_key, 'image_id': image})
     stamp.write_text(version)
-
-
-def graphics(output, inputs):
-    directory = output / 'graphics'
-
-    def build(image):
-        metal_backend(output, inputs, image)
-        metal_compiler(output, inputs, image)
-        shutil.rmtree(directory, ignore_errors=True)
-        directory.mkdir()
-        graphics_compile(output, inputs, 'graphics.py', image)
-
-    items = [(name, directory / name) for name in ('TurnipMetal.bundle', 'adreno-firmware', 'erhai-metal-probe')]
-    graphics_product(output, inputs, 'graphics', items, None, build)
 
 
 def stage0_version(flags=''):
@@ -1496,7 +1453,14 @@ def main():
     selection = argparse.ArgumentParser(add_help=False)
     selection.add_argument('--board-dir', type=Path, metavar='DIR',
                            help='build for the board this directory describes (see tools/board.py; default: boards/erhai)')
-    if board_dir := selection.parse_known_args()[0].board_dir:
+    selection.add_argument('--turnipmetal', type=Path, metavar='DIR',
+                           help='take the Metal driver from this checkout of its repository (default: the commit in pins/turnipmetal.lock.toml)')
+    selected = selection.parse_known_args()[0]
+    if selected.turnipmetal:
+        if not (selected.turnipmetal / 'gpu_abi.h').is_file():
+            selection.error(f'--turnipmetal {selected.turnipmetal}: no gpu_abi.h')
+        os.environ['TURNIPMETAL_DIR'] = str(selected.turnipmetal.resolve())
+    if board_dir := selected.board_dir:
         if not (board_dir / 'modules.toml').is_file():
             selection.error(f'--board-dir {board_dir}: no modules.toml')
         os.environ['BOARD_DIR'] = str(board_dir.resolve())

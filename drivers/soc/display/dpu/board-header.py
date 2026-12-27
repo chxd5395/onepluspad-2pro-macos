@@ -75,12 +75,7 @@ def generate(board):
     geometry = gop['u32']
     memory = gop['u64']
 
-    pw, ph = panel['active']
-    backing = []
-    for pct in hidpi['scales_percent']:
-        lw = (pw * 100 + pct // 2) // pct
-        lh = (ph * 100 + pct // 2) // pct
-        backing.append((2 * lw, 2 * lh))
+    backing = [(2 * w, 2 * h) for w, h in hidpi['logical_sizes']]
     max_render_w = (max(w for w, _ in backing) + 127) & ~127
     max_render_h = (max(h for _, h in backing) + 127) & ~127
 

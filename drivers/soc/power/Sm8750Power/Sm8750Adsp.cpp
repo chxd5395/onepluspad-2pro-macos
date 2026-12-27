@@ -59,7 +59,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 void sm8750_rpmh_adsp_handover(void);
 uint32_t sm8750_soccp_dstate(void);
-kern_return_t sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);
+kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level);
 #include "QcomGlink.h"
 #include "QcomMdt.h"
 #include "QcomQmp.h"
@@ -1259,13 +1259,11 @@ const char *soccpDstateName(uint32_t v) {
     return v == 0xffffffffu ? "not read" : v & kSoccpD3 ? "D3" : v & 4u ? "D1" : v & 2u ? "D0" : "unknown";
 }
 
-// CX and MX at their highest level while the image starts (Linux's proxy power domains). sm8750_rpmh_proxy_arc sends the maximum
-// of the level and the HLOS's own vote and keeps the proxy out of the cache, so taking it back leaves the GPU's or the boot chain's
-// vote on DRV-2 as it was.
+// CX and MX at their highest level while the image starts (Linux's proxy power domains), beside the other votes on DRV-2.
 bool soccpProxy(bool on) {
     if (!on) {
         if (!gCx.address) return true;
-        const kern_return_t cx = sm8750_rpmh_proxy_arc(gCx.address, 0xffffffffu), mx = sm8750_rpmh_proxy_arc(gMx.address, 0xffffffffu);
+        const kern_return_t cx = sm8750_rpmh_proxy_arc(kPasSoccp, gCx.address, 0), mx = sm8750_rpmh_proxy_arc(kPasSoccp, gMx.address, 0);
         say("soccp: CX/MX proxy votes taken back (kr %d, %d)", cx, mx);
         gCx = {}; gMx = {};
         return !cx && !mx;
@@ -1279,7 +1277,7 @@ bool soccpProxy(bool on) {
         say("soccp: cx.lvl/mx.lvl not found in cmd-db: no proxy votes, the start goes on at the rails' current levels");
         return false;
     }
-    const kern_return_t krc = sm8750_rpmh_proxy_arc(gCx.address, cx), krm = sm8750_rpmh_proxy_arc(gMx.address, mx);
+    const kern_return_t krc = sm8750_rpmh_proxy_arc(kPasSoccp, gCx.address, cx), krm = sm8750_rpmh_proxy_arc(kPasSoccp, gMx.address, mx);
     say("soccp: CX/MX proxy votes for the start: cx.lvl %#x level %u (kr %d), mx.lvl %#x level %u (kr %d)", gCx.address, cx, krc,
         gMx.address, mx, krm);
     return !krc && !krm;

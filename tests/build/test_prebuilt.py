@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline tests for prebuilt release packing, compliance gating, hydration, and preflight."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -175,7 +176,7 @@ class PrebuiltTests(unittest.TestCase):
             self.assertEqual(self.build['boot_parts'](hydrated, inputs),
                              [hydrated / 'boot-inputs/esp-shim.bin', hydrated / 'boot-inputs/erhai-hw.dtb'])
             self.assertEqual((hydrated / 'graphics.inputs.sha256').read_text(),
-                             f"{self.build['graphics_versions']()['graphics']}\nprebuilt")
+                             f"{self.build['graphics_version']()}\nprebuilt")
 
             # Verify repeat hydrate is an idempotent no-op.
             self.assertEqual(self.prebuilt['hydrate'](str(dist), inputs, hydrated, self.build), host_tools)
@@ -248,6 +249,13 @@ class PrebuiltTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'compliance gate failed'):
                     self.prebuilt['verify_clean_prebuilt'](dist)
 
+    def test_host_paths_of_a_root_user(self):
+        for text, expected in ((b'\0/private/var/root/testdata\0', 0), (b'\0/root/src/a.c\0', 1), (b'-I/root/src\0', 1)):
+            violations = []
+            with patch.object(Path, 'home', return_value=Path('/root')):
+                self.prebuilt['_scan_member_host_paths']('kernel', 'kernel.macho', io.BytesIO(text), violations)
+            self.assertEqual(len(violations), expected, text)
+
     def test_compliance_gate_rejects_apple_pgo_runtime_in_kernel_macho(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, _, dist = self._pack_fresh(Path(tmp))
@@ -274,6 +282,79 @@ class PrebuiltTests(unittest.TestCase):
             (dist / self.prebuilt['SUMS_NAME']).write_text(''.join(sums))
             with self.assertRaisesRegex(ValueError, 'does not match this repository checkout'):
                 self.prebuilt['hydrate'](str(dist), inputs, root / 'out', self.build)
+
+    def test_source_preflight_uses_container_compilers(self):
+        check = runpy.run_path(str(REPO / 'tools/build-support/preflight.py'))['check']
+        missing = ('make', 'cc', 'gcc-13', 'docker')
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(shutil, 'which', side_effect=lambda name: None if name in missing else f'/usr/bin/{name}'), \
+                patch.dict(check.__globals__, library=lambda name: name != 'elf', apple_members=lambda *_: []), \
+                patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, stdout='GNU tar\nstatically linked\n', stderr='')):
+            problems = check(Path(tmp), Path(tmp), self.build['PIN'], self.build['digest'])
+        self.assertIn('host: docker not found', '\n'.join(problems))
+        for dependency in ('make', 'cc', 'gcc-13', 'libelf.so.1'):
+            self.assertFalse(any(p.startswith(f'host: {dependency} not found') for p in problems), problems)
+
+    def test_guest_tools_for_project_and_inventory(self):
+        import trust_gate
+        support = REPO / 'tools/build-support'
+        volumes = runpy.run_path(str(support / 'volumes.py'))['build'].__globals__
+        desktop = runpy.run_path(str(support / 'desktop.py'))
+        real = runpy.run_path
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            work = output / 'volumes'
+            work.mkdir()
+            # Reuse the system disk so the first child builds Project without Apple inputs.
+            for name in ('disk.img', 'disk.json', 'scratch-disk.img'):
+                (work / name).touch()
+            built = work / 'built'
+            guest = work / 'tools/guest'
+
+            def prepare(workdir, inputs, pin, *, need_headers):
+                self.assertEqual(workdir, work)
+                self.assertFalse(need_headers)
+                return guest
+
+            def load(path):
+                if Path(path) == support / 'volumes.py':
+                    return volumes
+                if Path(path) == support / 'prebuilt.py':
+                    return self.prebuilt
+                return real(path)
+
+            for supplied in ('', str(output / 'release')):
+                def compile_tools(dest, inputs, build, *, guest_work):
+                    self.assertFalse(supplied)
+                    self.assertEqual(guest_work, work)
+                    return built
+
+                with self.subTest(supplied=supplied), \
+                        patch.dict(os.environ, APFS_PREBUILT_DIR=supplied, APFS_GUEST_ROOT='outside'), \
+                        patch.object(runpy, 'run_path', load), \
+                        patch.dict(volumes, prepare_guest=prepare), \
+                        patch.dict(self.prebuilt, build_host_tools=compile_tools):
+                    expected = supplied or str(built)
+                    with patch.object(subprocess, 'run', side_effect=RuntimeError('volume child')) as child, \
+                            self.assertRaisesRegex(RuntimeError, 'volume child'):
+                        volumes['build'](output, output, output / 'recipe', 0)
+                    self.assertEqual(child.call_args.args[0][2], 'Project')
+                    env = child.call_args.kwargs['env']
+                    self.assertEqual(env.get('APFS_PREBUILT_DIR'), expected)
+                    self.assertEqual(env['APFS_GUEST_ROOT'], str(guest))
+                    (work / 'scratch-project.img').touch()
+
+                    def scanner(_):
+                        self.assertEqual(os.environ['APFS_PREBUILT_DIR'], expected)
+                        self.assertEqual(os.environ['APFS_GUEST_ROOT'], str(guest))
+                        raise RuntimeError('scanner failed')
+
+                    with patch.object(trust_gate, 'prepare_scanner', scanner), \
+                            self.assertRaisesRegex(RuntimeError, 'scanner failed'):
+                        desktop['final_trustcache'](work, output)
+                    self.assertEqual(os.environ['APFS_PREBUILT_DIR'], supplied)
+                    self.assertEqual(os.environ['APFS_GUEST_ROOT'], 'outside')
 
     def test_preflight_prebuilt_mode_skips_xcode_kdk_compilers_and_docker(self):
         preflight = runpy.run_path(str(REPO / 'tools/build-support/preflight.py'))

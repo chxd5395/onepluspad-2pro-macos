@@ -27,6 +27,7 @@
 #include "Governor.h"
 #include "ClusterPolicy.h"
 #include "ThermalEnvelope.h"
+#include "Sm8750ThermalHid.h"
 using namespace sm8750thermal;
 
 extern "C" {
@@ -805,6 +806,7 @@ void Sm8750Thermal::startPolling() {
     IOLog("Sm8750Thermal: XO conversion %s\n", adcReady ? "available" : "unavailable");
     timer->setTimeoutMS(1);
     registerService();
+    sm8750_hid::publish<Sm8750ThermalHidService>(this, kThermalHidSensors);
 }
 #include "ThermalServiceStart.inc"
 

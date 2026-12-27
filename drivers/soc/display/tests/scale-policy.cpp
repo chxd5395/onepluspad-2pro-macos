@@ -65,8 +65,8 @@ static void testPlanPolicy()
     SwapLayers moveSwap;
     moveSwap.mask = 2;
     moveSwap.surface[1] = &cursorImg;
-    moveSwap.x1 = 108;
-    moveSwap.y1 = 124;
+    moveSwap.cursor.destination.x = 108;
+    moveSwap.cursor.destination.y = 124;
     Job cursorJob = pipe.swapJob(moveSwap, true, &change);
     const Rect cursorMoved{108, 124, 64, 64};
     Plan cursorOnly = gopscale::plan(fallbackPanel, cursorJob, geometry, cursorMoved, whole, true, true, false, false);
@@ -168,9 +168,47 @@ static void testBilinearScaler()
     }
 }
 
+// A white box with a half-transparent row above it, at the sizes the panel's display modes give a 2x cursor.
+static void testCursor()
+{
+    const uint32_t kWhite = 0xffffffffu, kHalf = 0x80808080u;
+    std::vector<uint32_t> image(64 * 48);
+    const Rect box{12, 8, 21, 30};
+    for (int32_t y = box.y; y < box.bottom(); ++y)
+        for (int32_t x = box.x; x < box.right(); ++x)
+            image[size_t(y) * 64 + size_t(x)] = y == box.y ? kHalf : kWhite;
+    const RowSource source{reinterpret_cast<const uint8_t *>(image.data()), 64 * 4, 64, 48, kFormatBGRA};
+
+    const BaseGeometry place = gopscale::cursorGeometry({{}, {300, -20, 0, 0}}, 64, 48);
+    CHECK(gopscale::sameSize(place) && place.source == panelRect(64, 48) && place.destination.x == 300 && place.destination.y == -20);
+    CHECK(gopscale::scaledGlyph({}, place).empty());
+
+    for (const Rect size : {Rect{0, 0, 85, 64}, Rect{0, 0, 57, 43}, Rect{0, 0, 128, 96}}) {
+        const BaseGeometry g = gopscale::cursorGeometry({panelRect(64, 48), size}, 64, 48);
+        CHECK(!gopscale::sameSize(g));
+        const Rect part = gopscale::scaledGlyph(box, g);
+        std::vector<uint32_t> rows(64 * 2), out(size_t(size.w) * size_t(size.h)), whole(out.size());
+        gopscale::scaleGlyph(out.data(), uint32_t(size.w), part, source, g, rows.data());
+        gopscale::scaleGlyph(whole.data(), uint32_t(size.w), panelRect(uint32_t(size.w), uint32_t(size.h)), source, g, rows.data());
+        double sum = 0;
+        for (int32_t y = 0; y < size.h; ++y)
+            for (int32_t x = 0; x < size.w; ++x) {
+                const uint32_t p = whole[size_t(y) * size_t(size.w) + size_t(x)], a = p >> 24;
+                const bool inside = x >= part.x && x < part.right() && y >= part.y && y < part.bottom();
+                CHECK(p == a * 0x01010101u);   // still premultiplied
+                CHECK(inside ? out[size_t(y - part.y) * size_t(size.w) + size_t(x - part.x)] == p : !p);
+                sum += a / 255.0;
+            }
+        const double rx = size.w / 64.0, ry = size.h / 48.0, area = (box.w * (box.h - 1) + box.w * 128 / 255.0) * rx * ry;
+        CHECK(sum > area * 0.98 && sum < area * 1.02);
+        CHECK(whole[size_t((box.y + box.h / 2) * ry) * size_t(size.w) + size_t((box.x + box.w / 2) * rx)] == kWhite);
+    }
+}
+
 int main()
 {
     testPlanPolicy();
+    testCursor();
     testBilinearScaler();
     std::printf("scaled retry, CPU bilinear fallback, no-VBL-spin and 200%% equivalence: %u failure(s)\n", failures);
     return failures ? 1 : 0;

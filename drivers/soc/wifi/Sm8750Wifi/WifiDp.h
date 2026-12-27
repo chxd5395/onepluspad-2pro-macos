@@ -147,6 +147,7 @@ struct DpStats {
   uint32_t relBySource[8] = {}, relRxdmaError[32] = {}, relReoError[32] = {}, relGroup = 0, relUnicast = 0;
   DpRelRecord rel[kDpRelRecords];   // the first kDpRelRecords releases
   uint32_t relRecorded = 0;
+  uint32_t groupRead = 0, groupMissed = 0, groupMissedKey = 0;   // the access point's group frames; the last missed one's key index
   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
   // transmit
   uint32_t txFrames = 0, txDirectFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0,
@@ -176,6 +177,7 @@ struct Dp {
   uint16_t reoReasmCookies[kDpReasmMaxBufs] = {};
   uint32_t reoReasmCount = 0;
   bool reoReasmFirst = false, reoReasmPoisoned = false;
+  uint8_t bssid[6] = {};           // the station's access point, for the group frames' counts
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
   uint32_t writes = 0;
   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
@@ -266,28 +268,6 @@ inline bool isOwnedLinkDesc(const Dp &dp, const uint8_t *e)
          addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
 }
 
-inline bool linkReturnFull(const Dp &dp)
-{
-  const CeRing &release = dp.linkReturn;
-  return (release.ours + 1) % release.entries == slotOf(release, load(release.theirs));
-}
-
-inline bool reoPending(const Dp &dp)
-{
-  if (!pending(dp.reo)) return false;
-  if (!linkReturnFull(dp)) return true;
-  const uint8_t *e = dp.reo.va + dp.reo.ours * dp.reo.words * 4;
-  return !isOwnedLinkDesc(dp, e);
-}
-
-inline bool reoExcPending(const Dp &dp)
-{
-  if (!pending(dp.reoExc)) return false;
-  if (!linkReturnFull(dp)) return true;
-  const uint8_t *e = dp.reoExc.va + dp.reoExc.ours * dp.reoExc.words * 4;
-  return !isOwnedLinkDesc(dp, e);
-}
-
 inline bool isOwnedLinkAddr(const Dp &dp, const uint8_t *bufAddr)
 {
   if (!dp.linkVa || !bufAddr) return false;
@@ -334,6 +314,22 @@ inline void pushLinkReturn(CeRing &release, uint32_t lo, uint32_t hi)
   put32(cmd + 8, kDpRelSrcSw | (kDpRelBmActPutInIdle << kDpRelBmActShift) | (kDpRelDescTypeMsduLink << kDpRelDescTypeShift));
   for (uint32_t w = 3; w < release.words; ++w) put32(cmd + w * 4, 0);
   release.ours = (release.ours + 1) % release.entries;
+}
+
+inline bool reoPending(const Dp &dp)
+{
+  if (!pending(dp.reo)) return false;
+  if (linkReturnFree(dp)) return true;
+  const uint8_t *e = dp.reo.va + dp.reo.ours * dp.reo.words * 4;
+  return !isOwnedLinkDesc(dp, e);
+}
+
+inline bool reoExcPending(const Dp &dp)
+{
+  if (!pending(dp.reoExc)) return false;
+  const uint8_t *e = dp.reoExc.va + dp.reoExc.ours * dp.reoExc.words * 4;
+  const uint32_t need = isOwnedLinkDesc(dp, e) ? countOwnedLinkChain(dp, e) : 0u;
+  return need == 0 || linkReturnFree(dp) >= need;
 }
 
 inline bool errDstPending(const Dp &dp)
@@ -873,6 +869,27 @@ inline bool isRfc1042Da(const uint8_t *frame)
   return frame[0] == 0xaa && frame[1] == 0xaa && frame[2] == 0x03 && frame[3] == 0x00 && frame[4] == 0x00 && frame[5] == 0x00;
 }
 
+inline bool sameMac(const uint8_t *a, const uint8_t *b)
+{
+  for (unsigned i = 0; i < 6; ++i)
+    if (a[i] != b[i]) return false;
+  return true;
+}
+
+// A buffer the receive DMA gave up with `error`: counted when it is a group frame of the access point's that did not decrypt.
+// Such a frame keeps its 802.11 header (on the tablet its address 2 is the BSSID) and its CCMP or TKIP one, with the key index.
+inline void countGroupMissed(Dp &dp, const uint8_t *va, uint32_t push, uint32_t error)
+{
+  if (push != kDpEntrPushErrDetected || error != kDpRxdmaErrDecrypt || !(get32(va + kRxDescInfo13) & kRxDescMcbc)) return;
+  const uint32_t pad = (get16(va + kRxDescInfo5) >> kRxDescL3PadShift) & kRxDescL3PadMask;
+  const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
+  const uint8_t *f = va + kRxDescBytes + pad;
+  const uint32_t header = kDot11HeaderBytes + ((f[0] & 0x80u) ? 2u : 0u);   // QoS data
+  if (length < header + kCcmpHdrBytes || !(f[4] & 1u) || !sameMac(f + 10, dp.bssid)) return;
+  ++dp.st.groupMissed;
+  dp.st.groupMissedKey = f[header + 3] >> 6;
+}
+
 // One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, Ethernet II, a length that
 // fits), then deliver(kind, frame, length, csumValid). `first`/`last` are the MSDU's place in its MPDU; WCN7860 decapsulates
 // each single-buffer A-MSDU subframe into its own 802.3 buffer. `allowAmsdu` is true on REO2SW1 and false on WBM2SW3; EAPOL,
@@ -914,6 +931,9 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
     }
     ++dp.st.rxFrames;
     dp.st.rxBytes += length;
+    // (while AWDL receives, its peers' group frames come here too)
+    if (group && (!(get32(va + kRxDescMpduInfo4) & kRxMpduAddr2Valid) || sameMac(va + kRxDescMpduAddr2, dp.bssid)))
+      ++dp.st.groupRead;
     if (eapol) {
       ++dp.st.rxEapol;
       dp.st.lastEapolLength = length;
@@ -1359,24 +1379,24 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
   // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
   // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's, its
   // manager kDpRbmIdleDescDev0) whose MSDU details carry the receive buffers, or, with buffer type MSDU, one receive buffer
-  // itself. Every such buffer goes back into the refill ring, and each owned link descriptor is returned to WBM's idle list via
-  // SW2WBM0 (ath12k wifi7/dp_rx.c:117-146, wifi7/hal_rx.c:535-546). If SW2WBM0 is full, leave the entry at r.ours so a later
-  // poll recycles its buffers and returns its descriptor once.
+  // itself. A frame of more than kDpMsdusPerLink buffers has a chain of link descriptors. Every such buffer goes back into the
+  // refill ring, and each owned link descriptor is returned to WBM's idle list via SW2WBM0 (ath12k wifi7/dp_rx.c:117-146,
+  // wifi7/hal_rx.c:535-546). If SW2WBM0 has no room for the whole chain, leave the entry at r.ours so a later poll recycles its
+  // buffers and returns its descriptors once.
   {
     CeRing &r = dp.reoExc;
     CeRing &release = dp.linkReturn;
     const uint32_t available = pending(r);
     const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
-    const uint32_t releaseTail = slotOf(release, load(release.theirs));
+    uint32_t releaseFree = linkReturnFree(dp);
     const uint32_t releaseStart = release.ours;
     bool moved = false;
     for (uint32_t i = 0; i < budget; ++i) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
       const uint32_t info0 = get32(e + 28);
       const bool isLink = (info0 & kDpReoBufTypeLinkDesc) != 0;
-      const bool owned = isOwnedLinkDesc(dp, e);
-      const uint32_t nextRelease = (release.ours + 1) % release.entries;
-      if (owned && nextRelease == releaseTail) {
+      const uint32_t ownedChain = isOwnedLinkDesc(dp, e) ? countOwnedLinkChain(dp, e) : 0u;
+      if (ownedChain > releaseFree) {
         ++dp.st.excLinkReturnFull;
         break;
       }
@@ -1399,26 +1419,28 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
         takeBack(e);
         continue;
       }
-      if (!owned) {
+      if (!ownedChain) {
         ++dp.st.excLinkForeign;
         continue;
       }
-      ++dp.st.excLinks;
-      const uint32_t index = cookieOf(e);
-      const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
-      for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
-        const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
-        if (!addrOf(info)) break;
-        takeBack(info);
+      uint32_t curLo = get32(e + 0), curHi = get32(e + 4);
+      for (uint32_t hop = 0; hop < ownedChain; ++hop) {
+        ++dp.st.excLinks;
+        const uint32_t index = curHi >> 12;
+        const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+        const uint32_t nextLo = get32(link + kDpLinkNextAt + 0);
+        const uint32_t nextHi = get32(link + kDpLinkNextAt + 4);
+        for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+          const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+          if (!addrOf(info)) break;
+          takeBack(info);
+        }
+        pushLinkReturn(release, curLo, curHi);
+        --releaseFree;
+        ++dp.st.excLinksReturned;
+        curLo = nextLo;
+        curHi = nextHi;
       }
-      uint8_t *cmd = release.va + release.ours * release.words * 4;
-      put32(cmd + 0, get32(e + 0));
-      put32(cmd + 4, get32(e + 4));
-      put32(cmd + 8, kDpRelSrcSw | (kDpRelBmActPutInIdle << kDpRelBmActShift) |
-                         (kDpRelDescTypeMsduLink << kDpRelDescTypeShift));
-      for (uint32_t w = 3; w < release.words; ++w) put32(cmd + w * 4, 0);
-      release.ours = nextRelease;
-      ++dp.st.excLinksReturned;
     }
     if (release.ours != releaseStart) {
       // Complete DMA reads of dp.linkVa and stores to release.va before releasing ownership via UMAC MMIO
@@ -1451,6 +1473,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
     };
     auto maybeDeliver = [&](const uint8_t *va, uint32_t rxdmaPush, uint32_t rxdmaErr, bool fatalErr, bool isFirst,
                             bool isLast, bool cont) {
+      if (va) countGroupMissed(dp, va, rxdmaPush, rxdmaErr);
       if (isFirst) resetErrAmsdu();
       if (fatalErr || !va) {
         resetErrAmsdu();
@@ -1517,7 +1540,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
           for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
             const uint8_t *det = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
             const uint64_t bus = addrOf(det);
-            if (!bus) continue;
+            if (!bus) break;   // the first empty slot ends the list (ath12k wifi7/hal_rx.c:304-312)
             const uint32_t cookie = cookieOf(det);
             const uint32_t msduInfo0 = get32(det + kDpLinkMsduInfoAt);
             const bool ours = cookie + 1 < kRxRefillEntries && bus == rx->refillBus[cookie];
@@ -1629,6 +1652,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       if (ours && rx->refillVa[cookie]) {
         const uint8_t *va = rx->refillVa[cookie];
         rec.descRead = true;
+        if (rec.source == kDpRelSrcRxdma) countGroupMissed(dp, va, rec.rxdmaPush, rec.rxdmaError);
         rec.info13 = get32(va + kRxDescInfo13);
         rec.length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
         const uint32_t pad = (get16(va + kRxDescInfo5) >> kRxDescL3PadShift) & kRxDescL3PadMask;

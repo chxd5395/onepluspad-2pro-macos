@@ -3,6 +3,13 @@
 #include "A830Regs.h"
 #include "AdrenoPM4.h"
 #include <string.h>
+#ifndef GPU_HOST_TEST
+#include "FrameTrace.h"
+extern "C" ErhaiTraceRing erhai_trace_gpu;
+#define RING_TRACE(...) ERHAI_TRACE(&erhai_trace_gpu,__VA_ARGS__)
+#else
+#define RING_TRACE(...) ((void)0)
+#endif
 
 /* struct a6xx_preempt_record (a6xx_gpu.h), gen8_cp_preemption_record (adreno_gen8.h): the head of a record; the rest is the CP's. */
 struct A830Rings::Record {
@@ -12,12 +19,12 @@ struct A830Rings::Record {
 
 IOReturn A830Rings::attach(const NativeAdrenoRingIo &io,const NativeAdrenoGpuBuffer *buffers,uint64_t ttbr0)
 {
-    if(!lock_.init() || !(alarm_=a830CallAllocate([](void *self,void *) {
+    if(!lock_.init() || !(alarm_=GpuCallAllocate([](void *self,void *) {
         A830Rings *const rings=static_cast<A830Rings *>(self);
         {GpuHeld held(rings->lock_);rings->alarm_at_=0;}
         rings->look();
     },this)))return kIOReturnNoMemory;
-    least_=a830NsToAbs(AheadNs);
+    least_=GpuNsToAbs(AheadNs);
     const auto cpu=[&](unsigned buffer) {return const_cast<void *>(buffers[buffer].cpu);};
     io_=io;
     io_.more_cookie=this;
@@ -70,17 +77,38 @@ void A830Rings::wipe()
     for(Record *record:record_)memset(static_cast<void *>(record),0,A830_PREEMPT_RECORD_BYTES);
 }
 
+IOReturn A830Rings::submit(unsigned on,uint32_t context,const GpuIb *ibs,unsigned count,uint32_t *seq)
+{
+    NativeAdrenoRing &ring=ring_[on];
+    size_t words=0;
+    const auto packet=[&](unsigned opcode,unsigned payload) {AdrenoPM4Type7(opcode,payload,&words_[words++]);};
+    for(unsigned i=0;i<count;++i) {
+        if(i && ibs[i].flags&GpuIbBegins)words+=ring.between(words_+words);
+        packet(A8XX_PM4_CP_INDIRECT_BUFFER,3);
+        words_[words++]=uint32_t(ibs[i].iova);words_[words++]=uint32_t(ibs[i].iova>>32);words_[words++]=ibs[i].dwords;
+    }
+    if(count)ring.useContext(context);
+    else {packet(A8XX_PM4_CP_NOP,1);words_[words++]=0;}
+    const IOReturn status=ring.submitFramed(words_,words,seq);
+    if(!status)RING_TRACE(kErhaiTraceGpuSubmit,*seq,context,on);
+    return status;
+}
+
 void A830Rings::enter(unsigned ring,uint64_t used)
 {
     GpuHeld held(lock_);
     if(ring==current_)working_=false;
-    const uint64_t start=least_-a830NsToAbs(AheadNs);
+    const uint64_t start=least_-GpuNsToAbs(AheadNs);
     __atomic_store_n(&used_[ring],used>start?used:start,__ATOMIC_RELAXED);
 }
 
 void A830Rings::look()
 {
     GpuHeld held(lock_);
+    for(unsigned r=0;r<Count;++r)if(const uint32_t fence=completed(r);fence!=traced_[r]) {
+        RING_TRACE(kErhaiTraceGpuRetire,fence,traced_[r],0);
+        traced_[r]=fence;
+    }
     if(stopped_ || (switching_ && !arrived()))return;
     uint64_t again=0;
     IOReturn status=ring_[current_].catchUp();
@@ -90,7 +118,7 @@ void A830Rings::look()
         __atomic_store_n(&failed_,true,__ATOMIC_RELEASE);
     } else if(again && (!alarm_at_ || again<alarm_at_)) {
         alarm_at_=again;
-        a830CallEnterDelayed(alarm_,again);
+        GpuCallEnterDelayed(alarm_,again);
     }
 }
 
@@ -103,7 +131,7 @@ void A830Rings::charge(uint64_t now)
 /* The ring the CP is to be on; again: when to ask next, for time alone changes the answer. */
 unsigned A830Rings::turn(uint64_t *again)
 {
-    const uint64_t now=a830Now(),ahead=a830NsToAbs(AheadNs);
+    const uint64_t now=GpuNow(),ahead=GpuNsToAbs(AheadNs);
     charge(now);
     const bool desktop=busy(Desktop),here=busy(current_);
     working_=current_!=Desktop && here;
@@ -116,7 +144,7 @@ unsigned A830Rings::turn(uint64_t *again)
     if(current_==Desktop) {
         if(!here || other==current_) {waiting_=0;return other;}
         if(!waiting_)waiting_=now;
-        *again=waiting_+a830NsToAbs(PatienceNs);
+        *again=waiting_+GpuNsToAbs(PatienceNs);
         return now>=*again?other:current_;
     }
     if(!here)return desktop?unsigned(Desktop):other;
@@ -135,13 +163,13 @@ IOReturn A830Rings::leave(unsigned to)
 {
     NativeAdrenoRing &ring=ring_[current_];
     next_=to;
-    if(working_ && to!=Desktop)__atomic_store_n(&used_[to],used_[to]+a830NsToAbs(InterruptNs),__ATOMIC_RELAXED);
+    if(working_ && to!=Desktop)__atomic_store_n(&used_[to],used_[to]+GpuNsToAbs(InterruptNs),__ATOMIC_RELAXED);
     record_[to]->wptr=ring_[to].give();
     if(io_.barrier(io_.cookie) || io_.write32(io_.cookie,A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE,1))return kIOReturnIOError;
     IOReturn status=ring.writeFenced(A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,smmu_iova_,2,A830_AHB_FENCE_STATUS_WRITEDROPPED1);
     if(!status)status=ring.writeFenced(A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR,record_iova_[to],2,
         A830_AHB_FENCE_STATUS_WRITEDROPPED1);
-    asked_=a830Now();
+    asked_=GpuNow();
     __atomic_store_n(&switching_,1u,__ATOMIC_RELEASE);
     if(!status)status=ring.writeFenced(A8XX_CP_CONTEXT_SWITCH_CNTL,A830_CP_CONTEXT_SWITCH_CNTL_VALUE,1,
         A830_AHB_FENCE_STATUS_WRITEDROPPED1);
@@ -156,14 +184,14 @@ bool A830Rings::arrived()
     if(io_.read32(io_.cookie,A8XX_CP_CONTEXT_SWITCH_CNTL,&cntl) ||
        cntl&(A8XX_CP_CONTEXT_SWITCH_CNTL_STOP|A8XX_CP_CONTEXT_SWITCH_CNTL_BUSY))return false;
     (void)io_.write32(io_.cookie,A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE,0);
-    const uint64_t now=a830Now();
+    const uint64_t now=GpuNow();
     charge(now);
     working_=false;
     __atomic_store_n(&current_,next_,__ATOMIC_RELEASE);
     __atomic_store_n(&switching_,0u,__ATOMIC_RELEASE);
-    until_=waiting_?now+a830NsToAbs(TurnNs):0;
+    until_=waiting_?now+GpuNsToAbs(TurnNs):0;
     waiting_=0;
-    const uint32_t us=uint32_t(a830AbsToNs(now-asked_)/1000);
+    const uint32_t us=uint32_t(GpuAbsToNs(now-asked_)/1000);
     if(times_.add(us))times_.longest=us;
     return true;
 }

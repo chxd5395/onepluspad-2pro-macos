@@ -43,4 +43,4 @@ sleep_in_ms = 120
 
 [display.hidpi]
 product_id = 0x8750
-scales_percent = [200, 250, 300, 350, 400]
+logical_sizes = [[720, 1584], [576, 1267], [480, 1056], [411, 905], [360, 792]]

@@ -32,9 +32,9 @@
 //             board file in 6 KiB segments with the right total/segment/end fields and the right bytes, the two microcodes by
 //             address, the trace configuration, the ready indication (level 5's gate), then with sm8750-wifi-mode=1 the options,
 //             the configuration (nine pipes, fourteen services, the shadow list with sm8750-wifi-shadow=1) and the mode;
-//   its faults: a refused request, a missing file, a region larger than the window (the "ask again smaller" form, and the smaller
-//             request answered), a response with the wrong transaction, an indication in the wrong step, and a timeout; the
-//             required trace configuration refused, unanswered or absent, each reported at its download step;
+//   its faults: a refused request, a missing file, a region larger than the window, a response with the wrong transaction, an
+//             indication in the wrong step, and a timeout; the required trace configuration refused, unanswered or absent, each
+//             reported at its download step;
 //   the board: the file identifier is the chip capability's board (0xff without one, the radio capability's only noted), the
 //             board file's kind from its own magic, bdwlan.elf for 0xff; every answer reaches the owner with its codes;
 //   the window: the plan's choice of group and bank, the table's descriptors and the translation of every block, the apply order
@@ -366,7 +366,7 @@ struct Firmware {
   uint32_t m3Bytes = 0, auxBytes = 0;
   std::vector<uint64_t> regionAddresses;
   std::vector<uint32_t> regionSizes;
-  unsigned memRequests = 0, respondEmpty = 0;
+  unsigned memRequests = 0;
   std::vector<uint32_t> shadow;
   unsigned pipes = 0, services = 0;
   uint32_t mode = 0xffffffffu;
@@ -582,15 +582,6 @@ struct Firmware {
       QmiTlvReader r = qmiTlvReader(m, 0x01);
       CHECK(!r.bad);
       const uint32_t count = uint32_t(qmiTake(r, 1));
-      if (!count) {
-        ++respondEmpty;
-        respond(m.transaction, m.message, 1, 0);   // the firmware refuses the empty form and asks again, smaller
-        const uint32_t sizes[2] = {kWlfwChunkLimit, 64 * 1024};
-        const uint32_t types[2] = {kMemHostDdr, kMemCaldb};
-        bigRegion = 0;
-        requestMemory(sizes, types, 2);
-        return;
-      }
       regionAddresses.clear();
       regionSizes.clear();
       for (uint32_t i = 0; i < count; ++i) {
@@ -1376,7 +1367,7 @@ static void testClient()
   CHECK(h.client.macs == 1 && h.client.voltageMv == 950 && h.client.otpVersion == 0x11 && h.client.fwCaps == 0x81);
   CHECK(h.client.fwStatus == 0x1234);
   // The memory the firmware asked for, and what it got.
-  CHECK(h.firmware.memRequests == 1 && h.firmware.respondEmpty == 0);
+  CHECK(h.firmware.memRequests == 1);
   CHECK(h.client.regionCount == 4 && h.client.regionBytes == (1u << 20) + (512u << 10) + (64u << 10) + (32u << 10));
   CHECK(h.client.regionGiven == (1u << 20) + (512u << 10) + (64u << 10));   // the board-file region is not ours to answer
   CHECK(h.client.regions[3].address == 0 && h.client.regions[3].type == kMemBdf);
@@ -1616,19 +1607,9 @@ static void testClientFaults()
     CHECK(h->client.error == kWlfwErrFile);
     delete h;
   }
-  {   // a region larger than the window: the empty form, then the smaller request answered
+  {   // a region the window has no room for: the level stops instead of leaving the firmware without the memory it asked for
     Host *h = linked();
     h->firmware.bigRegion = 32u << 20;   // more than the window the test gives
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
-    CHECK(h->run(128) == kWlfwStepDone);
-    CHECK(h->firmware.respondEmpty == 1 && h->firmware.memRequests == 2 && h->client.memRequests == 2);
-    CHECK(!h->client.memDelayed && h->client.regionCount == 2);
-    delete h;
-  }
-  {   // a region this driver must answer, smaller than the service's chunk limit (so there is no "ask again" fallback) and no
-      // room left in the window: the level stops instead of leaving the firmware without the memory it asked for
-    Host *h = linked();
-    h->arena.used = h->arena.bytes;   // nothing of the window is left
     CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
     CHECK(h->run() == kWlfwStepStopped);
     CHECK(h->client.error == kWlfwErrMemory && h->client.failedStep == kWlfwStepMemRequest);

@@ -115,6 +115,7 @@ public:
     virtual bool init() { return true; }
     virtual void free() {}
     bool attach(IOService *) { return true; }
+    void detach(IOService *) {}
     void registerService(unsigned = 0) { registered_ = true; }
     bool setProperty(const char *key, OSObject *value) {
         if (!key || !value) return false;

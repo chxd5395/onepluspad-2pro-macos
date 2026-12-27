@@ -386,6 +386,45 @@ inline uint32_t dot11BuildDeauth(uint8_t *f, uint32_t capacity, const uint8_t *o
   return bytes;
 }
 
+// An SA Query frame (802.11-2020 9.6.9): the category, the action and the transaction identifier.
+constexpr uint8_t kDot11Action = 0xd0;              // the management subtype "action"
+constexpr uint8_t kSaQueryCategory = 8, kSaQueryRequest = 0, kSaQueryResponse = 1;
+constexpr uint32_t kSaQueryBody = 4;
+constexpr uint32_t kSaQueryBytes = kDot11HeaderBytes + kCcmpHdrBytes + kSaQueryBody + kCcmpMicBytes;
+
+// Ours, protected as the deauthentication above is. Returns the frame's length.
+inline uint32_t dot11BuildSaQuery(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
+                                  uint8_t action, uint16_t id, uint64_t &txPn)
+{
+  using namespace dot11detail;
+  if (!f || capacity < kSaQueryBytes || !own || !bssid) return 0;
+  header(f, kDot11Action, bssid, own, bssid, seq);
+  f[1] |= 0x40u;
+  uint8_t *body = f + kDot11HeaderBytes;
+  dot11CcmpWriteIv(body, ++txPn);
+  body += kCcmpHdrBytes;
+  body[0] = kSaQueryCategory;
+  body[1] = action;
+  put16(body + 2, id);
+  for (uint32_t i = 0; i < kCcmpMicBytes; ++i) body[kSaQueryBody + i] = 0;
+  return kSaQueryBytes;
+}
+
+// A protected SA Query frame from the network to us; an unprotected one says nothing (802.11-2020 11.13).
+inline bool dot11ParseSaQuery(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid, uint8_t &action,
+                              uint16_t &id, uint64_t &pn)
+{
+  using namespace dot11detail;
+  if (!f || !own || !bssid || length < kSaQueryBytes || (f[0] & 0xfcu) != kDot11Action || !(f[1] & 0x40u)) return false;
+  for (unsigned i = 0; i < 6; ++i)
+    if (f[4 + i] != own[i] || f[10 + i] != bssid[i] || f[16 + i] != bssid[i]) return false;
+  const uint8_t *body = f + kDot11HeaderBytes + kCcmpHdrBytes;
+  if (body[0] != kSaQueryCategory || body[1] > kSaQueryResponse || !dot11CcmpReadPn(f + kDot11HeaderBytes, pn)) return false;
+  action = body[1];
+  id = uint16_t(get16(body + 2));
+  return true;
+}
+
 // The names the log gives the status and reason codes that matter for a first join (802.11's table; anything else is its
 // number alone).
 inline const char *dot11StatusName(uint16_t status)

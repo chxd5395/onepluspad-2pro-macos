@@ -81,9 +81,10 @@ struct KeyState {
     }
 };
 // Parse a hex byte sequence "<cmd> <payload...>" for dev-only cover report injection:
-// cmd 1 (8-byte boot keyboard report) or cmd 2 (4-byte consumer report).
-inline bool parseInjectReport(const char *s, size_t n, uint8_t &cmd, uint8_t (&data)[8]) {
-    uint8_t raw[9]={}; unsigned count=0; size_t i=0;
+// cmd 1 (8-byte boot keyboard report), cmd 2 (4-byte consumer report) or cmd 3 (the detached cover's touch report, 30 bytes with its ID).
+inline bool parseInjectReport(const char *s, size_t n, uint8_t (&raw)[30]) {
+    unsigned count=0; size_t i=0;
+    for(auto &b:raw) b=0;
     auto hex=[](char c)->int {
         if(c>='0' && c<='9') return c-'0';
         if(c>='a' && c<='f') return c-'a'+10;
@@ -93,18 +94,13 @@ inline bool parseInjectReport(const char *s, size_t n, uint8_t &cmd, uint8_t (&d
     while(i<n) {
         while(i<n && (s[i]==' ' || s[i]=='\t' || s[i]=='\n' || s[i]=='\r')) ++i;
         if(i==n) break;
-        if(count>=9 || i+1>=n) return false;
+        if(count>=sizeof(raw) || i+1>=n) return false;
         int hi=hex(s[i]), lo=hex(s[i+1]);
         if(hi<0 || lo<0) return false;
         raw[count++]=uint8_t((hi<<4)|lo);
         i+=2;
         if(i<n && s[i]!=' ' && s[i]!='\t' && s[i]!='\n' && s[i]!='\r') return false;
     }
-    if((raw[0]==1 && count==9) || (raw[0]==2 && count==5)) {
-        cmd=raw[0];
-        for(unsigned j=0;j<8;++j) data[j]=j+1<count?raw[j+1]:0;
-        return true;
-    }
-    return false;
+    return (raw[0]==1 && count==9) || (raw[0]==2 && count==5) || (raw[0]==3 && count==30);
 }
 }

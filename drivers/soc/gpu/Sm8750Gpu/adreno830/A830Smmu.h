@@ -175,6 +175,7 @@ private:
     uint32_t sync_timeouts_=0,sync_slowest_us_=0;
     uint32_t sacr_after_=0,sgfsr_after_=0,global_faults_=0,storms_=0;
     uint64_t sgfar_=0;uint32_t sgfsynr_[3]{};
+    uint64_t discarded_=0;                             /* the page discardPage() set, or 0 */
     int64_t aperture_x0_=0;uint32_t aperture_state_=0;   /* 0 not run, 1 granted, 2 refused (record only) */
     bool initialized_=false,surveyed_=false;
     int read32(uint32_t offset,uint32_t *value) const;
@@ -211,6 +212,7 @@ private:
     static IOReturn programmerVerify(void *,unsigned,const ArmSmmu4KStream *,size_t);
     static IOReturn programmerFault(void *,unsigned,const ArmSmmu4KStream *,size_t);
     static IOReturn programmerDisable(void *,unsigned);
+    static IOReturn programmerDiscard(void *,unsigned,uint64_t);
 public:
     A830Smmu()=default;
     A830Smmu(const A830Smmu &)=delete;
@@ -244,6 +246,9 @@ public:
     /* Read-only (the VM's attach, and the diagnostic patrol >= 1 s): every route claimed for cb is translate-to-cb with its exact
      * SMR, SCTLR.M is set and TTBR0 is what programContext wrote (TCR.EPD1 may have been cleared). */
     IOReturn verifyRoutes(unsigned cb);
+    /* What the enabled bank's leaves send to this page is read from it and never written (partially resident regions): the two address registers, then
+     * the bit in ACTLR, as Linux's qcom_adreno_smmu_set_prr_addr() and _bit(). restore() repeats it. kIOReturnUnsupported: the bit reads 0. */
+    IOReturn discardPage(unsigned cb,uint64_t physical);
     /* 4.5.7: the stream's S2CR to FAULT, its SMR kept valid. */
     IOReturn faultStream(const A830SmmuStream &stream);
     /* SCTLR = 0, TLBIALL, TLBSYNC (the bank stops counting as enabled first). */

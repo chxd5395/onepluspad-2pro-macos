@@ -415,7 +415,10 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
             sm8750_contract_fail(c, c->pending_error, 1); return -1;
         }
         if (c->stage == Sm8750ContractStatus && !c->initialized) c->initialized = 1;
-        if (c->stage == Sm8750ContractCommit) { sm8750_contract_publish(c, now_ms); return 2; }
+        if (c->stage == Sm8750ContractCommit) {
+            if (c->connector_event) { c->stage = Sm8750ContractStatus; c->stage_pdos = 0; return 2; }
+            sm8750_contract_publish(c, now_ms); return 2;
+        }
         return notify_resolved ? 2 : 1;
     }
     if (!(cci & (1u << 31))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }

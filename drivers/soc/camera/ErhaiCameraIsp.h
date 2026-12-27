@@ -333,12 +333,13 @@ static inline void erhaiIspRefine4(const float *in, uint32_t n, size_t inStep, f
   out[(n - 1u) * 4u * outStep] = in[(n - 1u) * inStep];
 }
 
-static inline void erhaiIspShadingPrepare(const ErhaiIspShadingTable *t, int rotate180, uint32_t w, uint32_t h,
-                                          float sensorGain, uint32_t exposure, const ErhaiIspAwbState *awb,
-                                          ErhaiIspShading *s)
+static inline int erhaiIspShadingPrepare(const ErhaiIspShadingTable *t, int rotate180, uint32_t w, uint32_t h,
+                                         float sensorGain, uint32_t exposure, const ErhaiIspAwbState *awb,
+                                         ErhaiIspShading *s)
 {
   const float strength =
       erhaiIspShadingStrength(t, awb->initialized ? sensorGain * awb->missing : sensorGain, exposure);
+  if (!(strength > 0.0f)) return 0;
   // The stock tuning's white points at 4000 K and at 2856 K (refPtV1) give 1.1 and 1.9 as this white balance reports them.
   float warm = 0.0f;
   if (t->warm && awb->initialized) warm = (awb->gainB / awb->gainR - 1.1f) / (1.9f - 1.1f);
@@ -369,6 +370,7 @@ static inline void erhaiIspShadingPrepare(const ErhaiIspShadingTable *t, int rot
   for (uint32_t k = 1; k + 1u < kErhaiShadingCols; ++k)
     s->pair[k] = (uint16_t)ceilf(((float)k - s->u0) / s->du);
   s->pair[kErhaiShadingCols - 1u] = (uint16_t)(w / 2u);
+  return 1;
 }
 
 // Apply the gains to output row y, whose first site has this Bayer phase. A clipped site stays at the clipping level.
@@ -1115,12 +1117,12 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
   if (erhaiIspCropRect(srcW, srcH, dstW, dstH, &cropX, &cropY, &cropW, &cropH) != 0) return -1;
 
   ErhaiIspShading shading;
-  if (table) erhaiIspShadingPrepare(table, rotate180, srcW, srcH, sensorGain, exposure, awb, &shading);
+  const int shaded = table && erhaiIspShadingPrepare(table, rotate180, srcW, srcH, sensorGain, exposure, awb, &shading);
 
   const uint32_t strips = 6u;
   const uint32_t effBayer = rotate180 ? (bayer ^ 3u) : bayer;
   ErhaiIspUnpackJob ujob = {raw, lin, srcW, srcH, srcStride, black, rotate180, effBayer,
-                            table ? &shading : NULL, strips};
+                            shaded ? &shading : NULL, strips};
 #ifdef __APPLE__
   dispatch_apply_f(strips, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ujob, erhaiIspUnpackStrip);
 #else

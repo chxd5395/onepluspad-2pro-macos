@@ -56,7 +56,7 @@ open(STDOUT, '>', '/dev/console') or die "console: $!";
 $| = 1;
 
 my @services = qw(WindowServer loginwindow Dock Finder SystemUIServer opendirectoryd fskitd logd cryptexd apsd);
-my (%read_file, %incomplete, %reported);
+my (%read_file, %incomplete, %reported, %deferred);
 my $last_window_pid = 0;
 my $window_exits = 0;
 my $budget = 6144;
@@ -187,16 +187,27 @@ sub new_reports {
         $read_file{$path} = 1;
         next unless $body;
         my $name = $body->{procName} // $header->{app_name} // $header->{name};
-        next unless defined $name;
-        next if $reported{$name}++;
-        my $available = $budget - (($name eq 'WindowServer' || $reported{WindowServer}) ? 0 : $window_reserve);
+        next if !defined $name || $reported{$name};
+        my $reserve = ($name eq 'WindowServer' || $reported{WindowServer}) ? 0 : $window_reserve;
+        my $available = $budget - $reserve;
         my $summary = crash_summary($body, $name);
-        for my $line (split /(?<=\n)/, $summary) {
+        my @lines = split /(?<=\n)/, $summary;
+        if (length($lines[0]) > $available) {
+            # Defer until WindowServer crashes and releases its reserve; do not re-read on unrelated polls.
+            $deferred{$path} = 1 if $reserve && length($lines[0]) <= $budget;
+            next;
+        }
+        $reported{$name} = 1;
+        for my $line (@lines) {
             last if length($line) > $available;
             print $line;
             $available -= length($line);
             $budget -= length($line);
             $emitted = 1;
+        }
+        if ($name eq 'WindowServer' && %deferred) {
+            delete $read_file{$_} for keys %deferred;
+            %deferred = ();
         }
     }
     %incomplete = %next_incomplete;
@@ -238,6 +249,16 @@ sub window_exit_log {
     print "ERHAI-WS-LOG lines=", scalar(@tail), " wait_status=$status\n";
 }
 
+# Login waits without a limit for Apple's account updater, which runs after a change of macOS. One that is still there
+# after five minutes has hung: record where, and end it so that the desktop comes up.
+sub end_hung_updater {
+    my ($pid) = @_;
+    my $report = '/Library/Logs/DiagnosticReports/UserAccountUpdater-hang.txt';
+    system('/usr/bin/perl', '-e', 'alarm 30; exec @ARGV', '/usr/bin/sample', $pid, '2', '-file', $report);
+    print "ERHAI-LOGIN account updater $pid hung, ended: $report\n";
+    kill 'KILL', $pid;
+}
+
 if ($watch && open(my $limits, '-|', '/usr/sbin/sysctl', 'kern.maxvnodes', 'kern.maxproc',
                   'kern.maxfiles', 'kern.maxfilesperproc', 'kern.nbuf')) {
     my @values = <$limits>;
@@ -248,9 +269,10 @@ if ($watch && open(my $limits, '-|', '/usr/sbin/sysctl', 'kern.maxvnodes', 'kern
 my $next = clock_gettime(CLOCK_MONOTONIC);
 my $last_sample = $next;
 my $healthy_passes = 0;
+my $updater_passes = 0;
 while (1) {
     my %running;
-    my ($window_pid, $sampled) = (0, 0);
+    my ($window_pid, $updater_pid, $sampled) = (0, 0, 0);
     if (open(my $ps, '-|', '/bin/ps', '-Aww', '-o', 'pid=,comm=')) {
         while (<$ps>) {
             chomp;
@@ -259,6 +281,7 @@ while (1) {
             $name =~ s{.*/}{};
             $running{$name} = 1;
             $window_pid = $pid if $name eq 'WindowServer';
+            $updater_pid = $pid if $name eq 'UserAccountUpdater';
         }
         $sampled = close $ps;
     }
@@ -282,6 +305,11 @@ while (1) {
     }
     my $reported_now = new_reports();
     last unless $watch;
+    $updater_passes = $updater_pid ? $updater_passes + 1 : 0;
+    if ($updater_passes > 20) {
+        end_hung_updater($updater_pid);
+        $updater_passes = 0;
+    }
     if ($sampled && $running{WindowServer} && $running{Dock} && $running{Finder} && $running{SystemUIServer}
         && !$window_exited && !$reported_now && !%incomplete) {
         ++$healthy_passes;

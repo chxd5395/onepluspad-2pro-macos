@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <string>
 #include <vector>
 
 #include "EncHostFixture.h"
@@ -62,10 +63,13 @@ static unsigned gAcquireBusyCalls = 0;
 static std::vector<std::pair<uint32_t, uint64_t>> gHeldRawQueue;
 static std::vector<uint64_t> gReadyTokens;
 static std::vector<uint32_t> gSubmittedColorInfos;
+static std::vector<sm8750video::session::EncFrame> gSubmittedOptions;
+static sm8750video::session::EncParams gParams;
 static unsigned gSubmittedFrames = 0;
 static unsigned gClosedCount = 0;
 static FakeSurface gFakeSurface;
 static unsigned gLookups = 0, gRefusals = 0, gHeld = 0, gLocks = 0, gUnlocks = 0, gForeignRaw = 0;
+static IOReturn gNextLockResult = kIOReturnSuccess;
 static void *gLookupTask = nullptr;
 static uint32_t gLockOptions = ~0u;
 
@@ -93,6 +97,7 @@ void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false,
   for (int i = 0; i < 4; ++i) gRawBusy[i] = false;
   gReadyTokens.clear();
   gSubmittedColorInfos.clear();
+  gSubmittedOptions.clear();
   gSubmittedFrames = 0;
   gFakeSurface.id = 77;
   gFakeSurface.width = 320;
@@ -102,6 +107,7 @@ void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false,
   gFakeSurface.data.assign(gFakeSurface.allocOffset, 0xee);
   gFakeSurface.data.resize(gFakeSurface.allocOffset + (main10 ? 768 : 384) * 360, 0x55);
   gLookups = gRefusals = gLocks = gUnlocks = gForeignRaw = 0;
+  gNextLockResult = kIOReturnSuccess;
   gLookupTask = nullptr;
   gLockOptions = ~0u;
 }
@@ -189,7 +195,9 @@ IOReturn deviceLockSurface(OSObject *, uint32_t options)
 {
   ++host_stub::gLocks;
   host_stub::gLockOptions = options;
-  return kIOReturnSuccess;
+  const IOReturn rc = host_stub::gNextLockResult;
+  host_stub::gNextLockResult = kIOReturnSuccess;
+  return rc;
 }
 IOReturn deviceUnlockSurface(OSObject *, uint32_t options)
 {
@@ -268,8 +276,9 @@ int sm8750_video_native_enc_prepare(uint32_t session, const sm8750video::session
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   if (!params || session != host_stub::gActiveSid) return -22;
   if (!host_stub::gGeom.configure(params->width, params->height, params->stage1,
-                                  params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth))
+                                  params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth, params->ltrCount))
     return -22;
+  host_stub::gParams = *params;
   host_stub::gActiveHevc = params->hevc;
   host_stub::gActiveDepth = params->bitDepth;
   for (int i = 0; i < 4; ++i) {
@@ -303,7 +312,7 @@ void sm8750_video_native_enc_abort_input(uint32_t session, uint32_t index)
   if (session == host_stub::gActiveSid && index < 4) host_stub::gRawBusy[index] = false;
 }
 
-int sm8750_video_native_enc_submit_input(uint32_t session, uint32_t index, uint64_t token, bool, uint32_t, int32_t, uint32_t dynamicColorInfo)
+int sm8750_video_native_enc_submit_input(uint32_t session, uint32_t index, uint64_t token, const sm8750video::session::EncFrame *frame)
 {
   bool wake = false;
   {
@@ -312,7 +321,8 @@ int sm8750_video_native_enc_submit_input(uint32_t session, uint32_t index, uint6
     const auto &raw = host_stub::gRawArena[index];
     if (raw.empty() || raw[0] == 0xee || std::count(raw.begin(), raw.end(), 0x55) == 0) ++host_stub::gForeignRaw;
     ++host_stub::gSubmittedFrames;
-    host_stub::gSubmittedColorInfos.push_back(dynamicColorInfo);
+    host_stub::gSubmittedColorInfos.push_back(frame->colorInfo);
+    host_stub::gSubmittedOptions.push_back(*frame);
     if (host_stub::gHoldRawOnSubmit) {
       host_stub::gHeldRawQueue.push_back({index, token});
     } else {
@@ -699,6 +709,9 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     w.raw(cc(",dur"), cc("=tim"), dur, 24);
     uint8_t inUuid[16] = {0xaa, 0xbb, uint8_t(f + 1)};
     w.uuid(cc(",uui"), inUuid);
+    Plist options;
+    const int forceKey = options.string("EncoderForceKeyframe"), yes = options.boolean(true);
+    if (f == 1) w.plist(cc(",fpr"), options, options.dict(&forceKey, &yes, 1));
     const uint32_t sid = host_stub::gFakeSurface.id;
     assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
     if (f == 0 && !largeFragmented) {
@@ -739,6 +752,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     assert(host_stub::gSubmittedColorInfos.size() == 2);
     assert(host_stub::gSubmittedColorInfos[0] == 0);
     assert((host_stub::gSubmittedColorInfos[1] & (1u << 25)) != 0);
+    assert(!host_stub::gSubmittedOptions[0].key && host_stub::gSubmittedOptions[1].key);
   }
 
   // 8. einv + -enc clean teardown.
@@ -821,6 +835,69 @@ void testForeignSurfaceRefused()
   assert(host_stub::gSubmittedFrames == 0 && host_stub::gLocks == 0 && host_stub::gHeld == 0);
 }
 
+// A surface whose deviceLockSurface() fails is never read or submitted and never unlocked.
+void testSurfaceLockFailureRefused()
+{
+  host_stub::reset();
+  host_stub::gNextLockResult = kIOReturnNotFound;
+  Transport t;
+  t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 2469};
+  const uint8_t uuid[16] = {8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8};
+  uint64_t req = 1;
+  size_t cursor = 0;
+  {
+    uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
+    w.header(cc("+enc"), FlagRequest, uuid, req++);
+    w.plist(cc(",cid"), p, p.string(kAvcEncoderId));
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("esta"), FlagRequest, uuid, req++);
+    uint8_t dim[8]; put32(dim, 320); put32(dim + 4, 240);
+    w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    t.pumpGuestReplies(cursor);
+    assert(t.gotEstaOk);
+  }
+  {
+    uint8_t buf[512]; Writer w(buf, sizeof buf);
+    w.header(cc("efrm"), FlagRequest, uuid, req++);
+    w.s64(cc(",frm"), 1000);
+    uint8_t pts[24] = {}, dur[24] = {};
+    put32(pts + 8, 90000); put32(pts + 12, 1);
+    put64(dur, 3000); put32(dur + 8, 90000); put32(dur + 12, 1);
+    w.raw(cc(",pts"), cc("=tim"), pts, 24);
+    w.raw(cc(",dur"), cc("=tim"), dur, 24);
+    const uint8_t inUuid[16] = {0xdd, 2};
+    w.uuid(cc(",uui"), inUuid);
+    const uint32_t sid = host_stub::gFakeSurface.id;
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
+  }
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("ecfr"), FlagRequest, uuid, req++);
+    uint8_t inv[24] = {};
+    w.raw(cc(",pts"), cc("=tim"), inv, 24);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+  const auto lim = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  int err = 0;
+  while (!err && std::chrono::steady_clock::now() < lim) {
+    {
+      std::lock_guard<std::mutex> lk(t.mtx);
+      err = t.lastErr;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  assert(err == -12909);  // kBadData, the failed input read
+  sm8750_video_vtenc_destroy(&t.sessionSlot);
+  std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
+  assert(host_stub::gLookups == 1 && host_stub::gRefusals == 0);
+  assert(host_stub::gLocks == 1 && host_stub::gUnlocks == 0);
+  assert(host_stub::gSubmittedFrames == 0 && host_stub::gHeld == 0);
+}
+
 void testHardwareBusyFallback()
 {
   host_stub::reset(true, false, false);
@@ -853,6 +930,136 @@ void testHardwareBusyFallback()
 }
 
 } // namespace
+
+// The host answers esta with the pixel formats it takes (Epba), or refuses the size at once.
+void testFrameSizes()
+{
+  const struct { uint32_t w, h; bool ok; } sizes[] = {
+    {4480, 2520, true}, {2160, 3840, true}, {8192, 4352, true}, {8192, 4354, false}, {8194, 4320, false}, {126, 128, false},
+  };
+  for (const auto &size : sizes) {
+    host_stub::reset(false, false, false, false);
+    Transport t;
+    t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 5678};
+    const uint8_t uuid[16] = {3};
+    {
+      uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
+      w.header(cc("+enc"), FlagRequest, uuid, 1);
+      w.plist(cc(",cid"), p, p.string(kHevcEncoderId));
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    }
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("esta"), FlagRequest, uuid, 2);
+    uint8_t dim[8]; put32(dim, size.w); put32(dim + 4, size.h);
+    w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    {
+      std::lock_guard<std::mutex> lk(t.mtx);
+      const auto &last = t.msgs.back().bytes;
+      Header h; int32_t err = 0;
+      assert(header(last.data(), uint32_t(last.size()), h));
+      assert(size.ok ? h.type == cc("Epba")
+                     : h.type == cc("esta") && paramS32(last.data(), uint32_t(last.size()), cc(",err"), err) && err == -12910);
+    }
+    sm8750_video_vtenc_destroy(&t.sessionSlot);
+  }
+}
+
+// The low-latency rate control sets type and quantiser of every frame and waits for each one, with the list of pictures.
+void testClientRateControl()
+{
+  host_stub::reset();
+  Transport t;
+  t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 5679};
+  const uint8_t uuid[16] = {4};
+  uint64_t req = 1;
+  size_t cursor = 0;
+  uint8_t buf[1024];
+  auto send = [&](const Writer &w, const uint32_t *surface = nullptr) {
+    return sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), surface, surface ? 1 : 0);
+  };
+  {
+    Writer w(buf, sizeof buf); Plist p;
+    w.header(cc("+enc"), FlagRequest, uuid, req++);
+    w.plist(cc(",cid"), p, p.string(kAvcEncoderId));
+    assert(send(w) == 0);
+  }
+  // As VideoToolbox does: only a property of the encoder's list is passed on.
+  std::string listed;
+  {
+    Writer w(buf, sizeof buf);
+    w.header(cc("esup"), FlagRequest, uuid, req++);
+    assert(send(w) == 0);
+    std::lock_guard<std::mutex> lk(t.mtx);
+    listed.assign(t.msgs.back().bytes.begin(), t.msgs.back().bytes.end());
+  }
+  for (const char *key : {"EnableUserRefForFacetime", "UseLongTermReference"}) {
+    assert(listed.find(key) != std::string::npos);
+    Writer w(buf, sizeof buf); Plist pk, pv;
+    w.header(cc("eset"), FlagRequest, uuid, req++);
+    w.plist(cc(",key"), pk, pk.string(key));
+    w.plist(cc(",val"), pv, pv.boolean(true));
+    assert(send(w) == 0);
+  }
+  {
+    Writer w(buf, sizeof buf);
+    w.header(cc("esta"), FlagRequest, uuid, req++);
+    uint8_t dim[8]; put32(dim, 320); put32(dim + 4, 240);
+    w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
+    assert(send(w) == 0);
+    t.pumpGuestReplies(cursor);
+    assert(t.gotEstaOk);
+  }
+  auto frame = [&](int f, int type, int qp, int reference) {
+    Writer w(buf, sizeof buf); Plist p;
+    w.header(cc("efrm"), FlagRequest, uuid, req++);
+    w.s64(cc(",frm"), 1000 + f);
+    uint8_t time[24] = {};
+    put64(time, uint64_t(f * 3000)); put32(time + 8, 90000); put32(time + 12, 1);
+    w.raw(cc(",pts"), cc("=tim"), time, 24);
+    w.raw(cc(",dur"), cc("=tim"), time, 24);
+    const uint8_t input[16] = {0xee, uint8_t(f + 1)};
+    w.uuid(cc(",uui"), input);
+    const int name = p.string("ReferenceFrameNumDriver"), number = p.integer(reference);
+    const int picture = p.dict(&name, &number, 1);
+    const int keys[] = {p.string("UserFrameType"), p.string("SliceQP"), p.string("AttachDPB"), p.string("ReferenceL0")};
+    const int vals[] = {p.integer(type), p.integer(qp), p.boolean(true), p.array(&picture, 1)};
+    w.plist(cc(",fpr"), p, p.dict(keys, vals, type == 1 ? 4 : 3));
+    const uint32_t sid = host_stub::gFakeSurface.id;
+    return send(w, &sid);
+  };
+  for (int f = 0; f < 3; ++f) {
+    assert(frame(f, f ? 1 : 3, 30 + f, f - 1) == 0);
+    t.gotEcfrOk = false;
+    Writer w(buf, sizeof buf);
+    w.header(cc("ecfr"), FlagRequest, uuid, req++);
+    uint8_t inv[24] = {};
+    w.raw(cc(",pts"), cc("=tim"), inv, 24);
+    assert(send(w) == 0);
+    const auto lim = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!t.gotEcfrOk && std::chrono::steady_clock::now() < lim) {
+      t.pumpGuestReplies(cursor);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(t.gotEcfrOk && t.eemtFinalCount == unsigned(f + 1));
+    std::lock_guard<std::mutex> lk(t.mtx);
+    unsigned lists = 0;
+    for (const auto &m : t.msgs) {
+      const std::string text(m.bytes.begin(), m.bytes.end());
+      lists += text.find("DecodedPictureBuffer") != std::string::npos;
+    }
+    assert(lists == unsigned(f + 1));
+  }
+  assert(frame(3, 1, 33, 0) == -12902); // frame 0 is gone after frame 1
+  {
+    std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
+    const auto &p = host_stub::gParams;
+    assert(p.rateControl == 3 && p.stage1 && p.gopFrames == INT32_MAX && p.ltrCount == 2 && !p.layers);
+    const auto &o = host_stub::gSubmittedOptions;
+    assert(o.size() == 3 && o[0].key && !o[1].key && !o[2].key && o[0].qp == 30 && o[1].qp == 31 && o[2].qp == 32);
+  }
+  sm8750_video_vtenc_destroy(&t.sessionSlot);
+}
 
 void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
 {
@@ -1016,9 +1223,12 @@ int main()
   testPipelinedTwoSlotWaitAndMixedRange(false);
   testPipelinedTwoSlotWaitAndMixedRange(true);
   testHardwareBusyFallback();
+  testClientRateControl();
+  testFrameSizes();
   testForeignSurfaceRefused();
+  testSurfaceLockFailureRefused();
   sm8750video::vtsurface::releaseSurfaceRoot();
   std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC8+HEVC10 unfragmented + >16KiB fragmented + busy-fallback"
-              " + foreign surface refused)\n");
+              " + frame sizes + foreign surface refused)\n");
   return 0;
 }

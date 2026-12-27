@@ -53,7 +53,7 @@ struct FakeHal {
         evWrite = 0;
       }
       v &= ~DCTL_CSFTRST;
-      if (v & DCTL_RUN_STOP) regs[DSTS] &= ~DSTS_DEVCTRLHLT; else regs[DSTS] |= DSTS_DEVCTRLHLT;
+      if (!holdHalt && (v & DCTL_RUN_STOP)) regs[DSTS] &= ~DSTS_DEVCTRLHLT; else regs[DSTS] |= DSTS_DEVCTRLHLT;
     }
     regs[off] = v;
   }
@@ -69,6 +69,14 @@ struct FakeHal {
       return;
     }
     uint32_t result = v & ~DEPCMD_CMDACT;
+    if (failCmd && c.command == failCmd && (failCmdPhys == 99 || phys == failCmdPhys)) {
+      const uint32_t st = failCmdStatus ? failCmdStatus : 2u;
+      failCmd = 0;
+      failCmdPhys = 99;
+      failCmdStatus = 0;
+      regs[b + 12] = (result & 0xffff0fffu) | (st << 12);   // non-timeout DEPCMD error status
+      return;
+    }
     switch (c.command) {
     case CMD_STARTTRANSFER:
       assert(!eps[phys].active);
@@ -94,6 +102,9 @@ struct FakeHal {
   // and once a command is stuck every later one is (inferred: energy-e4 after the replug); a bus reset drops a held SETUP but not a
   // stuck command; DCTL.CSFTRST clears it all.
   bool fsm = false, owes = false, stuck = false;
+  uint32_t failCmd = 0, failCmdStatus = 0;
+  unsigned failCmdPhys = 99;
+  bool holdHalt = false;
   std::string held;
   unsigned softResets = 0, stuckCmds = 0;
   void deliverHeld()
@@ -1306,7 +1317,8 @@ static void wedgeScenarios(bool quiet)
     h.now += 1500000;
     step(g);
     step(g);
-    CHECK(h.cmds.size() == wedgedAt && g.stats.cmdSkipped >= 1);   // nothing on top of the stuck command
+    CHECK(h.cmds.size() == wedgedAt);   // nothing on top of the stuck command
+    CHECK(g.inBusy(0) && h.tx[0] == "more");
     const unsigned resets = g.stats.resets, setups = g.stats.setups, links = h.linkEvents;
     uint32_t waited = 0;
     CHECK(g.recover(true, &waited));
@@ -1316,6 +1328,96 @@ static void wedgeScenarios(bool quiet)
     CHECK((h.regs[DCTL] & DCTL_RUN_STOP) && h.eps[0].active && h.trbType(0) == TRBCTL_CONTROL_SETUP);
     enumerate(h, g, 7);
     CHECK(g.stats.resets == resets + 1);
+    // Queued "more" survived recovery; complete it so in0 is idle before the second wedge test.
+    const unsigned in0 = physOf(bulkEp(0), true);
+    CHECK(h.eps[in0].active && h.complete(in0) == "more");
+    step(g);
+    CHECK(!g.inBusy(0));
+    // A failed init() or run() after softReset() must keep wedged_ set and not count a recovery.
+    {
+      h.stuck = true;
+      h.tx[0] = "wedge2";
+      step(g);
+      CHECK(g.wedged());
+      const unsigned prevRec = g.stats.recoveries;
+      // Case A: non-timeout DEPCMD error during init().
+      h.failCmd = CMD_DEPSTARTCFG;
+      CHECK(!g.recover(true, &waited));
+      CHECK(g.wedged() && g.stats.recoveries == prevRec);
+      // Case B: init() succeeds, but DSTS_DEVCTRLHLT stays set during run(50).
+      FakeHal sh;
+      sh.fsm = true;
+      G sg{};
+      boot(sh, sg, false);
+      enumerate(sh, sg, 11);
+      sh.stuck = true;
+      sh.tx[0] = "wedge3";
+      step(sg);
+      CHECK(sg.wedged());
+      sh.holdHalt = true;
+      CHECK(!sg.recover(true, &waited));
+      CHECK(sg.wedged() && sg.stats.recoveries == 0);
+      sh.holdHalt = false;
+      CHECK(sg.recover(true, &waited));
+      CHECK(!sg.wedged() && sg.stats.recoveries == 1);
+    }
+  }
+  // Confirmed CMD_STARTTRANSFER rejection (status 1 = NO_RESOURCE) releases busy without issuing a stale ENDTRANSFER,
+  // while a CMDACT timeout leaves ownership retained until reset and marks the gadget wedged.
+  {
+    FakeHal h;
+    G g{};
+    boot(h, g, false);
+    enumerate(h, g, 9);
+    const unsigned in0 = physOf(bulkEp(0), true);
+    h.tx[0] = "ok";
+    step(g);
+    CHECK(h.eps[in0].active && h.complete(in0) == "ok");
+    step(g);
+    CHECK(!g.inBusy(0));
+    const size_t cmdMark = h.cmds.size();
+    const unsigned prevCmdErrors = g.stats.cmdErrors;
+    h.failCmd = CMD_STARTTRANSFER;
+    h.failCmdPhys = in0;
+    h.failCmdStatus = 1;
+    h.tx[0] = "failstart";
+    step(g);
+    bool sawStaleEnd = false;
+    for (size_t i = cmdMark; i < h.cmds.size(); ++i)
+      if (h.cmds[i].phys == in0 && h.cmds[i].command == CMD_ENDTRANSFER) sawStaleEnd = true;
+    CHECK(!sawStaleEnd && !g.wedged());
+    CHECK(g.stats.startErrors == 1 && g.stats.cmdErrors == prevCmdErrors + 1);
+    CHECK(((g.stats.lastCmdFailure >> 16) & 0xf) == CMD_STARTTRANSFER && (g.stats.lastCmdFailure & 0xffff) == 1);
+    CHECK(!g.inBusy(0) && g.takeInUnconfirmed(0) == 9);
+    h.tx[0] = "after";
+    step(g);
+    CHECK(h.eps[in0].active && h.complete(in0) == "after");
+    step(g);
+    CHECK(!g.inBusy(0));
+    // Timeout case: CMDACT stays set, gadget wedges, no stale ENDTRANSFER, and busy stays set until reset.
+    const size_t tMark = h.cmds.size();
+    h.fsm = true;
+    h.stuck = true;
+    h.tx[0] = "timedout";
+    step(g);
+    bool sawTimeoutEnd = false;
+    for (size_t i = tMark; i < h.cmds.size(); ++i)
+      if (h.cmds[i].phys == in0 && h.cmds[i].command == CMD_ENDTRANSFER) sawTimeoutEnd = true;
+    CHECK(!sawTimeoutEnd && g.wedged() && g.inBusy(0));
+    // EP0 OUT DATA START timeout: restartControl() must not clear busy or overwrite EP0's TRB before reset.
+    FakeHal eh;
+    eh.fsm = true;
+    G eg{};
+    boot(eh, eg, false);
+    enumerate(eh, eg, 15);
+    // SET_LINE_CODING (host -> device, 7-byte OUT data stage) triggers startXfer(0, kEp0, 7, TRBCTL_CONTROL_DATA, false).
+    eh.stuck = true;
+    const size_t eMark = eh.cmds.size();
+    sendSetup(eh, eg, setupBytes(0x21, 0x20, 0, 0, 7));
+    CHECK(eg.wedged());
+    const uint32_t trb3 = eh.trb(0)[3];
+    CHECK((trb3 & TRB_HWO) && eh.trbType(0) == TRBCTL_CONTROL_DATA);
+    CHECK(eh.cmds.size() == eMark + 1);
   }
   // A silent wedge: four EP0 recoveries with no control transfer completed in between mark the gadget wedged.
   {

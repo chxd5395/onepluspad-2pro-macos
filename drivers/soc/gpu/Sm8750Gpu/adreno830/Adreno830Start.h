@@ -4,6 +4,11 @@
 #include "Adreno830Board.h"
 #include "Adreno830Device.h"
 
+class GpuDevice;
+struct GpuDeviceConfig;
+/* The board's: starts the device and publishes the service that programs open. */
+IOReturn GpuPublish(GpuDevice *,const GpuDeviceConfig &);
+
 /* The orchestrator: adreno830_start() (declared in Adreno830Board.h) runs the stages S0..S10 of ARCHITECTURE 3.4 in
  * order, records each one in adreno830_status and stops at the first failure: no retry (except the GMU cold boot of S5,
  * at most three attempts with a forced power-off between them, 4.7.3), no rollback of hardware actions (except that a
@@ -58,7 +63,7 @@ enum : uint16_t {
     A830S2StepInitRegs=0x03,   /* GPU_INIT_REGS: reg = function id, value = x0, expect = x1 */
     A830S2StepCn0=0x04,        /* host CN0 vote */
     A830S2StepDdr=0x05,        /* host DDR boot vote: expect = kBps */
-    A830S2StepFuse=0x06,       /* SW_FUSE reads (record only) */
+    A830S2StepFuse=0x06,       /* SW_FUSE reads */
 };
 /* S3: SMMU. 4.5.3 precheck steps 1..6, 4.5.4 steps 1..16 plus the bank: CB0 +0x100, CB2 +0x200, LPAC +0x300; a bank
  * reset is 0x0F (+ bank). */
@@ -119,7 +124,7 @@ enum : unsigned {Adreno830BoardIrqCount=10};
 inline constexpr Adreno830Firmware Adreno830Board::*Adreno830BoardFirmware[]={
     &Adreno830Board::gmu_fw,&Adreno830Board::sqe_fw,&Adreno830Board::aqe_fw,&Adreno830Board::zap_fw};
 
-#ifdef ADRENO830_HOST_TEST
+#ifdef GPU_HOST_TEST
 extern "C" void adreno830_start_reset(void);   /* host tests only: forget that adreno830_start() already ran */
 void adreno830_set_os(const Adreno830Os *os);  /* host tests only: the kernel services the stages use */
 Adreno830Device *adreno830_device_for_test(void);

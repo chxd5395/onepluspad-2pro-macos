@@ -142,6 +142,9 @@ struct Supply {
     struct Contract { Lever lever; uint32_t risenUV; uint64_t riseMs; };
     static constexpr Contract fixed9 = {Pdo, 7500000, 15000}, qc9 = {Qc, 8000000, 350};
     static constexpr uint64_t configMs = 15000;       // the first backoff after a failed contract, doubled up to 480 s
+    // USB PD: a source has VBUS back this long after a hard reset at most, Linux include/linux/usb/pd.h PD_T_SAFE_0V +
+    // PD_T_SRC_RECOVER_MAX + PD_T_SRC_TURN_ON.
+    static constexpr uint64_t sourceResetMs = 650 + 1000 + 275;
     static constexpr uint32_t qcMv = 9000;
     // QC's input limit is USB_CURR_MAX, the PMIC's maximum for the detected
     // source; while it is unknown, the 2 A of the vendor's QC input table.
@@ -164,6 +167,8 @@ struct Supply {
     uint32_t iclSaved = 0;            // the input limit found before the first write
     bool iclTouched = false, pdoTouched = false, qcTouched = false, aiclDone = false;
     uint64_t takenAt = 0;             // when the raised request was known applied, 0 not yet
+    bool rose = false;                // ... and its voltage was there
+    uint64_t lostAt = 0;              // when the source went
     uint64_t backoffUntil = 0, backoffMs = 0;
     bool capsKnown = false;
     uint32_t caps = 0, adapter = ~0u;
@@ -192,7 +197,7 @@ struct Supply {
     // (whose firmware answers HVDCP too but takes no QC voltage request).
     bool qcSource(const Source &s) const { return s.hvdcp && s.portKnown && !s.pd && !pump.evidence; }
 
-    void leave() { path = Base; takenAt = 0; aiclDone = false; }
+    void leave() { path = Base; takenAt = 0; rose = aiclDone = false; }
     void fail(uint64_t now) {
         leave();
         backoffMs = backoffMs ? (backoffMs * 2 < backoffMaxMs ? backoffMs * 2 : backoffMaxMs) : configMs;
@@ -200,12 +205,20 @@ struct Supply {
     }
     // Removal ends the attachment. The ICL vote is restored once more while
     // offline before it is forgotten: the firmware keeps it across a removal.
-    void unplug() {
+    // A source that goes before the raised voltage came may have reset itself on the request: a failed contract.
+    void unplug(uint64_t now) {
+        if (raisedPath() && !rose) fail(now);
         leave();
-        lockedUA = 0; backoffMs = backoffUntil = 0;
+        lostAt = now;
+        lockedUA = 0;
         capsKnown = false; adapter = ~0u;
         qcProbed = false;
         pump = {};
+    }
+
+    // A source back within the time of its own reset is the same one: its backoff goes on.
+    void plug(uint64_t now) {
+        if (now - lostAt > sourceResetMs) backoffMs = backoffUntil = 0;
     }
 
     // allowed: the cell supervisor and the driver permit a raised input;
@@ -226,7 +239,7 @@ struct Supply {
                 !s.hvdcp || (s.portKnown && s.pd) || pump.evidence;
             if (!allowed || gone) leave();
             else if (f.usb.vbusUV >= maxUV || (takenAt && !risen(f) && now >= takenAt + contract().riseMs)) fail(now);
-            else if (risen(f)) backoffMs = backoffUntil = 0;
+            else if (risen(f)) { rose = true; backoffMs = backoffUntil = 0; }
         } else if (allowed && !hold && !suspended && now >= backoffUntil && f.usb.iclUA && (s.fixedUA || qcSource(s))) {
             if (s.fixedUA) {
                 path = Fixed9;

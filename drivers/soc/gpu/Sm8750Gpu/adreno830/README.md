@@ -2,7 +2,7 @@
 
 A830 (Gen8, chip id `0x44050001`) kernel GPU driver for UniXNU (XNU, iPadOS 17.7.11 / 21H461) on SM8750, first board the
 OnePlus 13T (PKX110). Source-level: every power, SMMU, GMU, command-processor and ZAP step is in this repository; no
-closed binary is patched. User space talks to it through `../gpu_abi.h`.
+closed binary is patched. User space talks to TurnipMetal's core on top of it, through its `gpu_abi.h`.
 
 Design notes live in upstream Adreno830 (`ARCHITECTURE.md`, `IMPLEMENTATION_PLAN.md`, `PROGRESS.md`). Measured hardware facts win over every other source.
 
@@ -59,8 +59,8 @@ CP_INIT on the 13T: only 0 exists in this build, and any other value stops S0 (s
 
 ## Layout
 
-- `../core/`: what programs see. `GpuDevice` (clients, handles, queues, events, recovery), `GpuScheduler` (which job goes on the ring
-  next, what is done, what runs again after a hang), `GpuSpace` (addresses, page tables, TLB), `GpuMemory`, `GpuResidency` (when pages are the GPU's), `GpuUserClient` (IOKit).
+- What programs see, memory, order and recovery, is the kernel core of [TurnipMetal](https://github.com/yzddmr6/TurnipMetal) (`kernel/`), built into the same kext. This
+  driver is its `GpuHardware.h`.
 - Generation-independent: `NativeAdrenoRing` (one ring), `Firmware`, `Sha256`, the SMMU contexts and the GMU's memory.
 - Gen8: `A830Rings` (the four rings, whose turn it is and the switch between them), `A830Smmu`, `A830Gmu`, `A830GmuFirmware`, `A830Hfi`, `A830Votes`,
   `A830Cp`, `A830Zap`, `A830Irq`, `A830Fence`, `A830SelfTest`, `A830Dcvs`, `A830PowerState`, `A830Recovery`, `A830HwInit.h` (generated),

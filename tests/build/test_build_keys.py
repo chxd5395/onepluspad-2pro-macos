@@ -24,7 +24,7 @@ def keys():
     shared = build['SHARED_DRIVERS']
     drivers = {f'drivers/{group}': shared[group][0] if group in shared else partial(build['board_driver_version'], group)
                for group in build['driver_groups']()}
-    return {**drivers, 'graphics': build['graphics_versions'], 'firmware': partial(build['firmware_version'], True),
+    return {**drivers, 'graphics': build['graphics_version'], 'firmware': partial(build['firmware_version'], True),
             'boot parts': build['boot_parts_version'], 'stage0': build['stage0_version'], 'Wi-Fi services': wifi['artifacts_version']}
 
 

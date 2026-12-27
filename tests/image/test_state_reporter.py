@@ -75,6 +75,7 @@ def rewrite_script(stub, root, console_path):
         ('/usr/sbin/sysctl', str(stub / 'sysctl')),
         ('/bin/ps', str(stub / 'ps')),
         ('/usr/bin/log', str(stub / 'log')),
+        ('/usr/bin/sample', str(stub / 'sample')),
         ('/Users/*/Library/Logs/DiagnosticReports', str(root / 'users/*/diag')),
         ('/Library/Logs/DiagnosticReports', str(root / 'lib-diag')),
         ('/private/var/db', str(root / 'db')),
@@ -117,6 +118,8 @@ echo "kern.maxvnodes: 1000"
     (stub / 'ps').chmod(0o755)
     (stub / 'log').write_text('#!/bin/sh\necho "stub windowserver exit log"\n', encoding='utf-8')
     (stub / 'log').chmod(0o755)
+    (stub / 'sample').write_text('#!/bin/sh\necho "sampled $1" > "$4"\n', encoding='utf-8')
+    (stub / 'sample').chmod(0o755)
 
     script = root / 'erhai-state.sh'
     script.write_text(rewrite_script(stub, root, console), encoding='utf-8')
@@ -163,6 +166,25 @@ class StateReporterTests(unittest.TestCase):
             self.assertIn('ERHAI-STATE settled', out)
             # Pass 1 reports crash (resets healthy_passes), passes 2 and 3 settle.
             self.assertEqual(len(re.findall(r'^ERHAI-STATE uptime_s=', out, re.M)), 3)
+
+    def test_account_updater_that_hangs_is_sampled_and_ended(self):
+        for passes, hung in ((20, False), (21, True)):
+            with self.subTest(passes=passes), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with subprocess.Popen(['sleep', '60']) as updater:
+                    try:
+                        ps = f"echo '  {updater.pid} /System/Library/CoreServices/UserAccountUpdater'"
+                        rc, err, out = run_reporter(root, ['--watch'], ps, max_passes=passes)
+                        self.assertEqual(rc, 0, err)
+                        self.assertEqual(f'account updater {updater.pid} hung' in out, hung)
+                        report = root / 'lib-diag/UserAccountUpdater-hang.txt'
+                        self.assertEqual(report.exists() and report.read_text(), hung and f'sampled {updater.pid}\n')
+                        if hung:
+                            self.assertEqual(updater.wait(5), -9)
+                        else:
+                            self.assertIsNone(updater.poll())
+                    finally:
+                        updater.kill()
 
     def test_non_crash_ips_is_cached_and_not_reparsed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -407,6 +429,60 @@ fi
             self.assertEqual(rc, 0, err)
             self.assertIn('ERHAI-CRASH process=AfterNtpStep', out)
             self.assertIn('ERHAI-STATE settled', out)
+
+    def test_deferred_crash_emits_once_windowserver_releases_reserve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Leave ~1892 bytes in budget (100 bytes available after the 1792-byte WindowServer reserve):
+            # DeferredApp's header line alone exceeds 100 bytes, so pass 1 holds it back.
+            write_with_mtime(
+                root / 'lib-diag/DeferredApp-01.ips',
+                make_crash_ips('DeferredApp', exc_type='EXC_CRASH', signal='SIGABRT'),
+                BOOT_TIME + 5,
+            )
+            ws_report = root / 'lib-diag/WindowServer-02.ips'
+            ws_payload = make_crash_ips('WindowServer', signal='SIGBUS')
+            ps_script = f'''
+count_file="$STUB_ROOT/ps_count"
+n=$(cat "$count_file" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$count_file"
+if [ "$n" -eq 2 ]; then
+    cat <<'CRASH' > "{ws_report}"
+{ws_payload}CRASH
+fi
+{HEALTHY_PS}
+'''
+            stub = root / 'stub'
+            stub.mkdir(parents=True, exist_ok=True)
+            for sub in ('lib-diag', 'db', 'users/tester/diag'):
+                (root / sub).mkdir(parents=True, exist_ok=True)
+            console = root / 'console.log'
+            console.touch()
+            (stub / 'sysctl').write_text(
+                f'#!/bin/sh\nif [ "$1" = "-n" ] && [ "$2" = "kern.boottime" ]; then '
+                f'printf \'{{ sec = {BOOT_TIME}, usec = 0 }} Thu Jan  1 00:00:00 1970\\n\'; fi\n',
+                encoding='utf-8',
+            )
+            (stub / 'sysctl').chmod(0o755)
+            (stub / 'ps').write_text('#!/bin/sh\n' + ps_script + '\n', encoding='utf-8')
+            (stub / 'ps').chmod(0o755)
+            (stub / 'log').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            (stub / 'log').chmod(0o755)
+            script = root / 'erhai-state.sh'
+            script.write_text(
+                rewrite_script(stub, root, console).replace('my $budget = 6144;', 'my $budget = 1892;', 1),
+                encoding='utf-8',
+            )
+            env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C', 'STUB_MAX_PASSES': '4', 'STUB_ROOT': str(root)}
+            proc = subprocess.run(['/bin/sh', str(script), '--watch', '--forever'], env=env,
+                                  capture_output=True, text=True, timeout=15)
+            out = console.read_text(encoding='utf-8')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('ERHAI-CRASH process=WindowServer', out)
+            self.assertIn('ERHAI-CRASH process=DeferredApp', out)
+            self.assertEqual(out.count('ERHAI-CRASH process=DeferredApp'), 1)
+            self.assertLess(out.index('ERHAI-CRASH process=WindowServer'), out.index('ERHAI-CRASH process=DeferredApp'))
 
 
 if __name__ == '__main__':

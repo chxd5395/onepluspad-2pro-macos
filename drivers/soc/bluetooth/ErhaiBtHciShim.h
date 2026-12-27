@@ -262,10 +262,11 @@ struct ErhaiBtHciShim {
   }
 
   // bluetoothd of macOS 27.3 has no enhanced synchronous command. It expects a controller that codes the air side
-  // itself - CVSD, or mSBC once 0xfdd0 07 04 enabled it for the link - and exchanges 16-bit linear PCM (Voice_Setting
-  // 0x0060) over HCI. A legacy command cannot ask WCN7860 for that: it names neither mSBC nor the data path. Rewrites the
-  // one in txBuf, with the values of Linux net/bluetooth/hci_conn.c hci_enhanced_setup_sync; Data_Path 0 is HCI, whose
-  // Transport_Unit_Size is 0 (Core Spec Vol 4 Part E 7.1.45, 7.1.46).
+  // itself - CVSD, or mSBC once 0xfdd0 07 04 or 0xfd02 enabled it for the link - and exchanges 16-bit linear PCM over
+  // HCI. It sets an mSBC link up with Voice_Setting 0x0063, transparent on the air, which on other links means a codec of
+  // the host (AAC-ELD, LC3), and accepts one with air coding 0. A legacy command cannot ask WCN7860 for that: it names
+  // neither mSBC nor the data path. Rewrites the one in txBuf, with the values of Linux net/bluetooth/hci_conn.c
+  // hci_enhanced_setup_sync; Data_Path 0 is HCI, whose Transport_Unit_Size is 0 (Core Spec Vol 4 Part E 7.1.45, 7.1.46).
   void enhanceScoCmd(uint16_t opcode)
   {
     const bool accept = opcode == 0x0429u;
@@ -283,7 +284,10 @@ struct ErhaiBtHciShim {
       if (accept ? wbsHandle != kNoHandle : wbsHandle == handle) coding = {0x05u, 0x04u, 32000u};
       else coding = {0x02u, 0x04u, 16000u};
       break;
-    case 0x03u: coding = {0x03u, 0x03u, 8000u}; break;
+    case 0x03u:
+      if (!accept && wbsHandle == handle) coding = {0x05u, 0x04u, 32000u};
+      else coding = {0x03u, 0x03u, 8000u};
+      break;
     default:    return;                     // u-law and A-law air coding: no enhanced equivalent in hci_conn.c
     }
 
@@ -363,6 +367,10 @@ struct ErhaiBtHciShim {
         params[5] = uint8_t(params[5] & ~0x01u);
       }
       if ((params[0] & 0x01u) != 0u) {
+        // Keep LE Connection Update Complete (bit 2, 0x04) enabled: bluetoothd's sleep mask (0x61a7b)
+        // clears bit 2 and is not restored on wake after BD_VSC_SET_VS_EVENT_MASK fails, leaving
+        // post-sleep LE HID reconnects stuck in "Controller connection update pending" at 30 ms.
+        params[0] = uint8_t(params[0] | 0x04u);
         if (!hasLeFeatures || (leFeatures[0] & 0x20u) != 0u) params[0] = uint8_t(params[0] | 0x40u);
         if (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) params[1] = uint8_t(params[1] | 0x08u);
       }
@@ -647,6 +655,10 @@ struct ErhaiBtHciShim {
   void onScanTransComplete(uint8_t ncmd, uint8_t status)
   {
     if (scanTrans == ScanTrans::WaitDisable) {
+      if (status != 0x00u) {
+        completeScanReply(ncmd, status);
+        return;
+      }
       leScanActive = false;
       scanTrans = ScanTrans::WaitParams;
       stageSynthTx(scanParamsCmd, sizeof(scanParamsCmd));
@@ -661,7 +673,7 @@ struct ErhaiBtHciShim {
         stageSynthTx(enCmd, sizeof(enCmd));
       }
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
-      leScanActive = (scanTargetEnable != 0u) && (status == 0x00u);
+      if (status == 0x00u) leScanActive = (scanTargetEnable != 0u);
       completeScanReply(ncmd, status);
     }
   }
@@ -753,7 +765,7 @@ struct ErhaiBtHciShim {
       return true;
     }
     if (plen >= 20u && params[0] == 0x04u && params[1] == 0x39u) {
-      // MultiCore wire layout: [0..1]=04 39, [9]=core0_en, [13]=dup_filter,
+      // MultiCore wire layout: [0..1]=04 39, [3]=dup_filter, [9]=core0_en, [13]=priority,
       // [16]=own_addr_type, [17]=filter_policy, [18]=scanning_phys, [19]=0,
       // [20]=scan_type, [21..22]=interval, [23..24]=window, [25]=flags (when scanning_phys != 0).
       const bool core0On = (params[9] != 0u) && (params[18] != 0u) && (plen >= 26u);
@@ -762,7 +774,7 @@ struct ErhaiBtHciShim {
       } else {
         const uint16_t interval = uint16_t(params[21]) | (uint16_t(params[22]) << 8);
         const uint16_t window = uint16_t(params[23]) | (uint16_t(params[24]) << 8);
-        startSrsScanTranslation(0x39u, 1u, params[13], params[20], params[16], params[17], interval, window);
+        startSrsScanTranslation(0x39u, 1u, params[3], params[20], params[16], params[17], interval, window);
       }
       return true;
     }

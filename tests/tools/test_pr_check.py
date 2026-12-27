@@ -671,14 +671,16 @@ class PrCheckTests(unittest.TestCase):
             run_git(repo, 'commit', '-q', '-m', 'base: a version')
             run_git(repo, 'checkout', '-q', '-b', 'feat')
             spdx = '<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->\n'
-            (repo / 'docs/guide.md').write_text(spdx + '# 指南\n\n## 步骤\n\n[构建](BUILD.md)\n', encoding='utf-8')
+            (repo / 'docs/guide.md').write_text(spdx + '# 指南\n\n## 步骤\n\n[构建](BUILD.md)\n[别处](https://example.org/a.zh-CN.md)\n![图](a.jpg)\n', encoding='utf-8')
             (repo / 'docs/guide.en.md').write_text(spdx + '# Guide\n\n[Build](BUILD.md)\n<!-- Check: the step -->\n'
-                                                   'See v0.1.0.\n', encoding='utf-8')
+                                                   'See v0.1.0.\n[Elsewhere](https://example.org/a.md)\n![Picture](a.en.jpg)\n', encoding='utf-8')
             run_git(repo, 'add', '.')
             run_git(repo, 'commit', '-q', '-m', 'docs: a guide')
             res = self.run_check(repo, '--base', 'main', '--no-tests')
             self.assertIn('FAIL docs docs/guide.md:6: missing link target BUILD.md', res.stdout)
             self.assertIn('FAIL docs docs/guide.md / docs/guide.en.md: heading levels differ', res.stdout)
+            self.assertNotIn('link targets differ', res.stdout)
+            self.assertNotIn('images differ', res.stdout)
             # What the base already had (CONTRIBUTING's links into files the fixture lacks) is not this range's.
             self.assertNotIn('CONTRIBUTING.en.md', res.stdout)
             self.assertNotIn('FAIL release', res.stdout)
@@ -757,7 +759,7 @@ class PrCheckTests(unittest.TestCase):
                                               text=True).stdout.strip())
             repo = init_sample_repo(Path(tmp) / 'repo')
             run_git(repo, 'checkout', '-q', '-b', 'feat')
-            lock = repo / 'pins/mesa.lock.toml'
+            lock = repo / 'pins/turnipmetal.lock.toml'
 
             def pin(commit, value):
                 lock.write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\n[source]\n'
@@ -766,14 +768,14 @@ class PrCheckTests(unittest.TestCase):
                                                     encoding='utf-8')
 
             (repo / 'tests').mkdir()
-            reader = 'commit=$(sed -n \'s/^commit = \\"\\\\(.*\\\\)\\"/\\\\1/p\' pins/mesa.lock.toml)\\n' \
-                     'test \\"$(git -C \\"$METAL_MESA_SOURCE\\" show $commit:value)\\" = \\"$(tail -1 pins/expected)\\"'
+            reader = 'commit=$(sed -n \'s/^commit = \\"\\\\(.*\\\\)\\"/\\\\1/p\' pins/turnipmetal.lock.toml)\\n' \
+                     'test \\"$(git -C \\"$TURNIPMETAL\\" show $commit:value)\\" = \\"$(tail -1 pins/expected)\\"'
             # No [input] here: how an input is obtained is the checker's, which commit to fetch the tested commit's.
             (repo / 'tests/host-tests.toml').write_text(
                 '# SPDX-License-Identifier: BSD-2-Clause-Patent\n'
-                f'[[test]]\nname = "pinned"\npaths = ["pins/"]\nneeds = ["METAL_MESA_SOURCE"]\nrun = "{reader}"\n'
-                '[[test]]\nname = "apple"\npaths = ["pins/"]\nneeds = ["METAL_DRIVER"]\nrun = "ls $METAL_DRIVER"\n'
-                '[[test]]\nname = "unused"\npaths = ["x/"]\nneeds = ["METAL_DRIVER"]\nrun = "true"\n'
+                f'[[test]]\nname = "pinned"\npaths = ["pins/"]\nneeds = ["TURNIPMETAL"]\nrun = "{reader}"\n'
+                '[[test]]\nname = "apple"\npaths = ["pins/"]\nneeds = ["KERNEL_COLLECTION"]\nrun = "ls $KERNEL_COLLECTION"\n'
+                '[[test]]\nname = "unused"\npaths = ["x/"]\nneeds = ["KERNEL_COLLECTION"]\nrun = "true"\n'
                 '[[test]]\nname = "undescribed"\npaths = ["x/"]\nneeds = ["NONE"]\nrun = "ls $NONE"\n',
                 encoding='utf-8')
             pin(commits[0], '42')
@@ -782,14 +784,14 @@ class PrCheckTests(unittest.TestCase):
             pin(commits[1], '43')
             run_git(repo, 'commit', '-q', '-a', '-m', 'pins: move to the next value')
             env = {**os.environ, 'XDG_CACHE_HOME': str(Path(tmp) / 'cache')}
-            for name in ('METAL_MESA_SOURCE', 'METAL_DRIVER'):
+            for name in ('TURNIPMETAL', 'KERNEL_COLLECTION'):
                 env.pop(name, None)
             res = self.run_check(repo, '--base', 'main', env=env)
-            self.assertTrue((Path(tmp) / 'cache/onepluspad-2pro-macos/METAL_MESA_SOURCE.git').is_dir())
+            self.assertTrue((Path(tmp) / 'cache/onepluspad-2pro-macos/TURNIPMETAL.git').is_dir())
             self.assertNotIn('pinned', res.stdout)
             self.assertIn('(2 host test runs)', res.stdout)
             self.assertIn('NOTE tests apple: skipped at', res.stdout)
-            self.assertIn('FAIL tests unused: needs METAL_DRIVER, but neither its run nor a script it names reads',
+            self.assertIn('FAIL tests unused: needs KERNEL_COLLECTION, but neither its run nor a script it names reads',
                           res.stdout)
             self.assertIn('FAIL tests undescribed: needs NONE, which tools/pr-check does not describe', res.stdout)
 
@@ -799,7 +801,7 @@ class PrCheckTests(unittest.TestCase):
             pin('f' * 40, '43')
             run_git(repo, 'commit', '-q', '-a', '--amend', '--no-edit')
             res = self.run_check(repo, '--base', 'main', env=env)
-            self.assertIn(f'FAIL tests {self.head(repo)}:METAL_MESA_SOURCE: cannot fetch the pinned input',
+            self.assertIn(f'FAIL tests {self.head(repo)}:TURNIPMETAL: cannot fetch the pinned input',
                           res.stdout)
 
     def head(self, repo):
