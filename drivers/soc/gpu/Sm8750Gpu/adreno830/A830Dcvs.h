@@ -127,7 +127,8 @@ private:
     /* Returns false when there is no earlier sample to measure from. */
     bool measure(uint64_t now,uint32_t *khz);
     void window(uint64_t now);
-    uint8_t wanted(uint64_t now) const;   /* the governor's level with the running boosts, under the ceilings */
+    uint8_t wanted(uint64_t now,bool &boostOnly) const;   /* the governor's level with the running boosts, under the ceilings */
+    void noteLevel(uint64_t now,uint8_t level,uint8_t bus);
     void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
     uint8_t fixedLevel() const;
     void updateWakeTargets();

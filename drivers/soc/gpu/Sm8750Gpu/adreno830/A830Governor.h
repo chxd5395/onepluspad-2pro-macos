@@ -91,8 +91,19 @@ public:
     }
     /* The GPU went idle: the next work starts at twice what the last asked for (capped at PeakGateKhz unless already above),
      * until a window has measured it (Linux msm_devfreq_active). An animation opens with its heaviest frame, so never below resumeKhz()
-     * (or resumeFloorOverride when a lightweight keyboard-only wake is active). */
-    void pause() {resuming_=true;high_streak_=0;}
+     * unless the only demand is the keyboard. Repeated idle ticks do not restart the history's lifetime. */
+    void pause(uint64_t now)
+    {
+        if(!resuming_)pausedAt_=now;
+        resuming_=true;
+        high_streak_=0;
+    }
+    bool expireIdle(uint64_t now,uint64_t windowNs)
+    {
+        if(!resuming_ || !filled_ || now<pausedAt_ || now-pausedAt_<Windows*windowNs)return false;
+        filled_=next_=0;
+        return true;
+    }
     bool resuming() const {return resuming_;}
     uint32_t cliffGates() const {return __atomic_load_n(&cliff_gates_,__ATOMIC_RELAXED);}
     uint64_t periodNs() const {return __atomic_load_n(&period_ns_,__ATOMIC_ACQUIRE);}
@@ -105,7 +116,7 @@ public:
         if(p<=12500000ull)return Resume90Khz;
         return Resume60Khz;
     }
-    uint32_t khz(uint32_t resumeFloorOverride=0) const
+    uint32_t demandKhz() const
     {
         uint32_t most=0;
         for(uint32_t age=0;age<filled_;++age) {
@@ -121,8 +132,12 @@ public:
         if(!resuming_)return most;
         uint32_t wake=most*2;
         if(wake>PeakGateKhz && most<=PeakGateKhz)wake=PeakGateKhz;
-        const uint32_t floor=resumeFloorOverride?resumeFloorOverride:resumeKhz();
-        return wake>floor?wake:floor;
+        return wake;
+    }
+    uint32_t khz() const
+    {
+        const uint32_t demand=demandKhz(),floor=resuming_?resumeKhz():0;
+        return demand>floor?demand:floor;
     }
 
 private:
@@ -131,6 +146,7 @@ private:
     uint8_t filled_=0;
     uint8_t high_streak_=0;                            /* consecutive windows hitting BusyFull or > PeakGateKhz */
     bool resuming_=false;
+    uint64_t pausedAt_=0;
     uint32_t cliff_gates_=0;                           /* windows/frames clamped at PeakGateKhz */
     uint32_t frame_=0;                                 /* the most a frame asked for since the last window */
     uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */

@@ -100,19 +100,28 @@ static void testDisplayedFrames()
 
 static void testIdleAndResume()
 {
-    GovernedDesk g;
     const Desk::Load video={.kcycles=5000,.everyRefresh=2};
+    {   // A short pause still inherits demand.
+        GovernedDesk warm;
+        warm.settled(video);
+        const uint32_t before=warm.dcvs.khz(warm.dcvs.level());
+        warm.desk.run(nullptr,130);
+        CHECK(warm.dcvs.isIdle());
+        warm.desk.run(&video,17);
+        CHECK(!warm.dcvs.isIdle() && warm.dcvs.khz(warm.dcvs.level())>before);
+    }
+    GovernedDesk g;
     g.settled(video);
     const uint32_t running=g.dcvs.khz(g.dcvs.level());
     CHECK(running>=443000);
     g.desk.run(nullptr,130);
     CHECK(g.dcvs.isIdle() && g.dcvs.level()==1);
-    // Nothing looks at an idle GPU for idleWindowMs; the first submission does, and starts at twice what the load needed before.
+    // Once the previous demand expires only the display sets the wake floor.
     const uint32_t votes=g.dcvs.stats().votes;
     g.desk.run(nullptr,400);
     CHECK(g.dcvs.stats().votes==votes);
     g.desk.run(&video,17);
-    CHECK(!g.dcvs.isIdle() && g.dcvs.khz(g.dcvs.level())>running);
+    CHECK(!g.dcvs.isIdle() && g.dcvs.khz(g.dcvs.level())==A830Governor::Resume120Khz);
     g.desk.run(&video,600);
     CHECK(g.dcvs.khz(g.dcvs.level())==running);
     // A light one does not inherit it: the resume is from what was asked last, for the one window that measures it.
@@ -402,8 +411,49 @@ static void testEfficiencyCurveAndCliffGating()
         // Pause/resume from mid-range (607 MHz) doubles up to NOM (900 MHz), not TURBO (1100 MHz).
         now+=16*Ms;
         gov.window(now,607000,750);
-        gov.pause();
+        gov.pause(now);
         CHECK(gov.khz()==A830Governor::PeakGateKhz);
+        gov.pause(now+80*Ms);
+        CHECK(!gov.expireIdle(now+95*Ms,16*Ms));
+        CHECK(gov.expireIdle(now+96*Ms,16*Ms));
+        CHECK(gov.khz()==A830Governor::Resume120Khz);
+    }
+
+    // A bus change during a frame preserves its period. A clock change invalidates it.
+    {
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        A830DcvsConfig c;
+        c.acd=true;c.initialLevel=8;c.initialBus=6;c.minMhz=660;
+        initBin2(power,recovery,dcvs,c);
+        const uint64_t start=gEnv.now;
+        gEnv.now+=2*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.level()==8 && dcvs.bus()==4);
+        dcvs.noteFrame(start,start+4*Ms,start+16*Ms,16666667);
+        CHECK(dcvs.touchBoostTargetKhz()==525000);
+        gEnv.now=start+8*Ms;
+        dcvs.requestBoost(900000,100);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.khz(dcvs.level())==900000);
+        dcvs.noteFrame(start+5*Ms,start+10*Ms,start+12*Ms,6944444);
+        CHECK(dcvs.touchBoostTargetKhz()==525000);
+    }
+    // A key event during sustained rendering must not lower the nominal bus.
+    {
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        A830DcvsConfig c;
+        c.acd=true;c.initialLevel=8;c.initialBus=6;c.minMhz=660;
+        initBin2(power,recovery,dcvs,c);
+        dcvs.serviceTick(gEnv.now);
+        for(unsigned busy:{500u,400u}) {
+            gEnv.now+=16*Ms;
+            gHw.busyTicks+=uint64_t(A830_XO_HZ)*16*busy/1000000;
+            dcvs.noteSubmit();
+            if(busy==400)dcvs.noteKeyInput();
+            dcvs.serviceTick(gEnv.now);
+            CHECK(dcvs.level()==8 && dcvs.bus()==6);
+        }
+        CHECK(dcvs.stats().keyBoosts==1);
     }
 
     // 2. Refresh-rate-adaptive ResumeKhz and touchBoostTargetKhz across 144 / 120 / 90 / 60 Hz.
