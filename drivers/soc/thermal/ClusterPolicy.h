@@ -399,7 +399,7 @@ class ClusterPolicy {
             __atomic_fetch_add(&downMigrations, 1ULL, __ATOMIC_RELAXED);
             return Recommendation::E;
           }
-          return Recommendation::None;
+          return oldRec == detail::kRecSmp ? Recommendation::E : Recommendation::None;
         }
         continue;
       }
@@ -428,7 +428,7 @@ class ClusterPolicy {
         }
       }
 
-      uint64_t storeMs = nowMs;
+      uint64_t storeMs = detail::unpackMs(cur);
       uint32_t storeHold = detail::unpackHold(cur);
       if (oldCls & detail::kClsLaunch) {
         if (hasFg && policy == PrimePolicy::Normal) {
@@ -437,6 +437,7 @@ class ClusterPolicy {
           storeMs = detail::unpackMs(cur);
         } else {
           // Backgrounded or thermal/LPM tightened: exit launch boost cleanly.
+          storeMs = nowMs;
           storeHold = 0u;
         }
       }
@@ -578,7 +579,13 @@ class ClusterPolicy {
       const uint32_t throttleMs =
           (isLowQos || (cls & detail::kClsPinnedE)) ? detail::kEvalThrottleBgMs : detail::kEvalThrottleFgMs;
       if (dtMs < throttleMs) {
+        const uint32_t hold = detail::unpackHold(cur);
+        const bool buildingUp = rec == detail::kRecE && hold && !(hold & detail::kHoldCooldownBit);
         const bool urgent =
+            rec == detail::kRecSmp || buildingUp ||
+            (rec == detail::kRecP && nextUtil >= preTh.upUtil &&
+             (hold || detail::unpackUtil(cur) < preTh.upUtil)) ||
+            (rec == detail::kRecP && detail::unpackUtil(cur) < preTh.downUtil && nextUtil >= preTh.downUtil) ||
             inputActive ||
             perfClass == PerfClass::Realtime ||
             (cls & (detail::kClsCritical | detail::kClsGame | detail::kClsLaunch)) != 0 ||
@@ -605,7 +612,7 @@ class ClusterPolicy {
             __atomic_fetch_add(&downMigrations, 1ULL, __ATOMIC_RELAXED);
             return Recommendation::E;
           }
-          return Recommendation::None;
+          return rec == detail::kRecSmp ? Recommendation::E : Recommendation::None;
         }
         continue;
       }
@@ -763,7 +770,8 @@ class ClusterPolicy {
             nextHold = detail::kHoldCooldownBit | detail::demoteCooldownMs(cls, perfClass, inputActive);
             change = Recommendation::E;
           }
-        } else {
+        } else if (nextUtil >= th.upUtil || th.urgentPromote) {
+          // Between the thresholds, keep credit earned by earlier light frames.
           nextHold = 0u;
         }
       }
@@ -774,7 +782,7 @@ class ClusterPolicy {
         if (change == Recommendation::P) __atomic_fetch_add(&upMigrations, 1ULL, __ATOMIC_RELAXED);
         else if (change == Recommendation::E) __atomic_fetch_add(&downMigrations, 1ULL, __ATOMIC_RELAXED);
         else if (skippedSaturated) __atomic_fetch_add(&primeSaturatedSkips, 1ULL, __ATOMIC_RELAXED);
-        return change;
+        return rec == detail::kRecSmp && nextRec == detail::kRecE ? Recommendation::E : change;
       }
     }
     return Recommendation::None;

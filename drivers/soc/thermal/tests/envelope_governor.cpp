@@ -941,6 +941,19 @@ void testClusterPolicyStateMachine()
     CHECK(pol.evaluate(&sysWord, PerfClass::Kernel, 950, 3500, true, false, 4485, PrimePolicy::Normal) ==
           Recommendation::P);     // 125 ms >= 120 ms -> cooldown expired, kernel spill re-promotes
 
+    // Frame bursts in the hysteresis band must not erase light-frame credit.
+    uint64_t burst = detail::pack(100, 100, 0, detail::kClsInitialized, detail::kRecP);
+    auto uiSample = [&](uint32_t load, uint64_t when) {
+        return pol.evaluate(&burst, PerfClass::Ui, load, 0, false, false, when, PrimePolicy::Normal);
+    };
+    for (unsigned i = 1; i <= 12; ++i) uiSample(i % 2 ? 320 : 100, 100 + 8 * i);
+    CHECK(detail::unpackRec(burst) == detail::kRecE);
+    burst = detail::pack(200, 100, 40, detail::kClsInitialized, detail::kRecP);
+    uiSample(950, 202);
+    CHECK(detail::unpackHold(burst) == 0 && detail::unpackUtil(burst) == 950);
+    uiSample(100, 208);
+    CHECK(detail::unpackRec(burst) == detail::kRecP);
+
     // Evaluation throttling: steady-state non-urgent callbacks within 4 ms (FG) / 16 ms (BG) perform
     // zero atomic RMW (tg_machine_data word untouched), while urgent latency/input bypasses immediately.
     uint64_t thFg = 0, thBg = 0;

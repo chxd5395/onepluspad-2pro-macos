@@ -162,39 +162,19 @@ ClusterLoadSnapshot readClusterSummary(uint64_t timestamp, uint32_t maxAgeMs = k
     __atomic_store_n(&schedState.clusterSummaryWord, next, __ATOMIC_RELEASE);
     return unpackClusterSummary(next);
 }
-void trackPrimeTgLocked(void *tgData) {
+bool trackPrimeTgLocked(void *tgData) {
     int freeIdx = -1;
     for (unsigned i = 0; i < SchedState::kMaxTrackedPrimeTgs; ++i) {
-        if (schedState.trackedPrimeTgs[i] == tgData) return;
+        if (schedState.trackedPrimeTgs[i] == tgData) return true;
         if (freeIdx < 0 && !schedState.trackedPrimeTgs[i]) freeIdx = int(i);
     }
-    if (freeIdx >= 0) schedState.trackedPrimeTgs[freeIdx] = tgData;
+    if (freeIdx < 0) return false;
+    schedState.trackedPrimeTgs[freeIdx] = tgData;
+    return true;
 }
 void untrackPrimeTgLocked(void *tgData) {
     for (unsigned i = 0; i < SchedState::kMaxTrackedPrimeTgs; ++i) {
         if (schedState.trackedPrimeTgs[i] == tgData) schedState.trackedPrimeTgs[i] = nullptr;
-    }
-}
-void trackPrimeTg(void *tgData, bool atSplsched) {
-    if (!tgData || !schedState.tgTrackLock) return;
-    if (atSplsched) {
-        if (!IOSimpleLockTryLock(schedState.tgTrackLock)) return;
-        trackPrimeTgLocked(tgData);
-        IOSimpleLockUnlock(schedState.tgTrackLock);
-    } else {
-        FcGuard guard(schedState.tgTrackLock);
-        trackPrimeTgLocked(tgData);
-    }
-}
-void untrackPrimeTg(void *tgData, bool mustRemove) {
-    if (!tgData || !schedState.tgTrackLock) return;
-    if (mustRemove) {
-        FcGuard guard(schedState.tgTrackLock);
-        untrackPrimeTgLocked(tgData);
-    } else {
-        if (!IOSimpleLockTryLock(schedState.tgTrackLock)) return;
-        untrackPrimeTgLocked(tgData);
-        IOSimpleLockUnlock(schedState.tgTrackLock);
     }
 }
 void applyTgRecommendation(void *tgData, cluster::Recommendation rec) {
@@ -203,6 +183,44 @@ void applyTgRecommendation(void *tgData, cluster::Recommendation rec) {
                                 : rec == cluster::Recommendation::E ? CLUSTER_TYPE_E
                                                                     : CLUSTER_TYPE_SMP;
     sched_perfcontrol_thread_group_recommend(tgData, target);
+}
+// Only transitions take this lock. XNU's P recommendation takes the pset lock,
+// so publish P outside the tracking lock and reconcile a concurrent sweep afterwards.
+void publishTg(void *tgData, cluster::Recommendation change) {
+    using namespace cluster;
+    if (change == Recommendation::None) return;
+    auto *slot = static_cast<uint64_t *>(tgData);
+    {
+        FcGuard guard(schedState.tgTrackLock);
+        uint64_t word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (detail::unpackRec(word) != uint8_t(change)) return;
+        if (change != Recommendation::P) {
+            untrackPrimeTgLocked(tgData);
+            applyTgRecommendation(tgData, change);
+            return;
+        }
+        if (!trackPrimeTgLocked(tgData)) {
+            // A full table cannot expire a new P group. Leave it eligible to promote again.
+            while (detail::unpackRec(word) == detail::kRecP) {
+                const auto next = detail::pack(detail::unpackMs(word), detail::unpackUtil(word), 0,
+                                               detail::unpackCls(word) & ~detail::kClsLaunch, detail::kRecE);
+                if (__atomic_compare_exchange_n(slot, &word, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    applyTgRecommendation(tgData, Recommendation::E);
+                    break;
+                }
+            }
+            return;
+        }
+    }
+    applyTgRecommendation(tgData, Recommendation::P);
+    if (detail::unpackRec(__atomic_load_n(slot, __ATOMIC_ACQUIRE)) != detail::kRecP) {
+        FcGuard guard(schedState.tgTrackLock);
+        const auto current = Recommendation(detail::unpackRec(__atomic_load_n(slot, __ATOMIC_ACQUIRE)));
+        if (current != Recommendation::P) {
+            untrackPrimeTgLocked(tgData);
+            applyTgRecommendation(tgData, current);
+        }
+    }
 }
 // Safe to call from 100 ms poll or policy switch: only ever emits CLUSTER_TYPE_E / CLUSTER_TYPE_SMP,
 // which in XNU sched_amp is a single lock-free relaxed atomic store (no pset_lock, no IPI).
@@ -225,10 +243,7 @@ void evaluateThreadGroup(const struct perfcontrol_thread_data *thread, uint32_t 
         !__atomic_load_n(&schedState.tgDataReady, __ATOMIC_ACQUIRE)) return;
     if (!__atomic_load_n(&clusterPolicyEnabled, __ATOMIC_RELAXED)) {
         const auto rec = clusterPolicy.resetToSmp(thread->thread_group_data, ticksToMs(timestamp));
-        if (rec != cluster::Recommendation::None) {
-            untrackPrimeTg(thread->thread_group_data, false);
-            applyTgRecommendation(thread->thread_group_data, rec);
-        }
+        publishTg(thread->thread_group_data, rec);
         return;
     }
     const uint32_t perfKhz = __atomic_load_n(&schedState.curKhz[0], __ATOMIC_RELAXED);
@@ -250,9 +265,7 @@ void evaluateThreadGroup(const struct perfcontrol_thread_data *thread, uint32_t 
         thread->thread_group_data, toPerfClass(thread->perfctl_class), fiSlot,
         latencyUs, perfBusy, allowBgUtilP, ticksToMs(timestamp), policy,
         wallSlot, perfAtHighOpp, inputActive, summary.primeSaturated);
-    if (rec == cluster::Recommendation::P) trackPrimeTg(thread->thread_group_data, true);
-    else if (rec == cluster::Recommendation::E) untrackPrimeTg(thread->thread_group_data, false);
-    applyTgRecommendation(thread->thread_group_data, rec);
+    publishTg(thread->thread_group_data, rec);
 }
 void tgInit(thread_group_data_t tg) {
     CallbackScope scope;
@@ -268,8 +281,7 @@ void tgInit(thread_group_data_t tg) {
         tg->thread_group_size, ticksToMs(now), currentPrimePolicy(), allowLaunchBoost,
         summary.primeSaturated);
     if (!enabled) rec = clusterPolicy.resetToSmp(tg->thread_group_data, ticksToMs(now));
-    if (rec == cluster::Recommendation::P) trackPrimeTg(tg->thread_group_data, false);
-    applyTgRecommendation(tg->thread_group_data, rec);
+    publishTg(tg->thread_group_data, rec);
 }
 void tgFlagsUpdate(thread_group_data_t tg) {
     CallbackScope scope;
@@ -282,22 +294,16 @@ void tgFlagsUpdate(thread_group_data_t tg) {
         ticksToMs(now), currentPrimePolicy(), summary.primeSaturated);
     if (!__atomic_load_n(&clusterPolicyEnabled, __ATOMIC_RELAXED)) {
         rec = clusterPolicy.resetToSmp(tg->thread_group_data, ticksToMs(now));
-        if (rec != cluster::Recommendation::None) untrackPrimeTg(tg->thread_group_data, true);
-    } else if (rec == cluster::Recommendation::P) {
-        trackPrimeTg(tg->thread_group_data, false);
-    } else if (rec == cluster::Recommendation::E) {
-        untrackPrimeTg(tg->thread_group_data, true);
     }
-    applyTgRecommendation(tg->thread_group_data, rec);
+    publishTg(tg->thread_group_data, rec);
 }
 void tgDeinit(thread_group_data_t tg) {
     // Invoked synchronously from sched_perfcontrol_register_callbacks(nullptr, 0) via
     // thread_group_resync(FALSE) after kOpen is cleared, so do not gate on scope.admitted.
     CallbackScope scope;
     if (!tg || !tg->thread_group_data || tg->thread_group_size < sizeof(uint64_t)) return;
-    untrackPrimeTg(tg->thread_group_data, true);
     const auto rec = clusterPolicy.onDeinit(tg->thread_group_data, tg->thread_group_size);
-    applyTgRecommendation(tg->thread_group_data, rec);
+    publishTg(tg->thread_group_data, rec);
 }
 bool lowQosEfficiencyCap(const struct perfcontrol_thread_data *thread) {
     if (!thread || __atomic_load_n(&allClusters, __ATOMIC_RELAXED) != 0) return false;

@@ -786,6 +786,22 @@ void testThreadGroupDynamicPlacement()
     CHECK(tgApp.rec == CLUSTER_TYPE_SMP);
     __atomic_store_n(&clusterPolicyEnabled, 1, __ATOMIC_RELEASE);
 
+    clockNow += 20000;
+    evaluateThreadGroup(&appT, 0, 0, 0, clockNow);
+    CHECK(tgApp.rec == CLUSTER_TYPE_E);
+    // An obsolete demotion cannot remove a later promotion. A full registry cannot strand P.
+    for (auto &entry : schedState.trackedPrimeTgs) entry = &tgBg.machineData;
+    installed.thread_group_init(&idlePDesc);
+    CHECK(tgIdleP.rec == CLUSTER_TYPE_E);
+    CHECK(cluster::detail::unpackRec(tgIdleP.machineData) == cluster::detail::kRecE);
+    for (auto &entry : schedState.trackedPrimeTgs) entry = nullptr;
+    installed.thread_group_init(&idlePDesc);
+    CHECK(tgIdleP.rec == CLUSTER_TYPE_P);
+    publishTg(&tgIdleP.machineData, cluster::Recommendation::E);
+    CHECK(tgIdleP.rec == CLUSTER_TYPE_P);
+    sweepTrackedPrimeTgs(clockNow, cluster::PrimePolicy::LowPower, false);
+    CHECK(tgIdleP.rec == CLUSTER_TYPE_E);
+
     // 8. Unregister triggers thread_group_resync(FALSE) -> tgDeinit restores CLUSTER_TYPE_SMP on all groups.
     unregisterPerfcontrol();
     CHECK(tgApp.rec == CLUSTER_TYPE_SMP && tgCrit.rec == CLUSTER_TYPE_SMP &&
