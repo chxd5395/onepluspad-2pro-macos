@@ -11,17 +11,19 @@ struct RxPages {
   static constexpr uint32_t tables = (count + iova::kL2Entries - 1) / iova::kL2Entries;
   static_assert(kRxBufferBytes <= page && count <= UINT16_MAX && page * iova::kL2Entries == kIovaBlockBytes);
   struct Ticket {
-    uint32_t busy;
+    uint64_t *freeWord, bit;
     uint16_t id;
     const uint8_t *frame;
     uint32_t length, checksum;
-    void giveBack() { __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE); }
+    void giveBack() { __atomic_fetch_or(freeWord, bit, __ATOMIC_RELEASE); }
   };
   uint8_t *memory;
   uint64_t *pte, leaf[count], base;
   uint16_t active[slots];
   Ticket tickets[loans], *batch[kDpRxBudget];
-  uint32_t cursor, pending;
+  static_assert(loans % 64 == 0);
+  uint64_t freeWords[loans / 64];
+  uint32_t pending;
   bool disabled;
 
   template<class Physical>
@@ -43,7 +45,14 @@ struct RxPages {
       if (i < slots) {
         active[i] = uint16_t(i);
         pte[i] = leaf[i];
-      } else tickets[i - slots].id = uint16_t(i);
+      } else {
+        const unsigned index = i - slots;
+        Ticket &t = tickets[index];
+        t.id = uint16_t(i);
+        t.freeWord = &freeWords[index / 64];
+        t.bit = 1ull << (index % 64);
+        *t.freeWord |= t.bit;
+      }
     }
     for (unsigned i = 0; i < tables; ++i) l2[first+i] = iova::tableDesc(tablePa + i * page);
     return true;
@@ -68,10 +77,12 @@ struct RxPages {
     if (rx.refillVa[cookie] != va || rx.refillBus[cookie] != base + old * page ||
         offset < kRxDescBytes || offset > kRxDescBytes + kRxDescL3PadMask || offset + len > kRxBufferBytes ||
         pte[old] != leaf[old]) return false;
-    for (unsigned i = 0; i < loans; ++i) {
-      Ticket &t = tickets[cursor++ % loans];
-      if (__atomic_load_n(&t.busy, __ATOMIC_ACQUIRE)) continue;
-      __atomic_store_n(&t.busy, 1u, __ATOMIC_RELAXED);
+    // Only the ladder removes bits. Concurrent final releases only add them.
+    for (unsigned i = 0; i < loans / 64; ++i) {
+      const uint64_t available = __atomic_load_n(&freeWords[i], __ATOMIC_RELAXED);
+      if (!available) continue;
+      Ticket &t = tickets[i * 64 + __builtin_ctzll(available)];
+      __atomic_fetch_and(t.freeWord, ~t.bit, __ATOMIC_ACQUIRE);
       // A returned page can contain network stack writes. Clear its entire
       // device-visible extent, including any headroom, before remapping.
       __builtin_memset(memory + t.id * page, 0, page);

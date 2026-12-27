@@ -44,6 +44,9 @@ constexpr uint32_t kAwdlDefaultSyncIntervalMs = SM8750_WIFI_AWDL_PSF_INTERVAL_TU
 // half-timeout (1500 ms) per non-blocking AWDL bringup step, one-third (1000 ms) per WMI mgmt/data TX slot.
 constexpr uint32_t kAwdlStepTimeoutMs = 1500;
 constexpr uint32_t kAwdlMgmtSlotTimeoutMs = 1000;
+// Local idle policy: allow three of the longest supported sync intervals
+// (setSyncTemplate/setMifTemplate). WMI action discovery remains armed.
+constexpr uint32_t kAwdlRxQuietMs = 3000;
 // Apple AWDL 16-slot channel sequence (16 TU = 16.384 ms per AW slot; peer off-channel gaps up to 6 slots = 98.3 ms):
 // retry unicast NO_ACK up to 3 times at 35 ms spacing (105 ms span > 98.3 ms max off-channel gap).
 constexpr uint32_t kAwdlDataMaxRetries = 3u;
@@ -212,6 +215,7 @@ struct WifiAwdlBridge {
   // An AWDL action frame of another station came since the bring-up. Those need no selection (WMI_MGMT_RX) and precede
   // any data a peer sends; the selection also takes en0's unicast frames past the reorder unit, so it waits for one.
   bool peerHeard = false;
+  uint64_t peerActivityMs = 0;
   bool startRespSeen = false;
   uint32_t startRespStatus = 0;
   bool stopEvtSeen = false;
@@ -279,6 +283,7 @@ struct WifiAwdlBridge {
     vdevDeleteStuck = false;
     rxFilterMask = 0;
     peerHeard = false;
+    peerActivityMs = 0;
     startRespSeen = false;
     stopEvtSeen = false;
     deleteRespSeen = false;
@@ -438,16 +443,20 @@ struct WifiAwdlBridge {
 
   // True while AWDL is truly busy on the air (peer heard, sync/MIF transmitting, or data/action active),
   // as opposed to an idle vdev that can coexist with en0 STA power save.
-  bool radioBusy() const
+  bool hasRadioWork() const
   {
-    if (state == AwdlState::Off) return false;
-    if (state != AwdlState::Running) return true;
-    if (peerHeard || rxFilterMask != 0u || desiredSyncEnabled != 0u || actionCount > 0 || dataCount > 0 ||
+    if ((desiredSyncEnabled && (syncTemplateLen >= 40 || mifTemplateLen >= 40)) ||
+        peerCmdCount || actionCount || dataCount ||
         mgmtInFlight > 0 || dataWmiInFlight > 0)
       return true;
     for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i)
       if (mgmtSlots[i].busy && !mgmtSlots[i].orphaned && mgmtSlots[i].retryWait) return true;
     return false;
+  }
+  bool radioBusy() const
+  {
+    if (state == AwdlState::Off) return rxFilterMask != 0;
+    return state != AwdlState::Running || peerHeard || rxFilterMask || hasRadioWork();
   }
   // Exact earliest future wakeup timestamp (ms) when AWDL is Running without kHttErrDst active, or Off in backoff.
   // Returns 0 when no timed event is scheduled.
@@ -478,7 +487,7 @@ struct WifiAwdlBridge {
   // In Running standby (rxFilterMask == 0 and queues empty), the ladder sleeps until nextWakeMs() instead of polling at 500 Hz.
   bool needsFastWake() const
   {
-    if (state == AwdlState::Off) return bringupDue() || rxFilterMask != 0u || mgmtInFlight > 0 || dataWmiInFlight > 0;
+    if (state == AwdlState::Off) return (bringupDue() && lastStepMs >= bringupBackoffUntilMs) || rxFilterMask != 0u || mgmtInFlight > 0 || dataWmiInFlight > 0;
     if (state != AwdlState::Running) return true;
     if (rxFilterMask != 0u || peerHeard || configDirty || !desiredEnabled || shuttingDown) return true;
     if (peerCmdCount > 0 || actionCount > 0 || dataCount > 0) return true;
@@ -666,6 +675,7 @@ struct WifiAwdlBridge {
           if (macEquals(av.srcMac, activeSelfMac)) return true;
           ++stats.rx_action;
           peerHeard = true;
+          peerActivityMs = eventNowMs;
           if (io && io->onRxAction) {
             sm8750_wifi_awdl_rx_action meta{};
             meta.freq_mhz = rx.freq;
@@ -687,12 +697,14 @@ struct WifiAwdlBridge {
 
   // Classifies a received data-path MSDU (or raw/native-wifi A-MSDU) and delivers AWDL frames via io.onRxData.
   // Returns true if the frame belonged to AWDL and must NOT be passed to en0.
-  bool onRxData(const AwdlBridgeIo &io, const DpRxMeta &meta, const uint8_t *frame, uint32_t length)
+  bool onRxData(const AwdlBridgeIo &io, const DpRxMeta &meta, const uint8_t *frame, uint32_t length, uint64_t nowMs = 0)
   {
     if (meta.ppduTs) observePpduTs(meta.ppduTs);
     if (!rxActive()) return false;
     return awdlForEachRxData(meta, frame, length, rxFilter(), [&](const AwdlRxData &view) {
       if (macEquals(view.srcMac, activeSelfMac)) return;
+      peerHeard = true;
+      peerActivityMs = nowMs ? nowMs : lastStepMs;
       ++stats.rx_data;
       if (view.strippedRfc1042) ++stats.rx_rfc1042_stripped;
       if (view.fromAmsdu) ++rxAmsduSubframes;
@@ -909,7 +921,16 @@ struct WifiAwdlBridge {
         enterState(AwdlState::TeardownPeers, nowMs);
         return;
       }
-      if (peerHeard && rxFilterMask != kAwdlRxFilterAllRadios) syncRxFilter(io, true);
+      // A discovery frame does not pin the no-MSI ring for the life of the vdev.
+      // Keep the last discovery across idle so queued TX/sync can reopen RX
+      // before the first reply, without waiting for another WMI action.
+      if (peerActivityMs && hasRadioWork()) {
+        peerActivityMs = nowMs;
+        peerHeard = true;
+      } else if (peerHeard && nowMs >= peerActivityMs + kAwdlRxQuietMs) {
+        peerHeard = false;
+      }
+      if (rxFilterMask != (peerHeard ? kAwdlRxFilterAllRadios : 0u)) syncRxFilter(io, peerHeard);
       if (configDirty) {
         configDirty = false;
         const bool macOrBssChanged = !macEquals(activeSelfMac, desiredSelfMac) || !macEquals(activeBssid, desiredBssid);
@@ -1192,6 +1213,7 @@ struct WifiAwdlBridge {
     activeChannel = 0;
     vdevUp = false;
     peerHeard = false;
+    peerActivityMs = 0;
     stats.vdev_up = 0;
     stats.freq_mhz = 0;
     stats.peers_active = 0;

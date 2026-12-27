@@ -1299,12 +1299,12 @@ void nocVote(bool on)
 }
 
 // Step SN4 down to minimum keep-alive vote (1) during sustained MHI M2 idle, and restore peak bandwidth on wake.
-void nocVoteLow(bool low)
+int nocVoteLow(bool low)
 {
-  if (!gArgs.noc || !gNoc.voted || !gNoc.address || (gNoc.rc && gNoc.rc != -4)) return;
-  const uint32_t target = low ? 1u : (gNoc.vote ? gNoc.vote : 1u);
+  if (!gArgs.noc || !gNoc.voted || !gNoc.address || (gNoc.rc && gNoc.rc != -4) || gNoc.vote <= 1) return -22;
+  const uint32_t target = low ? 1u : gNoc.vote;
   const VrmCmd cmd = {0, bcmCommand(0, target)};
-  (void)rpmhSend(kNocBcmName, gNoc.address, &cmd, 1);
+  return rpmhSend(kNocBcmName, gNoc.address, &cmd, 1);
 }
 
 // pciePowerDown's NoC step: the vote goes once the controller's clocks are off, before its power domain (Linux's order).
@@ -1539,6 +1539,7 @@ iova::Window gIovaWindow;
 iova::Plan gIovaPlan;
 
 RxPages *gRxPages;
+uint32_t gRxInlineBytes;
 IOBufferMemoryDescriptor *gRxMemory;
 
 // RX pages and tables remain prepared for the same lifetime as gDmaBuffer.
@@ -1560,6 +1561,7 @@ void rxPrepare(uint64_t *words, uint64_t tablePa)
                      const auto pa = mem->getPhysicalSegment(off, &contiguous, kIOMemoryMapperNone);
                      return contiguous >= RxPages::page ? pa : 0;
                    })) {
+      gRxInlineBytes = mbuf_get_mhlen();  // XNU header mbuf capacity, no external cluster needed
       gRxPages = pool;
       gRxMemory = mem;
       return;
@@ -1717,7 +1719,7 @@ StatsPolicy gStatsPolicy;
 BgScanBackoff gBgScanBackoff;
 volatile uint32_t gStatsDemand;
 void notifyFrontend();
-bool gChipDead, gDisableRuntimePm;
+bool gChipDead, gDisableRuntimePm, gPmRecoveryUsed;
 bool mhiEnsureAwakeNow();
 
 // The chip's own registers above 0x80000 through its remap window; level 4 reads only the SoC version, for the log, and level 6
@@ -1725,7 +1727,7 @@ bool mhiEnsureAwakeNow();
 // the two accesses of a windowed read or write are never interleaved with another's.
 uint32_t chipRead(uint32_t address)
 {
-  if (__builtin_expect(gMhiPmActive && (!gMhiPm.wakeAsserted || gMhiPm.state != MhiPmState::M0Active || gMhiPm.nocLow), 0))
+  if (__builtin_expect(gMhiPmActive && (!gMhiPm.wakeAsserted || gMhiPm.state != MhiPmState::M0Active || gMhiPm.nocRestoreNeeded), 0))
     if (!mhiEnsureAwakeNow()) return 0xffffffffu;
   if (address < kChipWindowStart) return barRd(nullptr, address);
   barWr(nullptr, kChipWindowReg, kChipWindowEnable | ((address >> kChipWindowShift) & kChipWindowMask));
@@ -1734,7 +1736,7 @@ uint32_t chipRead(uint32_t address)
 }
 void chipWrite(uint32_t address, uint32_t value)
 {
-  if (__builtin_expect(gMhiPmActive && (!gMhiPm.wakeAsserted || gMhiPm.state != MhiPmState::M0Active || gMhiPm.nocLow), 0))
+  if (__builtin_expect(gMhiPmActive && (!gMhiPm.wakeAsserted || gMhiPm.state != MhiPmState::M0Active || gMhiPm.nocRestoreNeeded), 0))
     if (!mhiEnsureAwakeNow()) return;
   if (address < kChipWindowStart) {
     barWr(nullptr, address, value);
@@ -1860,8 +1862,11 @@ bool mhiEnsureAwakeNow()
   if (gChipDead) return false;
   if (gMhiRegLen && gBarVa && gMhiPm.ensureAwake(gMhiIo, gMhiRegLen, nowMs(), nocVoteLow,
                                                 [](unsigned us) { IODelay(us); })) return true;
-  // Abort this pass; leave runtime PM off on subsequent radio restarts.
-  gDisableRuntimePm = gChipDead = true;
+  // Abort this pass. Only a fresh firmware boot reaching level 7 can try
+  // runtime PM again. A second failure retains the original permanent fallback.
+  gDisableRuntimePm = gPmRecoveryUsed;
+  gPmRecoveryUsed = true;
+  gChipDead = true;
   return false;
 }
 
@@ -2707,14 +2712,24 @@ unsigned pump(bool &stop)
   return seen;
 }
 
-// Drain MHI primary control events (M1 -> M2, SYS_ERR, RDDM) in level 7/8 when an MHI MSI vector fired,
+// Check only ER0, the control ring drained by levels 7/8. Its producer
+// pointer is in coherent RAM, so this also catches a missed MSI without BAR reads.
+bool mhiControlPending()
+{
+  if (!gIpcrPlanned || !gIpcr.erdb || !gContexts.va) return false;
+  const uint64_t rp = mhidetail::load64(mhiEventCtx(gContexts, 0) + 28);
+  const uint64_t offset = rp - gContexts.eventBus[0];
+  return rp != gContexts.acked[0] && offset < gContexts.eventBytes[0] && offset % kMhiElement == 0;
+}
+
+// Drain MHI primary control events (M1 -> M2, SYS_ERR, RDDM) in level 7/8,
 // avoiding per-turn BAR0 reads that would prevent PCIe L1/L1ss and MHI M2 residency.
 bool mhiCheckEventsAndHealth(uint64_t now)
 {
   if (gChipDead) return true;
   uint64_t mhiIrqs = 0;
   if (gMsiLock) withMsiReceiver([&](const MsiReceiver &r) { mhiIrqs = r.takenMhi; });
-  if (mhiIrqs != gLastMhiIrqs) {
+  if (mhiIrqs != gLastMhiIrqs || mhiControlPending()) {
     gLastMhiIrqs = mhiIrqs;
     bool fatal = false, hasState = false;
     uint32_t lastState = 0;
@@ -6155,7 +6170,7 @@ __attribute__((noinline)) void psTurn(uint64_t now)
   if (rc < 0) {
     note("level 8: power save %s: the command could not be sent (it stays %s)", want ? "on" : "off", gPs.applied ? "on" : "off");
     gPs.step = 0;
-    gPs.applied = want;   // not tried again until the next change
+    // Keep the last sent state. Fatal transport errors already stop the link.
     return;
   }
   if (needIdleUpdate) {
@@ -6964,20 +6979,21 @@ void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
     return;
   }
   const bool moves = turnMoves();
-  const bool allowMhiSleep = !moves && gMhiPmActive && gArgs.wake && !cePending(gCe) &&
+  const bool allowMhiSleep = !moves && gMhiPmActive && gArgs.wake && !mhiControlPending() && !cePending(gCe) &&
       !(gL8.on && dpTrafficPending(gDp)) && (!gAwdlBridge || !gAwdlBridge->radioBusy()) && gBgScan != kBgScanSent && !nameScanActive(gNameScan);
   if (allowMhiSleep) {
     gMhiPm.maybeIdle(gMhiIo, gMhiRegLen, now, allowMhiSleep, nocVoteLow);
   }
   // Bound first lost-MSI latency even before SleepWatch detects it.
   const uint64_t idle = now >= gL8.lastTrafficAt ? now - gL8.lastTrafficAt : 0;
-  uint32_t ms = moves ? kStepMs : !gL8.live || gSleepWatch.lost ? 1000u :
+  uint32_t ms = moves ? kStepMs : !gL8.live ? 1000u :
                 idle < 2000 ? 250u : idle < 10000 ? 1000u : idle < 60000 ? 5000u : 30000u;
   const bool statsDemand = __atomic_load_n(&gStatsDemand, __ATOMIC_ACQUIRE) != 0;
   const uint64_t statsDue =
       gL8.live ? gStatsPolicy.nextDueMs(gDp.st.txFrames, gDp.st.rxFrames, gArgs.l8status != 0 || statsDemand) : 0;
   const uint64_t statusDue = (gArgs.l8status && gL8.live) ? gL8.lastStatus + gArgs.l8status : 0;
-  const uint64_t psDue = (gL8.live && gSta.authorized && gPs.applied == 1u && gPs.idleMs > kPsIdleDeepMs && gL8.lastTrafficAt)
+  const uint64_t psDue = (gL8.live && gSta.authorized && gPs.applied == 1u && gPs.idleMs > kPsIdleDeepMs && gL8.lastTrafficAt &&
+                          now < gL8.lastTrafficAt + kPsBurstWindowMs)
                              ? gL8.lastTrafficAt + kPsBurstWindowMs
                              : 0;
   const uint64_t awdlDue = gAwdlBridge ? gAwdlBridge->nextWakeMs() : 0;
@@ -6990,7 +7006,7 @@ void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
     if (due <= now) { ms = 1; break; }
     if (due - now < ms) ms = uint32_t(due - now);
   }
-  workSleep(seen, ms, [] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp)); });
+  workSleep(seen, ms, [] { return mhiControlPending() || cePending(gCe) || (gL8.on && dpTrafficPending(gDp)); });
 }
 
 // One context invalidation per ordered batch, never one per packet. The
@@ -7077,7 +7093,7 @@ void level8Turn(uint64_t now)
         },
         [&](const uint8_t *frame, uint32_t length, uint32_t csumValid) {
           if (gDp.rxHalted || !attached || !client.input) return false;
-          if (gRxPages && gDp.delivering < RxPages::slots && length >= 14 &&
+          if (gRxPages && gDp.delivering < RxPages::slots && length >= 14 && length > gRxInlineBytes &&
               !(frame[12] == 0x88 && frame[13] == 0x8e) &&
               gRxPages->stage(gHtt, gDp.delivering, frame, length, csumValid)) return true;
           rxDrain(client);  // preserve delivery order across copy and loan paths
@@ -7093,6 +7109,10 @@ void level8Turn(uint64_t now)
           IOLockUnlock(gNetCallLock);
         });
     level8EarlyInput(batch);
+    auto finishRx = [&] {
+      if (attached) rxDrain(client);
+      return !gDp.rxHalted;
+    };
     // AWDL's receive (the MD/MO selection on or being taken back) puts en0 behind dpAllowEn0Frame; otherwise the station's
     // data path alone.
     const bool awdlRx = gAwdlBridge && gAwdlBridge->rxActive();
@@ -7103,18 +7123,15 @@ void level8Turn(uint64_t now)
       dpPollEx(
           gDp, gChipIo,
           [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t length) {
-            if (gAwdlBridge->onRxData(aio, meta, frame, length)) return;
+            if (gAwdlBridge->onRxData(aio, meta, frame, length, now)) return;
             if (dpAllowEn0Frame(kind, meta, gL8.live, gSta.rsn, gSta.bssid, gLink.vdevMac, true))
               level8Deliver(kind, frame, length, meta.csumValid, now, batch);
           },
-          awdlRx);
+          awdlRx, finishRx);
     } else {
       dpPoll(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
         level8Deliver(kind, frame, length, csumValid, now, batch);
-      }, [&] {
-        if (attached) rxDrain(client);
-        return !gDp.rxHalted;
-      });
+      }, finishRx);
     }
   }
   if (gDp.rxHalted) return;

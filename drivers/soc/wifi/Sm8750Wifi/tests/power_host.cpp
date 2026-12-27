@@ -181,12 +181,12 @@ void testMhiRuntimePm()
   const MhiIo io = {&hw, FakeMhi::rd, FakeMhi::wr};
   MhiRuntimePm pm;
   pm.reset(1000, true);
-  assert(pm.state == MhiPmState::M0Active && pm.wakeAsserted && !pm.nocLow);
+  assert(pm.state == MhiPmState::M0Active && pm.wakeAsserted && !pm.nocRestoreNeeded);
   assert(pm.nextDeadlineMs() == 1000 + kMhiIdleMs);
 
   bool nocIsLow = false;
   unsigned nocCalls = 0;
-  auto setNoc = [&](bool low) { nocIsLow = low; ++nocCalls; };
+  auto setNoc = [&](bool low) { nocIsLow = low; ++nocCalls; return 0; };
   unsigned sleptUs = 0;
   auto udelay = [&](unsigned us) { sleptUs += us; };
 
@@ -213,16 +213,26 @@ void testMhiRuntimePm()
 
   // Before 500 ms sustained M2: SN4 stays high.
   pm.maybeIdle(io, hw.reglen, 1500, true, setNoc);
-  assert(!pm.nocLow && !nocIsLow && nocCalls == 0);
+  assert(!pm.nocRestoreNeeded && !nocIsLow && nocCalls == 0);
+
+  auto reject = [](bool) { return -16; };
+  auto busy = pm;
+  busy.maybeIdle(io, hw.reglen, 1620, true, reject);
+  assert(!busy.nocRestoreNeeded && busy.nextDeadlineMs() == 0);
+  auto uncertain = pm;
+  uncertain.maybeIdle(io, hw.reglen, 1620, true, [](bool) { return -60; });
+  assert(uncertain.nocRestoreNeeded && uncertain.nextDeadlineMs() == 0);
 
   // At >= 500 ms sustained M2: SN4 steps down to low keep-alive vote.
   pm.maybeIdle(io, hw.reglen, 1620, true, setNoc);
-  assert(pm.nocLow && nocIsLow && pm.nextDeadlineMs() == 0u);
+  assert(pm.nocRestoreNeeded && nocIsLow && pm.nextDeadlineMs() == 0u);
 
   // Host needs BAR0/CE/DP access -> ensureAwake restores SN4 first, asserts wake=1, polls until M0.
+  assert(!pm.ensureAwake(io, hw.reglen, 1999, reject, udelay));
+  assert(pm.nocRestoreNeeded && !pm.wakeAsserted);
   hw.pollsUntilM0 = 4;
   assert(pm.ensureAwake(io, hw.reglen, 2000, setNoc, udelay));
-  assert(!pm.nocLow && !nocIsLow);
+  assert(!pm.nocRestoreNeeded && !nocIsLow);
   assert(pm.state == MhiPmState::M0Active && pm.wakeAsserted && hw.wakeDb == 1u);
   assert(sleptUs == 3u * kMhiWakePollUs);
   assert(pm.nextDeadlineMs() == 2000 + kMhiIdleMs);

@@ -1337,7 +1337,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
         dp.rxAmsduMpdu = DpMpduMeta{};
         ++dp.st.rxMulti;
       } else {
-        if (!Awdl && va && first && last && !(get32(va + kRxDescMpduInfo6) & kRxDescMpduAmsduPresent))
+        if (va && first && last && !(get32(va + kRxDescMpduInfo6) & kRxDescMpduAmsduPresent))
           dp.delivering = cookie;
         const bool delivered = va && en0(va, first, last, true, false, &dp.rxAmsduMpdu, dp.rxAmsduActive);
         dp.delivering = kRxRefillEntries;
@@ -1689,11 +1689,11 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Finish finish 
 // The same turn while AWDL receives (dpAwdlRx on): `deliverEx(kind, meta, frame, length)` gets en0's frames with their
 // metadata (meta.csumValid as dpPoll's csumValid; the caller applies dpAllowEn0Frame) and, with `allowNonEth`, AWDL's frames
 // as kDpRxOther; the non-monitor destination ring is drained too.
-template <class DeliverEx>
-inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, DeliverEx deliverEx, bool allowNonEth)
+template <class DeliverEx, class Finish = DpNoLoans>
+inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, DeliverEx deliverEx, bool allowNonEth, Finish finish = {})
 {
   auto none = [](uint32_t, const uint8_t *, uint32_t, uint32_t) {};
-  return dpdetail::poll<true>(dp, io, none, deliverEx, allowNonEth, DpNoLoans{});
+  return dpdetail::poll<true>(dp, io, none, deliverEx, allowNonEth, finish);
 }
 
 }  // namespace sm8750wifi

@@ -306,17 +306,17 @@ int main()
   CHECK(held && !memcmp(held.get(), ip.data(), ip.size()));
   auto clone = held;
   held.reset();
-  CHECK(pool->tickets[0].busy);
+  CHECK(!(pool->freeWords[0] & 1));
   auto stage = [&](unsigned i) {
     return pool->stage(*restarted, i, restarted->refillVa[i] + kRxDescBytes, 100, 0);
   };
   // Simulate outstanding loans from earlier batches.
-  for (unsigned i = kDpRxBudget; i < RxPages::loans; ++i) pool->tickets[i].busy = 1;
+  for (unsigned i = kDpRxBudget; i < RxPages::loans; ++i) pool->freeWords[i / 64] &= ~(1ull << (i % 64));
   for (unsigned i = 0; i < kDpRxBudget - 1; ++i) CHECK(stage(i));
   CHECK(!stage(kDpRxBudget));
   std::thread release([copy = std::move(clone)]() mutable { copy.reset(); });
   release.join();
-  CHECK(!pool->tickets[0].busy && !l3[6]);
+  CHECK((pool->freeWords[0] & 1) && !l3[6]);
   CHECK(stage(kDpRxBudget) && l3[6] && pool->active[kDpRxBudget] == 6);
   CHECK(!original[kRxDescBytes + 12]);
   unsigned delivered = 0;
@@ -328,7 +328,7 @@ int main()
   CHECK(syncs == 2 && delivered == kDpRxBudget);
   CHECK(stage(100));
   pool->drain([] { return false; }, [&](RxPages::Ticket &t, bool ok) {
-    CHECK(!ok && !l3[t.id] && t.busy);
+    CHECK(!ok && !l3[t.id] && !(*t.freeWord & t.bit));
   });
   CHECK(pool->disabled && !stage(101));
   CHECK(got.size() == 2);

@@ -414,6 +414,18 @@ static void testRxFilterRetryAndTeardownTimeouts()
   stepAt();
   assert(bridge->rxFilterMask == kAwdlRxFilterAllRadios && radio.rxFilterApplied == kAwdlRxFilterAllRadios);
 
+  // A lone discovery ages out. Keep polling while one radio still needs restoration.
+  radio.rxFilterFailMask = 0x1u;
+  stepAt(kAwdlRxQuietMs);
+  assert(!bridge->peerHeard && bridge->rxFilterMask == 1 && bridge->needsFastWake());
+  radio.rxFilterFailMask = 0;
+  stepAt();
+  assert(!bridge->needsFastWake() && !bridge->radioBusy());
+  const uint8_t data[] = {1, 2, 3};
+  assert(bridge->enqueueData(peerMac, 0x86dd, data, sizeof data));
+  stepAt();
+  assert(bridge->rxFilterMask == kAwdlRxFilterAllRadios);
+
   // Teardown with credit starvation on VDEV_DOWN / VDEV_STOP / VDEV_DELETE MUST attempt VDEV_STOP
   // after VDEV_DOWN times out, reset vdevStarted/vdevCreated/bssPeerCreated in finishTeardown(),
   // retry per-radio RX filter restoration in Off, and latch bringup disabled until resetRadioPass().
@@ -890,8 +902,8 @@ static void testUnicastNoAckRetryAndAmsduRx()
   assert(bridge->txDataRetries == retriesBefore && bridge->stats.tx_data_tqm_err == 2u);
 
   // 3b. Idle Running standby (no peer heard, rxFilterMask == 0, queues empty) sleeps without 2 ms polling;
-  //     when sync is also disabled, radioBusy() clears so en0 STA power save stays active.
-  assert(!bridge->needsFastWake() && bridge->radioBusy() && bridge->nextWakeMs() == 0u);
+  //     a sync request without a transmit template is idle too.
+  assert(!bridge->needsFastWake() && !bridge->radioBusy() && bridge->nextWakeMs() == 0u);
   cfg.sync_enabled = 0;
   bridge->setDesiredConfig(cfg);
   tick(1);
@@ -1065,7 +1077,7 @@ int main()
   idle.mifTemplateLen = idle.syncTemplateLen = 40;
   idle.nextSyncTxMs = 250;
   idle.nextMifTxMs = 140;
-  assert(idle.nextWakeMs() == 140u);
+  assert(idle.radioBusy() && idle.nextWakeMs() == 140u);
   idle.nextMifTxMs = 400;
   assert(idle.nextWakeMs() == 250u);
   idle.dataCount = 1;

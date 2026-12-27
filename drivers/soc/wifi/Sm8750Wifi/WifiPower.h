@@ -206,7 +206,7 @@ enum class MhiPmState : uint8_t { M0Active = 0, M0IdleReleased, M2Sleep };
 struct MhiRuntimePm {
   MhiPmState state = MhiPmState::M0Active;
   bool wakeAsserted = true;
-  bool nocLow = false;
+  bool nocRestoreNeeded = false;
   uint64_t lastActivityMs = 0;
   uint64_t m2SinceMs = 0;
 
@@ -214,7 +214,7 @@ struct MhiRuntimePm {
   {
     state = wakeHeld ? MhiPmState::M0Active : MhiPmState::M0IdleReleased;
     wakeAsserted = wakeHeld;
-    nocLow = false;
+    nocRestoreNeeded = false;
     lastActivityMs = nowMs;
     m2SinceMs = 0;
   }
@@ -225,7 +225,7 @@ struct MhiRuntimePm {
   uint64_t nextDeadlineMs() const
   {
     if (state == MhiPmState::M0Active && wakeAsserted) return lastActivityMs + kMhiIdleMs;
-    if (state == MhiPmState::M2Sleep && !nocLow && m2SinceMs) return m2SinceMs + kNocIdleMs;
+    if (state == MhiPmState::M2Sleep && !nocRestoreNeeded && m2SinceMs) return m2SinceMs + kNocIdleMs;
     return 0;
   }
 
@@ -234,9 +234,9 @@ struct MhiRuntimePm {
   bool ensureAwake(const MhiIo &io, uint32_t reglen, uint64_t nowMs, SetNoc setNoc, DelayUs udelay)
   {
     lastActivityMs = nowMs;
-    if (nocLow) {
-      setNoc(false);   // restore peak SN4 bandwidth
-      nocLow = false;
+    if (nocRestoreNeeded) {
+      if (setNoc(false) != 0) return false;   // no BAR access until peak SN4 is restored
+      nocRestoreNeeded = false;
     }
     if (wakeAsserted && state == MhiPmState::M0Active) return true;
     const bool wasM2 = (state == MhiPmState::M2Sleep);
@@ -293,9 +293,12 @@ struct MhiRuntimePm {
         wakeAsserted = false;
         state = MhiPmState::M0IdleReleased;
       }
-    } else if (state == MhiPmState::M2Sleep && !nocLow && m2SinceMs && nowMs >= m2SinceMs + kNocIdleMs) {
-      setNoc(true);    // step SN4 down to minimum keep-alive vote
-      nocLow = true;
+    } else if (state == MhiPmState::M2Sleep && !nocRestoreNeeded && m2SinceMs && nowMs >= m2SinceMs + kNocIdleMs) {
+      const int rc = setNoc(true);
+      // rpmhSend can time out after triggering SN4. Restore even if the
+      // completion was lost, unlike a busy request which was never sent.
+      nocRestoreNeeded = rc == 0 || rc == -60;
+      m2SinceMs = 0;   // one attempt per M2 entry, even when RPMh is busy
     }
   }
 };
