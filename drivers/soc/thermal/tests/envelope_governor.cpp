@@ -824,20 +824,35 @@ void testClusterPolicyStateMachine()
     CHECK(pol.evaluate(&coldWord, PerfClass::Ui, 50, 0, false, false, 3330, PrimePolicy::Normal) ==
           Recommendation::E);
 
-    // Light cold launch exits early on 2 consecutive valid samples < 25%, or at 32 ms when < 60%.
-    uint64_t lightLaunch = 0, bgLaunch = 0;
+    // Light cold launch exits early on 2 consecutive valid samples < 25% and demotes immediately to E,
+    // or at 32 ms when < 60% (immediately demoting if < downUtil, staying on P if >= downUtil).
+    uint64_t lightLaunch = 0, gateDemote = 0, gateKeep = 0, bgLaunch = 0;
     CHECK(pol.onInit(&lightLaunch, 69, kTgFlagUiApp, sizeof(lightLaunch), 3400, PrimePolicy::Normal, true, false) ==
           Recommendation::P);
     CHECK(pol.evaluate(&lightLaunch, PerfClass::Ui, 100, 0, false, false, 3406, PrimePolicy::Normal) ==
           Recommendation::None);
     CHECK(ClusterPolicy::launchActive(&lightLaunch));  // 1st low sample (< 25%)
+    const uint64_t earlyBefore = pol.launchEarlyExits;
     CHECK(pol.evaluate(&lightLaunch, PerfClass::Ui, 100, 0, false, false, 3412, PrimePolicy::Normal) ==
-          Recommendation::None);
-    CHECK(!ClusterPolicy::launchActive(&lightLaunch));  // 2nd consecutive low sample clears launch early
+          Recommendation::E);
+    CHECK(!ClusterPolicy::launchActive(&lightLaunch) && detail::unpackRec(lightLaunch) == detail::kRecE &&
+          pol.launchEarlyExits == earlyBefore + 1u);
 
-    // Backgrounding (flags_update dropping UI_APP/GAME_MODE) clears launch immediately; re-entering
-    // foreground while Prime has headroom starts launch, while primeSaturated rejects it and a
-    // repeated foreground update does not spuriously start launch.
+    CHECK(pol.onInit(&gateDemote, 74, kTgFlagUiApp, sizeof(gateDemote), 3420, PrimePolicy::Normal, true, false) ==
+          Recommendation::P);
+    CHECK(pol.evaluate(&gateDemote, PerfClass::Ui, 350, 0, false, false, 3452, PrimePolicy::Normal) ==
+          Recommendation::E);  // failed 32 ms gate (< 60%) and < 400 UI downUtil -> immediate demote
+    CHECK(!ClusterPolicy::launchActive(&gateDemote) && detail::unpackRec(gateDemote) == detail::kRecE);
+
+    CHECK(pol.onInit(&gateKeep, 75, kTgFlagUiApp, sizeof(gateKeep), 3420, PrimePolicy::Normal, true, false) ==
+          Recommendation::P);
+    CHECK(pol.evaluate(&gateKeep, PerfClass::Ui, 480, 0, false, false, 3452, PrimePolicy::Normal) ==
+          Recommendation::None);  // failed 32 ms gate (< 60%) but >= 400 UI downUtil -> stays on P in hysteresis
+    CHECK(!ClusterPolicy::launchActive(&gateKeep) && detail::unpackRec(gateKeep) == detail::kRecP);
+
+    // Backgrounding (flags_update dropping UI_APP/GAME_MODE) clears launch and immediately demotes
+    // light/launch Prime groups back to E; re-entering foreground while Prime has headroom starts launch,
+    // while primeSaturated rejects it and a repeated foreground update does not spuriously start launch.
     CHECK(pol.onInit(&bgLaunch, 70, kTgFlagApplication, sizeof(bgLaunch), 3500, PrimePolicy::Normal, true, false) ==
           Recommendation::E);
     CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication | kTgFlagUiApp, sizeof(bgLaunch), 3510,
@@ -847,21 +862,68 @@ void testClusterPolicyStateMachine()
                             PrimePolicy::Normal, false) == Recommendation::None);  // repeated fg update: no spurious launch
     CHECK(!ClusterPolicy::launchActive(&bgLaunch));
     CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication, sizeof(bgLaunch), 3515,
-                            PrimePolicy::Normal, false) == Recommendation::None);  // backgrounded
+                            PrimePolicy::Normal, false) == Recommendation::None);  // backgrounded while on E
     CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication | kTgFlagUiApp, sizeof(bgLaunch), 3520,
                             PrimePolicy::Normal, false) == Recommendation::P);  // re-entered fg with Prime headroom
     CHECK(ClusterPolicy::launchActive(&bgLaunch));
     CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication, sizeof(bgLaunch), 3530,
-                            PrimePolicy::Normal, false) == Recommendation::None);  // backgrounded -> launch cleared
-    CHECK(!ClusterPolicy::launchActive(&bgLaunch));
-    // Idle sweep demotes silent P-group to E while preserving its last-active timestamp; a later
-    // Cmd+Tab (> 500 ms idle, util == 0) must NOT spuriously wake Prime.
-    bool keepTracked = true;
-    CHECK(pol.sweepTrackedPrime(&bgLaunch, 3800, PrimePolicy::Normal, false, &keepTracked) == Recommendation::E);
-    CHECK(!keepTracked && detail::unpackRec(bgLaunch) == detail::kRecE);
-    CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication | kTgFlagUiApp, sizeof(bgLaunch), 4100,
+                            PrimePolicy::Normal, false) == Recommendation::E);  // backgrounded -> immediate demote to E
+    CHECK(!ClusterPolicy::launchActive(&bgLaunch) && detail::unpackRec(bgLaunch) == detail::kRecE);
+    // Re-foregrounding a recently backgrounded idle group must NOT spuriously trigger freshSpawnFg launch.
+    CHECK(pol.onFlagsUpdate(&bgLaunch, kTgFlagApplication | kTgFlagUiApp, sizeof(bgLaunch), 3700,
                             PrimePolicy::Normal, false) == Recommendation::None);
     CHECK(!ClusterPolicy::launchActive(&bgLaunch) && detail::unpackRec(bgLaunch) == detail::kRecE);
+
+    // Backgrounding a steady-state Prime group: light (< 500) demotes immediately, heavy (>= 500) keeps P
+    // without extending its idle timestamp, and Critical is always preserved.
+    uint64_t bgSteadyLight = detail::pack(3600, 350, 0, detail::kClsInitialized | detail::kClsUiApp, detail::kRecP);
+    CHECK(pol.onFlagsUpdate(&bgSteadyLight, kTgFlagApplication, sizeof(bgSteadyLight), 3605,
+                            PrimePolicy::Normal, false) == Recommendation::E);
+    CHECK(detail::unpackRec(bgSteadyLight) == detail::kRecE);
+    uint64_t bgSteadyHeavy = detail::pack(3600, 800, 0, detail::kClsInitialized | detail::kClsUiApp, detail::kRecP);
+    CHECK(pol.onFlagsUpdate(&bgSteadyHeavy, kTgFlagApplication, sizeof(bgSteadyHeavy), 3604,
+                            PrimePolicy::Normal, false) == Recommendation::None);
+    CHECK(detail::unpackRec(bgSteadyHeavy) == detail::kRecP && detail::unpackMs(bgSteadyHeavy) == 3600u);
+    uint64_t bgCrit = detail::pack(3600, 100, 0,
+                                   detail::kClsInitialized | detail::kClsUiApp | detail::kClsCritical, detail::kRecP);
+    CHECK(pol.onFlagsUpdate(&bgCrit, kTgFlagCritical, sizeof(bgCrit), 3605,
+                            PrimePolicy::Normal, false) == Recommendation::None);
+    CHECK(detail::unpackRec(bgCrit) == detail::kRecP);
+
+    // Idle sweep demotes silent P-group at >= 120 ms while preserving its last-active timestamp; a later
+    // Cmd+Tab (> 500 ms idle, util == 0) must NOT spuriously wake Prime.
+    uint64_t idleSweepWord = 0;
+    CHECK(pol.onInit(&idleSweepWord, 76, kTgFlagUiApp, sizeof(idleSweepWord), 3500, PrimePolicy::Normal, true, false) ==
+          Recommendation::P);
+    bool keepTracked = false;
+    CHECK(pol.sweepTrackedPrime(&idleSweepWord, 3610, PrimePolicy::Normal, false, &keepTracked) ==
+          Recommendation::None);  // 110 ms < 120 ms -> stays on P
+    CHECK(keepTracked && detail::unpackRec(idleSweepWord) == detail::kRecP);
+    CHECK(pol.sweepTrackedPrime(&idleSweepWord, 3620, PrimePolicy::Normal, false, &keepTracked) ==
+          Recommendation::E);     // 120 ms >= 120 ms -> demoted cleanly to E
+    CHECK(!keepTracked && detail::unpackRec(idleSweepWord) == detail::kRecE &&
+          detail::unpackMs(idleSweepWord) == 3500u);
+    CHECK(pol.onFlagsUpdate(&idleSweepWord, kTgFlagApplication | kTgFlagUiApp, sizeof(idleSweepWord), 4100,
+                            PrimePolicy::Normal, false) == Recommendation::None);
+    CHECK(!ClusterPolicy::launchActive(&idleSweepWord) && detail::unpackRec(idleSweepWord) == detail::kRecE);
+
+    // ThermalTrim sweep proactively demotes non-Critical P-groups below 650 util without waiting 120 ms,
+    // while keeping heavy (>= 650) or Critical P-groups intact.
+    uint64_t trimLight = detail::pack(3700, 500, 0, detail::kClsInitialized | detail::kClsUiApp, detail::kRecP);
+    uint64_t trimHeavy = detail::pack(3700, 850, 0, detail::kClsInitialized | detail::kClsUiApp, detail::kRecP);
+    uint64_t trimCrit = detail::pack(3700, 200, 0, detail::kClsInitialized | detail::kClsCritical, detail::kRecP);
+    const uint64_t idleBeforeTrim = pol.idleDemotes;
+    CHECK(pol.sweepTrackedPrime(&trimLight, 3705, PrimePolicy::ThermalTrim, false, &keepTracked) ==
+          Recommendation::E);
+    CHECK(!keepTracked && detail::unpackRec(trimLight) == detail::kRecE &&
+          (detail::unpackHold(trimLight) & detail::kHoldCooldownBit) != 0u &&
+          pol.idleDemotes == idleBeforeTrim);
+    CHECK(pol.sweepTrackedPrime(&trimHeavy, 3705, PrimePolicy::ThermalTrim, false, &keepTracked) ==
+          Recommendation::None);
+    CHECK(keepTracked && detail::unpackRec(trimHeavy) == detail::kRecP);
+    CHECK(pol.sweepTrackedPrime(&trimCrit, 3705, PrimePolicy::ThermalTrim, false, &keepTracked) ==
+          Recommendation::None);
+    CHECK(keepTracked && detail::unpackRec(trimCrit) == detail::kRecP);
     // Switching foreground to an actively busy app (>= 30% util) or entering Game Mode still admits launch.
     uint64_t busySwitch = 0;
     CHECK(pol.onInit(&busySwitch, 73, kTgFlagApplication, sizeof(busySwitch), 3000, PrimePolicy::Normal, false) ==
@@ -901,7 +963,7 @@ void testClusterPolicyStateMachine()
 
     // Per-class post-demotion cooldowns:
     // - Normal foreground (NonUi/Application): 32 ms
-    // - Interactive/UI/touch (UI_APP / Ui / inputActive): 16 ms
+    // - Interactive/UI/touch (UI_APP / Ui / inputActive): 24 ms
     // - Background/System/Kernel: 120 ms (<= 127 ms 7-bit cap)
     CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 100, 0, false, false, 4140, PrimePolicy::Normal) ==
           Recommendation::E);  // demoted -> enters 32 ms foreground cooldown
@@ -910,18 +972,22 @@ void testClusterPolicyStateMachine()
     CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4165, PrimePolicy::Normal) ==
           Recommendation::None);  // 25 ms < 32 ms cooldown -> still suppressed
     CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4175, PrimePolicy::Normal) ==
-          Recommendation::None);  // 35 ms -> cooldown expired, dwell starts (10 ms < 16 ms)
+          Recommendation::None);  // 35 ms -> cooldown expired at 4172, 3 ms post-cooldown dwell (< 16 ms)
     CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4185, PrimePolicy::Normal) ==
-          Recommendation::P);     // sustained past cooldown -> promotes cleanly
+          Recommendation::None);  // 13 ms post-cooldown dwell (< 16 ms; cooldown time not double-counted)
+    CHECK(pol.evaluate(&shelfWord, PerfClass::NonUi, 950, 0, true, false, 4188, PrimePolicy::Normal) ==
+          Recommendation::P);     // 16 ms post-cooldown dwell -> promotes cleanly
 
-    // Interactive UI cooldown is 16 ms (re-promotes after 16 ms cooldown + 10 ms UI dwell).
+    // Interactive UI cooldown is 24 ms (re-promotes after 24 ms cooldown + 10 ms UI dwell).
     CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 50, 0, false, false, 4200, PrimePolicy::Normal) ==
-          Recommendation::E);  // demoted -> enters 16 ms interactive cooldown
+          Recommendation::E);  // demoted -> enters 24 ms interactive cooldown
     CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 950, 0, false, false, 4210, PrimePolicy::Normal) ==
-          Recommendation::None);  // 10 ms < 16 ms cooldown -> suppressed
-    CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 950, 0, false, false, 4218, PrimePolicy::Normal) ==
-          Recommendation::None);  // 18 ms -> cooldown cleared (rem 6 <= dt 8)
-    CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 950, 0, false, false, 4228, PrimePolicy::Normal) ==
+          Recommendation::None);  // 10 ms < 24 ms cooldown -> suppressed
+    CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 950, 0, false, false, 4220, PrimePolicy::Normal) ==
+          Recommendation::None);  // 20 ms < 24 ms cooldown -> still suppressed
+    CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 950, 0, false, false, 4226, PrimePolicy::Normal) ==
+          Recommendation::None);  // 26 ms -> cooldown cleared (rem 4 <= dt 6)
+    CHECK(pol.evaluate(&inputWord, PerfClass::Ui, 950, 0, false, false, 4236, PrimePolicy::Normal) ==
           Recommendation::P);     // 10 ms dwell -> re-promotes
 
     // System/Kernel cooldown is 120 ms (clamped <= 127 ms).
@@ -941,18 +1007,59 @@ void testClusterPolicyStateMachine()
     CHECK(pol.evaluate(&sysWord, PerfClass::Kernel, 950, 3500, true, false, 4485, PrimePolicy::Normal) ==
           Recommendation::P);     // 125 ms >= 120 ms -> cooldown expired, kernel spill re-promotes
 
-    // Frame bursts in the hysteresis band must not erase light-frame credit.
+    // Frame bursts in the hysteresis band ([400, 550) for Ui) must not erase light-frame credit.
     uint64_t burst = detail::pack(100, 100, 0, detail::kClsInitialized, detail::kRecP);
     auto uiSample = [&](uint32_t load, uint64_t when) {
         return pol.evaluate(&burst, PerfClass::Ui, load, 0, false, false, when, PrimePolicy::Normal);
     };
-    for (unsigned i = 1; i <= 12; ++i) uiSample(i % 2 ? 320 : 100, 100 + 8 * i);
+    for (unsigned i = 1; i <= 12; ++i) uiSample(i % 2 ? 450 : 250, 100 + 8 * i);
     CHECK(detail::unpackRec(burst) == detail::kRecE);
     burst = detail::pack(200, 100, 40, detail::kClsInitialized, detail::kRecP);
     uiSample(950, 202);
     CHECK(detail::unpackHold(burst) == 0 && detail::unpackUtil(burst) == 950);
     uiSample(100, 208);
     CHECK(detail::unpackRec(burst) == detail::kRecP);
+
+    // Prime demotion calibration:
+    // 1. Stale fiEst (900) must not pin a periodic light thread (actual fiUtil = 30) on Prime, while E -> P
+    //    promotion still uses fiEst for immediate burst re-promotion.
+    uint64_t fiEstPin = detail::pack(5100, 900, 0, detail::kClsInitialized | detail::kClsUiApp, detail::kRecP);
+    CHECK(pol.evaluate(&fiEstPin, PerfClass::Ui, 900, 0, false, false, 5250, PrimePolicy::Normal,
+                       20, false, false, false, 30) == Recommendation::E);
+    CHECK(detail::unpackRec(fiEstPin) == detail::kRecE && detail::unpackUtil(fiEstPin) < 100u);
+    // After 24 ms interactive cooldown, fiEst = 900 still drives E -> P promotion cleanly.
+    CHECK(pol.evaluate(&fiEstPin, PerfClass::Ui, 900, 0, false, false, 5276, PrimePolicy::Normal,
+                       0, false, false, false, 30) == Recommendation::None);
+    CHECK(pol.evaluate(&fiEstPin, PerfClass::Ui, 900, 0, false, false, 5286, PrimePolicy::Normal,
+                       0, false, false, false, 30) == Recommendation::P);
+
+    // 2. Calibrated downUtil (400 UI, 320 Game) + 2x fast-demote for very light load (< downUtil/2)
+    //    vs full dwell (48 ms UI / 64 ms Game) for moderate light load [downUtil/2, downUtil).
+    uint64_t uiMod = detail::pack(5300, 350, 0, detail::kClsInitialized | detail::kClsUiApp, detail::kRecP);
+    CHECK(pol.evaluate(&uiMod, PerfClass::Ui, 350, 0, false, false, 5324, PrimePolicy::Normal) ==
+          Recommendation::None);  // 24 ms < 48 ms (moderate load 350 >= 200 uses 1x step)
+    CHECK(pol.evaluate(&uiMod, PerfClass::Ui, 350, 0, false, false, 5340, PrimePolicy::Normal) ==
+          Recommendation::None);  // 40 ms < 48 ms
+    CHECK(pol.evaluate(&uiMod, PerfClass::Ui, 350, 0, false, false, 5348, PrimePolicy::Normal) ==
+          Recommendation::E);     // 48 ms -> demotes Perf-sweet-spot work (350 < 400) back to Perf
+
+    uint64_t uiVeryLight = detail::pack(5400, 100, 0, detail::kClsInitialized | detail::kClsUiApp, detail::kRecP);
+    CHECK(pol.evaluate(&uiVeryLight, PerfClass::Ui, 100, 0, false, false, 5416, PrimePolicy::Normal) ==
+          Recommendation::None);  // 16 ms * 2 = 32 < 48 ms
+    CHECK(pol.evaluate(&uiVeryLight, PerfClass::Ui, 100, 0, false, false, 5424, PrimePolicy::Normal) ==
+          Recommendation::E);     // 24 ms * 2 = 48 >= 48 ms -> 2x fast-demote!
+
+    uint64_t gameMod = detail::pack(5500, 290, 0, detail::kClsInitialized | detail::kClsGame, detail::kRecP);
+    CHECK(pol.evaluate(&gameMod, PerfClass::Ui, 290, 0, false, false, 5532, PrimePolicy::Normal) ==
+          Recommendation::None);  // 32 ms < 64 ms (moderate 290 >= 160)
+    CHECK(pol.evaluate(&gameMod, PerfClass::Ui, 290, 0, false, false, 5564, PrimePolicy::Normal) ==
+          Recommendation::E);     // 64 ms -> demotes light Game work (290 < 320) back to Perf
+
+    uint64_t gameVeryLight = detail::pack(5600, 100, 0, detail::kClsInitialized | detail::kClsGame, detail::kRecP);
+    CHECK(pol.evaluate(&gameVeryLight, PerfClass::Ui, 100, 0, false, false, 5620, PrimePolicy::Normal) ==
+          Recommendation::None);  // 20 ms * 2 = 40 < 64 ms
+    CHECK(pol.evaluate(&gameVeryLight, PerfClass::Ui, 100, 0, false, false, 5632, PrimePolicy::Normal) ==
+          Recommendation::E);     // 32 ms * 2 = 64 >= 64 ms -> 2x fast-demote!
 
     // Evaluation throttling: steady-state non-urgent callbacks within 4 ms (FG) / 16 ms (BG) perform
     // zero atomic RMW (tg_machine_data word untouched), while urgent latency/input bypasses immediately.

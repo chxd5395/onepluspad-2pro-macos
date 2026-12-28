@@ -240,7 +240,8 @@ void sweepTrackedPrimeTgs(uint64_t now, cluster::PrimePolicy policy, bool resetS
     }
 }
 void evaluateThreadGroup(const struct perfcontrol_thread_data *thread, uint32_t fiSlot,
-                         uint32_t wallSlot, uint64_t latencyTicks, uint64_t timestamp) {
+                         uint32_t wallSlot, uint64_t latencyTicks, uint64_t timestamp,
+                         uint32_t actualFiSlot = cluster::detail::kUtilMax + 1u) {
     if (!thread || !thread->thread_group_data ||
         !__atomic_load_n(&schedState.tgDataReady, __ATOMIC_ACQUIRE)) return;
     if (!__atomic_load_n(&clusterPolicyEnabled, __ATOMIC_RELAXED)) {
@@ -266,7 +267,7 @@ void evaluateThreadGroup(const struct perfcontrol_thread_data *thread, uint32_t 
     const auto rec = clusterPolicy.evaluate(
         thread->thread_group_data, toPerfClass(thread->perfctl_class), fiSlot,
         latencyUs, perfBusy, allowBgUtilP, ticksToMs(timestamp), policy,
-        wallSlot, perfAtHighOpp, inputActive, summary.primeSaturated);
+        wallSlot, perfAtHighOpp, inputActive, summary.primeSaturated, actualFiSlot);
     publishTg(thread->thread_group_data, rec);
 }
 void tgInit(thread_group_data_t tg) {
@@ -374,20 +375,24 @@ void contextSwitch(perfcontrol_event, uint32_t cpu, uint64_t timestamp, uint32_t
     if (off && offcore->thread_group_data &&
         (!on || !oncore->thread_group_data ||
          offcore->thread_group_data != oncore->thread_group_data)) {
+        const uint32_t offActualFi = off->fiUtil >> 10;
         const uint32_t offFi = (off->fiEst > off->fiUtil ? off->fiEst : off->fiUtil) >> 10;
         const uint32_t offWall = off->util >> 10;
-        evaluateThreadGroup(offcore, offFi, offWall, 0, timestamp);
+        evaluateThreadGroup(offcore, offFi, offWall, 0, timestamp, offActualFi);
     }
     if (on && oncore->thread_group_data) {
+        uint32_t onActualFi = on->fiUtil >> 10;
         uint32_t onFi = (on->fiEst > on->fiUtil ? on->fiEst : on->fiUtil) >> 10;
         uint32_t onWall = on->util >> 10;
         if (off && offcore->thread_group_data == oncore->thread_group_data) {
+            const uint32_t offActualFi = off->fiUtil >> 10;
             const uint32_t offFi = (off->fiEst > off->fiUtil ? off->fiEst : off->fiUtil) >> 10;
             const uint32_t offWall = off->util >> 10;
+            if (offActualFi > onActualFi) onActualFi = offActualFi;
             if (offFi > onFi) onFi = offFi;
             if (offWall > onWall) onWall = offWall;
         }
-        evaluateThreadGroup(oncore, onFi, onWall, onWait, timestamp);
+        evaluateThreadGroup(oncore, onFi, onWall, onWait, timestamp, onActualFi);
     }
 }
 void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t flags,
@@ -405,7 +410,7 @@ void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint
             const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
             const uint32_t liveFi = tracker.liveThreadFiSlot(load, timestamp, curKhz, maxKhz, true);
             const uint32_t liveWall = tracker.liveThreadWallSlot(load, timestamp, true);
-            evaluateThreadGroup(thread, liveFi, liveWall, 0, timestamp);
+            evaluateThreadGroup(thread, liveFi, liveWall, 0, timestamp, liveFi);
         }
     } else if (event == PERFCONTROL_ATTR_UPDATE || event == THREAD_GROUP_UPDATE) {
         // Refresh per-core fastPeak / lowQosCap / interactiveFloor immediately on QoS inheritance or

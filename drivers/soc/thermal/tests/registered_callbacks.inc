@@ -725,21 +725,21 @@ void testThreadGroupDynamicPlacement()
     clockNow += 3000;  // +5 ms total -> refreshes under 4 ms TTL too
     CHECK(!readClusterSummary(clockNow).primeSaturated);
 
-    // 7b. Idle P-group sweep demotes sleeping P-groups after 200 ms and LowPower sweep demotes immediately
-    //     while keeping Critical intact.
+    // 7b. Idle P-group sweep demotes sleeping P-groups at >= 120 ms, ThermalTrim sweep sheds non-Critical
+    //     medium/light P-groups immediately, and LowPower sweep sheds all non-Critical while keeping Critical.
     MockTg tgIdleP{0, 105, cluster::kTgFlagUiApp, CLUSTER_TYPE_SMP, 0};
     registeredMockTgs[6] = &tgIdleP;
     registeredMockTgCount = 7;
     auto idlePDesc = tgIdleP.descriptor();
     installed.thread_group_init(&idlePDesc);
     CHECK(tgIdleP.rec == CLUSTER_TYPE_P);
-    clockNow += 100000;  // 100 ms < 200 ms -> stays on P
+    clockNow += 100000;  // 100 ms < 120 ms -> stays on P
     sweepTrackedPrimeTgs(clockNow, cluster::PrimePolicy::Normal, false);
     CHECK(tgIdleP.rec == CLUSTER_TYPE_P);
-    clockNow += 120000;  // 220 ms >= 200 ms -> idle sweep demotes to E before next light wakeup!
+    clockNow += 25000;   // 125 ms >= 120 ms -> idle sweep demotes to E before next light wakeup!
     sweepTrackedPrimeTgs(clockNow, cluster::PrimePolicy::Normal, false);
     CHECK(tgIdleP.rec == CLUSTER_TYPE_E && clusterPolicy.idleDemotes >= 1u);
-    // LowPower sweep immediately sheds non-critical P-group while preserving an active Critical group (tgCrit).
+    // ThermalTrim sweep demotes a non-Critical light/medium P-group immediately while keeping Critical intact.
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &wsT, nullptr, nullptr);
     MockTg tgLpmP{0, 106, cluster::kTgFlagUiApp, CLUSTER_TYPE_SMP, 0};
     registeredMockTgs[7] = &tgLpmP;
@@ -748,8 +748,36 @@ void testThreadGroupDynamicPlacement()
     installed.thread_group_init(&lpmPDesc);
     CHECK(tgLpmP.rec == CLUSTER_TYPE_P && tgCrit.rec == CLUSTER_TYPE_P);
     clockNow += 10000;
+    sweepTrackedPrimeTgs(clockNow, cluster::PrimePolicy::ThermalTrim, false);
+    CHECK(tgLpmP.rec == CLUSTER_TYPE_E && tgCrit.rec == CLUSTER_TYPE_P);
+    // LowPower sweep also sheds non-Critical P-group while preserving active Critical group (tgCrit).
+    installed.thread_group_init(&lpmPDesc);
+    CHECK(tgLpmP.rec == CLUSTER_TYPE_P && tgCrit.rec == CLUSTER_TYPE_P);
+    clockNow += 10000;
     sweepTrackedPrimeTgs(clockNow, cluster::PrimePolicy::LowPower, false);
     CHECK(tgLpmP.rec == CLUSTER_TYPE_E && tgCrit.rec == CLUSTER_TYPE_P);
+
+    // 7b2. End-to-end contextSwitch stale-fiEst test: a UI_APP thread on Prime whose burst ended (fiEst = 90%)
+    //      waking after 150 ms sleep for a 200 us light slice must demote to E on that wakeup rather than
+    //      remaining pinned on Prime across 5+ sleeps while fiEst steps down 0.75x per sleep.
+    MockTg tgPeriodic{0, 107, cluster::kTgFlagUiApp, CLUSTER_TYPE_SMP, 0};
+    registeredMockTgs[8] = &tgPeriodic;
+    registeredMockTgCount = 9;
+    auto periodicDesc = tgPeriodic.descriptor();
+    installed.thread_group_init(&periodicDesc);
+    CHECK(tgPeriodic.rec == CLUSTER_TYPE_P);
+    // Clear launch flag by transitioning tgPeriodic into steady-state Prime with high prior demand (900).
+    tgPeriodic.machineData = cluster::detail::pack(
+        ticksToMs(clockNow), 900u, 0u, cluster::detail::kClsInitialized | cluster::detail::kClsUiApp,
+        cluster::detail::kRecP);
+    governor::ThreadLoad periodicLoad{clockNow, governor::kUtilOne * 9 / 10, governor::kUtilOne * 9 / 10,
+                                      governor::kUtilOne * 9 / 10, kPrimeOpps[15]};
+    perfcontrol_thread_data periodicT{PERFCONTROL_CLASS_UI, &periodicLoad, 0, &tgPeriodic.machineData};
+    clockNow += 150000;  // 150 ms sleep: fiUtil decays < 1%, while fiEst only drops ~25% (to ~68%)
+    periodicT.scheduling_latency_at_same_basepri = 50;
+    installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &idleT, &periodicT, nullptr, nullptr);
+    CHECK(periodicLoad.fiEst > governor::kUtilOne * 6 / 10 && periodicLoad.fiUtil < governor::kUtilOne / 16);
+    CHECK(tgPeriodic.rec == CLUSTER_TYPE_E);
 
     // 7c. PERFCONTROL_ATTR_UPDATE / THREAD_GROUP_UPDATE clears lowQosCap on QoS inheritance and raises OPP.
     governor::ThreadLoad piLoad{clockNow, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, kPerfOpps[15]};
@@ -812,11 +840,13 @@ void testThreadGroupDynamicPlacement()
     CHECK(tgApp.rec == CLUSTER_TYPE_SMP && tgCrit.rec == CLUSTER_TYPE_SMP &&
           tgBg.rec == CLUSTER_TYPE_SMP && tgGame.rec == CLUSTER_TYPE_SMP &&
           tgCold.rec == CLUSTER_TYPE_SMP && tgColdSat.rec == CLUSTER_TYPE_SMP &&
-          tgIdleP.rec == CLUSTER_TYPE_SMP && tgLpmP.rec == CLUSTER_TYPE_SMP);
+          tgIdleP.rec == CLUSTER_TYPE_SMP && tgLpmP.rec == CLUSTER_TYPE_SMP &&
+          tgPeriodic.rec == CLUSTER_TYPE_SMP);
     CHECK(tgApp.machineData == 0ULL && tgCrit.machineData == 0ULL &&
           tgBg.machineData == 0ULL && tgGame.machineData == 0ULL &&
           tgCold.machineData == 0ULL && tgColdSat.machineData == 0ULL &&
-          tgIdleP.machineData == 0ULL && tgLpmP.machineData == 0ULL);
+          tgIdleP.machineData == 0ULL && tgLpmP.machineData == 0ULL &&
+          tgPeriodic.machineData == 0ULL);
     registeredMockTgCount = 0;
 }
 

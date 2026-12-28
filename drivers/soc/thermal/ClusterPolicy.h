@@ -102,7 +102,7 @@ constexpr uint32_t kHoldValueMask      = 0x7fu;
 // Per-class post-demotion cooldowns (ms), clamped to kHoldValueMask (127 ms).
 // Note: xnu-12377.121.6 osfmk/kern/thread_group.h defines no media playback TG flag, so three real
 // classes cover interactive/UI, normal foreground, and background/system work.
-constexpr uint32_t kCooldownInteractiveMs = 16u;
+constexpr uint32_t kCooldownInteractiveMs = 24u;
 constexpr uint32_t kCooldownForegroundMs  = 32u;
 constexpr uint32_t kCooldownBackgroundMs  = 120u;
 
@@ -139,7 +139,7 @@ constexpr uint64_t kLaunchContinueLatencyUs = 1500u;  // >= 1.5 ms wait also ext
 constexpr uint32_t kFreshSpawnLaunchMs      = 500u;
 constexpr uint32_t kFgSwitchLaunchSlot      = 300u;
 // Idle sweep threshold (ms): sleeping P-recommended groups revert to E so their next light wakeup stays on Perf.
-constexpr uint32_t kIdlePrimeSweepMs        = 200u;
+constexpr uint32_t kIdlePrimeSweepMs        = 120u;
 // Wall-clock saturation bypass thresholds (kSlotOne = 1024):
 // - Independent single-thread foreground heavy path: >= 85% (870/1024) continuous 16 ms even if Perf cluster isn't busy.
 // - Perf-busy spillover and input-assisted foreground bursts.
@@ -265,19 +265,19 @@ constexpr Thresholds thresholdsFor(uint8_t cls, PerfClass perfClass, uint32_t ne
   }
 
   if (cls & kClsGame) {
-    return {450u, 8u, 250u, 64u, schedLatencyUs >= 1500u && nextUtil >= 300u, false};
+    return {450u, 8u, 320u, 64u, schedLatencyUs >= 1500u && nextUtil >= 300u, false};
   }
 
   // Realtime (CoreAudio, stylus/video deadlines) and Critical (WindowServer 120/144 Hz compositor):
   // protect against >= 1.5 ms scheduling stalls immediately without pinning idle work on Prime.
   if (isRealtime) {
-    return {550u, 8u, 300u, 48u, schedLatencyUs >= 1500u, false};
+    return {550u, 8u, 400u, 48u, schedLatencyUs >= 1500u, false};
   }
 
   if (isCritical || perfClass == PerfClass::AboveUi || perfClass == PerfClass::Ui) {
     const bool urgent = isCritical && schedLatencyUs >= 1500u && nextUtil >= 250u;
     const uint32_t hold = isCritical ? 8u : (inputActive ? 8u : 10u);
-    return {550u, hold, 300u, 48u, urgent, false};
+    return {550u, hold, 400u, 48u, urgent, false};
   }
 
   if ((cls & kClsSystem) || perfClass == PerfClass::Kernel) {
@@ -404,13 +404,15 @@ class ClusterPolicy {
         continue;
       }
 
+      const uint32_t dtMs = detail::elapsedMs(detail::unpackMs(cur), nowMs);
+      const uint32_t prevUtil = detail::unpackUtil(cur);
+      const uint32_t decayed = detail::decayUtil16ms(prevUtil, dtMs);
+
       if (newlyForeground && !(oldCls & detail::kClsLaunch) &&
           detail::canAdmitLaunch(newCls, tgFlags, policy, primeSaturated)) {
-        const uint32_t dtMs = detail::elapsedMs(detail::unpackMs(cur), nowMs);
-        const uint32_t prevUtil = detail::unpackUtil(cur);
-        const uint32_t decayed = detail::decayUtil16ms(prevUtil, dtMs);
         const bool isGameEnter = (tgFlags & kTgFlagGameMode) != 0;
-        const bool freshSpawnFg = (prevUtil == 0u && dtMs <= detail::kFreshSpawnLaunchMs);
+        const bool freshSpawnFg =
+            (prevUtil == 0u && detail::unpackHold(cur) == 0u && dtMs <= detail::kFreshSpawnLaunchMs);
         const bool busyFgSwitch = (decayed >= detail::kFgSwitchLaunchSlot);
         if (isGameEnter || freshSpawnFg || busyFgSwitch) {
           newCls |= detail::kClsLaunch;
@@ -428,20 +430,33 @@ class ClusterPolicy {
         }
       }
 
-      uint64_t storeMs = detail::unpackMs(cur);
+      const bool demoteBgOrPolicy =
+          oldRec == detail::kRecP && !(newCls & detail::kClsCritical) &&
+          ((hadFg && !hasFg && ((oldCls & detail::kClsLaunch) != 0 || decayed < 500u)) ||
+           (policy == PrimePolicy::LowPower) ||
+           ((oldCls & detail::kClsLaunch) != 0 && policy == PrimePolicy::ThermalTrim && decayed < 650u));
+      if (demoteBgOrPolicy) {
+        const uint32_t nextHold = detail::kHoldCooldownBit | detail::kCooldownForegroundMs;
+        const uint64_t next = detail::pack(nowMs, decayed, nextHold, newCls, detail::kRecE);
+        if (__atomic_compare_exchange_n(slot, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+          __atomic_fetch_add(&downMigrations, 1ULL, __ATOMIC_RELAXED);
+          return Recommendation::E;
+        }
+        continue;
+      }
+
+      const uint64_t storeMs = detail::unpackMs(cur);
       uint32_t storeHold = detail::unpackHold(cur);
       if (oldCls & detail::kClsLaunch) {
         if (hasFg && policy == PrimePolicy::Normal) {
           // Preserve existing launch window and start anchor on repeated foreground flag updates.
           newCls |= detail::kClsLaunch;
-          storeMs = detail::unpackMs(cur);
         } else {
-          // Backgrounded or thermal/LPM tightened: exit launch boost cleanly.
-          storeMs = nowMs;
+          // Remaining heavy or Critical group leaving launch boost: clear launch without extending idle timer.
           storeHold = 0u;
         }
       }
-      const uint64_t next = detail::pack(storeMs, detail::unpackUtil(cur), storeHold, newCls, oldRec);
+      const uint64_t next = detail::pack(storeMs, prevUtil, storeHold, newCls, oldRec);
       if (__atomic_compare_exchange_n(slot, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return Recommendation::None;
       }
@@ -481,8 +496,9 @@ class ClusterPolicy {
   // Periodic / policy-change sweep for tracked P-recommended groups:
   // - If resetSmp: restores CLUSTER_TYPE_SMP and tells caller to untrack.
   // - If group is no longer on P: tells caller to untrack (returns None).
-  // - If LowPower (non-Critical) or silent for >= kIdlePrimeSweepMs (200 ms): demotes cleanly to E
-  //   so a sleeping group does not wake the Prime cluster on its next light timer/wakeup.
+  // - If LowPower (non-Critical), ThermalTrim (non-Critical, decayed < 650), or silent for
+  //   >= kIdlePrimeSweepMs (120 ms): demotes cleanly to E so a sleeping or thermally trimmed group
+  //   does not wake or linger on the Prime cluster.
   Recommendation sweepTrackedPrime(void *tgData, uint64_t nowMs, PrimePolicy policy, bool resetSmp, bool *keepTracked)
   {
     if (keepTracked) *keepTracked = false;
@@ -496,17 +512,20 @@ class ClusterPolicy {
       if (detail::unpackRec(cur) != detail::kRecP) return Recommendation::None;
 
       const uint32_t dtMs = detail::elapsedMs(detail::unpackMs(cur), nowMs);
+      const uint32_t decayed = detail::decayUtil16ms(detail::unpackUtil(cur), dtMs);
       const bool forceLpm = (policy == PrimePolicy::LowPower) && !(cls & detail::kClsCritical);
+      const bool trimDemote =
+          (policy == PrimePolicy::ThermalTrim) && !(cls & detail::kClsCritical) && (decayed < 650u);
       const bool idleExpired = (dtMs >= detail::kIdlePrimeSweepMs);
-      if (!forceLpm && !idleExpired) {
+      if (!forceLpm && !trimDemote && !idleExpired) {
         if (keepTracked) *keepTracked = true;
         return Recommendation::None;
       }
 
       cls &= ~detail::kClsLaunch;
-      const uint32_t decayed = detail::decayUtil16ms(detail::unpackUtil(cur), dtMs);
-      const uint64_t storeMs = idleExpired ? detail::unpackMs(cur) : nowMs;
-      const uint32_t nextHold = forceLpm ? (detail::kHoldCooldownBit | detail::kCooldownForegroundMs) : 0u;
+      const uint64_t storeMs = (idleExpired && !forceLpm && !trimDemote) ? detail::unpackMs(cur) : nowMs;
+      const uint32_t nextHold =
+          (forceLpm || trimDemote) ? (detail::kHoldCooldownBit | detail::kCooldownForegroundMs) : 0u;
       const uint64_t next = detail::pack(storeMs, decayed, nextHold, cls, detail::kRecE);
       if (__atomic_compare_exchange_n(slot, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_add(&downMigrations, 1ULL, __ATOMIC_RELAXED);
@@ -524,10 +543,12 @@ class ClusterPolicy {
                           uint64_t schedLatencyUs, bool perfClusterBusy, bool allowBgUtilP,
                           uint64_t nowMs, PrimePolicy policy, uint32_t threadWallSlot = 0,
                           bool perfAtHighOpp = false, bool inputActive = false,
-                          bool primeSaturated = false)
+                          bool primeSaturated = false,
+                          uint32_t threadActualFiSlot = detail::kUtilMax + 1u)
   {
     if (!tgData || perfClass == PerfClass::Idle) return Recommendation::None;
     const bool isLowQos = (perfClass == PerfClass::Background || perfClass == PerfClass::Utility);
+    const bool hasActualFi = threadActualFiSlot <= detail::kUtilMax;
     if (threadFiSlot > detail::kUtilMax) threadFiSlot = detail::kUtilMax;
     if (threadWallSlot > detail::kUtilMax) threadWallSlot = detail::kUtilMax;
     if (perfClusterBusy) perfAtHighOpp = true;
@@ -545,11 +566,13 @@ class ClusterPolicy {
       const uint32_t decayed = detail::decayUtil16ms(detail::unpackUtil(cur), dtMs);
 
       // Net-benefit wall-clock bypass + independent single-thread heavy foreground path:
+      // - When already on Prime (kRecP), evaluate retention/demotion from actual PELT fiUtil rather
+      //   than sticky fiEst so finished bursts waking on periodic light timers demote promptly.
       // - Independent single-thread foreground heavy path: >= 85% wall util while Perf is at/above
       //   sweet-spot OPP qualifies for Prime after 16 ms dwell even if the 6-core Perf cluster isn't busy.
       // - Perf cluster busy spillover: >= 850/1024 wall util when Perf cluster is saturated.
       // - Active user input: foreground UI/UserInitiated bursts bypass at >= 750/1024.
-      uint32_t effectiveSlot = threadFiSlot;
+      uint32_t effectiveSlot = (rec == detail::kRecP && hasActualFi) ? threadActualFiSlot : threadFiSlot;
       if (!isLowQos) {
         const bool fgSingleHeavy =
             perfAtHighOpp && !(cls & (detail::kClsPinnedE | detail::kClsSystem)) &&
@@ -623,11 +646,13 @@ class ClusterPolicy {
       // - Hard cap at 250 ms.
       // - Two consecutive valid foreground samples (dt >= 2 ms) below 25%, or non-Normal policy, clears early.
       bool launchExitedEarly = false;
+      bool launchEnded = false;
       if (cls & detail::kClsLaunch) {
         if (policy != PrimePolicy::Normal) {
           cls &= ~detail::kClsLaunch;
           nextHold = 0u;
           launchExitedEarly = true;
+          launchEnded = true;
         } else {
           const uint32_t prevAgeTicks = nextHold & detail::kHoldValueMask;
           const uint32_t prevAgeMs = prevAgeTicks * 2u;
@@ -685,6 +710,7 @@ class ClusterPolicy {
           // Launch window ended (cap, stage gate, or 2 consecutive low samples): hand off to normal hysteresis.
           cls &= ~detail::kClsLaunch;
           nextHold = 0u;
+          launchEnded = true;
         }
       }
 
@@ -720,10 +746,12 @@ class ClusterPolicy {
         // Tick down per-class post-demotion cooldown; normal groups wait out cooldown to prevent
         // E <-> P ping-pong, while Critical/Realtime or saturated-Perf queueing emergencies may override it.
         bool coolingDown = false;
+        uint32_t upDt = dtMs;
         if (nextHold & detail::kHoldCooldownBit) {
           const uint32_t rem = nextHold & detail::kHoldValueMask;
           if (dtMs >= rem) {
             nextHold = 0u;
+            upDt = dtMs - rem;
           } else {
             nextHold = detail::kHoldCooldownBit | (rem - dtMs);
             coolingDown = true;
@@ -751,7 +779,7 @@ class ClusterPolicy {
           if (dtMs > detail::kMaxUpStepMs) {
             nextHold = 1u;
           } else {
-            nextHold = nextHold + dtMs > detail::kHoldValueMask ? detail::kHoldValueMask : nextHold + dtMs;
+            nextHold = nextHold + upDt > detail::kHoldValueMask ? detail::kHoldValueMask : nextHold + upDt;
           }
           if (nextHold >= th.upHoldMs) {
             nextRec = detail::kRecP;
@@ -763,12 +791,21 @@ class ClusterPolicy {
         }
       } else if (nextRec == detail::kRecP) {
         if (nextUtil < th.downUtil) {
-          const uint32_t step = dtMs > detail::kHoldValueMask ? detail::kHoldValueMask : dtMs;
-          nextHold = nextHold + step > detail::kHoldValueMask ? detail::kHoldValueMask : nextHold + step;
-          if (nextHold >= th.downHoldMs) {
+          if (launchEnded && !th.urgentPromote) {
             nextRec = detail::kRecE;
             nextHold = detail::kHoldCooldownBit | detail::demoteCooldownMs(cls, perfClass, inputActive);
             change = Recommendation::E;
+          } else {
+            uint32_t step = dtMs > detail::kHoldValueMask ? detail::kHoldValueMask : dtMs;
+            if (nextUtil < (th.downUtil >> 1)) {
+              step = step * 2u > detail::kHoldValueMask ? detail::kHoldValueMask : step * 2u;
+            }
+            nextHold = nextHold + step > detail::kHoldValueMask ? detail::kHoldValueMask : nextHold + step;
+            if (nextHold >= th.downHoldMs) {
+              nextRec = detail::kRecE;
+              nextHold = detail::kHoldCooldownBit | detail::demoteCooldownMs(cls, perfClass, inputActive);
+              change = Recommendation::E;
+            }
           }
         } else if (nextUtil >= th.upUtil || th.urgentPromote) {
           // Between the thresholds, keep credit earned by earlier light frames.
