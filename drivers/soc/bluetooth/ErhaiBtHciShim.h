@@ -122,6 +122,9 @@ struct ErhaiBtHciShim {
   uint8_t scanReplySub2 = 0x01u;
   uint8_t scanTargetEnable = 0;
   uint8_t scanTargetFilterDup = 0;
+  uint16_t lastScanIntervalSlots = 0;
+  bool scanUsedPeriodicReset = false;
+  bool extScanPeriodUnsupported = false;
   uint8_t scanParamsCmd[12] = {};
   uint8_t synthTxBuf[16] = {};
   size_t synthTxLen = 0;
@@ -149,6 +152,7 @@ struct ErhaiBtHciShim {
     rxHead = 0;
     rxLen = 0;
     scanTrans = ScanTrans::Idle;
+    scanUsedPeriodicReset = false;
     synthTxLen = 0;
     scanHoldLen = 0;
     scanFlushPos = 0;
@@ -189,6 +193,9 @@ struct ErhaiBtHciShim {
     leHandleCount = 0;
     scanTrans = ScanTrans::Idle;
     leScanActive = false;
+    lastScanIntervalSlots = 0;
+    scanUsedPeriodicReset = false;
+    extScanPeriodUnsupported = false;
     synthTxLen = 0;
     scanHoldLen = 0;
     scanFlushPos = 0;
@@ -414,9 +421,12 @@ struct ErhaiBtHciShim {
       }
     } else if (opcode == 0x2041u && plen >= 3u) {
       stripRandomOwnAddr(params[0], hasRandomAddress);
+      recordExtScanInterval(params, plen);
     } else if (opcode == 0x2042u && plen == 6u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 2u) params[1] = 1u;
+      if (params[1] == 2u && ((params[2] == 0u && params[3] == 0u) || (params[4] == 0u && params[5] == 0u)))
+        params[1] = 1u;
       leScanActive = (params[0] != 0u);
     } else if (opcode == 0x2043u && plen >= 10u) {
       stripRandomOwnAddr(params[1], hasRandomAddress);
@@ -618,7 +628,39 @@ struct ErhaiBtHciShim {
     return b;
   }
 
-  static void buildExtScanEnable(uint8_t out[10], uint8_t enable, uint8_t filterDup)
+  void recordExtScanInterval(const uint8_t *params, uint8_t plen)
+  {
+    const uint8_t phys = params[2];
+    size_t off = 3u;
+    uint16_t maxInterval = 0;
+    for (uint8_t bit = 0x01u; bit != 0u; bit = uint8_t(bit << 1)) {
+      if ((phys & bit) == 0u) continue;
+      if (off + 5u > plen) break;
+      const uint16_t interval = uint16_t(params[off + 1u]) | (uint16_t(params[off + 2u]) << 8);
+      if (interval > maxInterval) maxInterval = interval;
+      off += 5u;
+    }
+    if (maxInterval != 0u) lastScanIntervalSlots = maxInterval;
+  }
+
+  // BT Core Spec Vol 4 Part E 7.8.65: Filter_Duplicates = 0x02 keeps hardware deduplication
+  // active inside each scan Duration (10 ms units) and flushes the controller's duplicate cache
+  // every Period (1.28 s units), requiring Scan_Interval <= Duration * 10 ms < Period * 1.28 s.
+  bool periodicDupParams(uint16_t &duration, uint16_t &period) const
+  {
+    if (extScanPeriodUnsupported) return false;
+    const uint32_t intervalMs =
+        lastScanIntervalSlots ? ((uint32_t(lastScanIntervalSlots) * 5u + 7u) / 8u) : 300u;
+    uint32_t p = (intervalMs + 200u + 1279u) / 1280u;
+    if (p < 2u) p = 2u;
+    if (p > 8u) return false;
+    period = uint16_t(p);
+    duration = uint16_t(p * 128u - 16u);
+    return true;
+  }
+
+  static void buildRawExtScanEnable(uint8_t out[10], uint8_t enable, uint8_t filterDup,
+                                    uint16_t duration = 0, uint16_t period = 0)
   {
     out[0] = 0x01u;
     out[1] = 0x42u;
@@ -626,10 +668,34 @@ struct ErhaiBtHciShim {
     out[3] = 0x06u;
     out[4] = enable ? 0x01u : 0x00u;
     out[5] = enable ? (filterDup > 2u ? 1u : filterDup) : 0x00u;
-    out[6] = 0x00u;
-    out[7] = 0x00u;
-    out[8] = 0x00u;
-    out[9] = 0x00u;
+    out[6] = enable ? uint8_t(duration & 0xffu) : 0x00u;
+    out[7] = enable ? uint8_t(duration >> 8) : 0x00u;
+    out[8] = enable ? uint8_t(period & 0xffu) : 0x00u;
+    out[9] = enable ? uint8_t(period >> 8) : 0x00u;
+  }
+
+  void buildExtScanEnable(uint8_t out[10], uint8_t enable, uint8_t filterDup)
+  {
+    scanUsedPeriodicReset = false;
+    if (!enable) {
+      buildRawExtScanEnable(out, 0u, 0u);
+      return;
+    }
+    uint8_t fd = filterDup > 2u ? 1u : filterDup;
+    uint16_t dur = 0, per = 0;
+    // bluetoothd sets overrideEnableGlobalDupFilter=1 and relies on Broadcom/Apple VSCs
+    // (ADV_MATCHING / clearDuplicateFilterCache) to receive updated Continuity payloads
+    // such as AirDrop 0x05 from an already-seen RPA. WCN7860 returns 0x01 for those VSCs,
+    // so convert continuous duplicate filtering into BT 5.0 periodic reset (0x02) every 2.56 s.
+    if (fd == 1u || fd == 2u) {
+      if (periodicDupParams(dur, per)) {
+        fd = 0x02u;
+        scanUsedPeriodicReset = true;
+      } else if (extScanPeriodUnsupported || fd == 2u) {
+        fd = 0x00u;
+      }
+    }
+    buildRawExtScanEnable(out, 1u, fd, dur, per);
   }
 
   uint16_t expectedScanOpcode() const
@@ -673,6 +739,17 @@ struct ErhaiBtHciShim {
         stageSynthTx(enCmd, sizeof(enCmd));
       }
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
+      if ((status == 0x11u || status == 0x12u) && scanUsedPeriodicReset) {
+        // Controller rejected Filter_Duplicates=0x02 (Unsupported/Invalid Params): transparently
+        // fall back to 0x00 without surfacing an error to bluetoothd; transient 0x0c propagates.
+        extScanPeriodUnsupported = true;
+        scanUsedPeriodicReset = false;
+        uint8_t fbCmd[10];
+        buildRawExtScanEnable(fbCmd, 1u, 0u);
+        stageSynthTx(fbCmd, sizeof(fbCmd));
+        return;
+      }
+      scanUsedPeriodicReset = false;
       if (status == 0x00u) leScanActive = (scanTargetEnable != 0u);
       completeScanReply(ncmd, status);
     }
@@ -727,6 +804,8 @@ struct ErhaiBtHciShim {
       sendFinalScanEnable(0u, 0u);
       return;
     }
+
+    lastScanIntervalSlots = interval;
 
     scanParamsCmd[0] = 0x01u;
     scanParamsCmd[1] = 0x41u;
@@ -1220,6 +1299,19 @@ struct ErhaiBtHciShim {
         if (opcode == 0xfe29u && txBuf[3] == 9u) {
           startBcmScanTranslation(txBuf + 4);
           return 1;
+        }
+        if (opcode == 0x2042u && txBuf[3] == 6u) {
+          const uint8_t en = txBuf[4] ? 1u : 0u;
+          const uint8_t fd = txBuf[5] > 2u ? 1u : txBuf[5];
+          const uint16_t dur = uint16_t(txBuf[6]) | (uint16_t(txBuf[7]) << 8);
+          const uint16_t per = uint16_t(txBuf[8]) | (uint16_t(txBuf[9]) << 8);
+          if (en != 0u && (fd == 1u || fd == 2u) && dur == 0u && per == 0u) {
+            scanReplyOpcode = 0x2042u;
+            scanTargetEnable = 1u;
+            scanTargetFilterDup = fd;
+            sendFinalScanEnable(1u, fd);
+            return 1;
+          }
         }
         if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
           if (handleVsc(opcode, txBuf + 4, txBuf[3])) {

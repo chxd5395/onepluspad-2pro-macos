@@ -904,10 +904,10 @@ static void testSrsAtomicScanTranslation()
   assert(std::memcmp(rxOut.data(), rxBurst.data(), rxOut.size()) == 0);
   assert(shim.rxAvailable() == 0u);  // not done yet; 0x2042 staged
 
-  // Step 2: pullFrame emits staged 0x2042 (enable=1, fdup=1), STILL holding queued 0x1001!
+  // Step 2: pullFrame emits staged 0x2042 (enable=1, fdup=1 -> periodic 0x02, 2.40 s / 2.56 s), STILL holding queued 0x1001!
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u);
-  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0xf0, 0x00, 0x02, 0x00}));
   toCtrl.clear();
 
   // Feed 0x2042 Command Complete followed back-to-back by another ExtAdvReport
@@ -1041,7 +1041,7 @@ static void testSrsAtomicScanTranslation()
   assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u);
-  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0xf0, 0x00, 0x02, 0x00}));
   toCtrl.clear();
   assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   rxOut.clear();
@@ -1069,13 +1069,16 @@ static void testSrsAtomicScanTranslation()
   assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x39}));
   assert(!shim.leScanActive && !shim.txPending());
 
-  // 6. _BCM_OlympicLESetScanEnable (0xfe29) -> one 0x2042, which leaves the parameters as 0x2041 set them -> its own reply.
+  // 6. _BCM_OlympicLESetScanEnable (0xfe29) -> one 0x2042 (periodic reset on enable=1), leaves 0x2041 params -> its own reply.
   for (const bool on : {true, false}) {
     toCtrl.clear();
     txIn.push({0x01, 0x29, 0xfe, 0x09, uint8_t(on ? 0x43 : 0x00), 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
     drainAllTx(shim, txIn, toCtrl, toHost);
     assert(toCtrl.size() == 1u);
-    assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, on, on, 0x00, 0x00, 0x00, 0x00}));
+    const std::vector<uint8_t> want = on
+        ? std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0xf0, 0x00, 0x02, 0x00}
+        : std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    assert(toCtrl[0] == want);
     assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
     rxOut.clear();
     shim.drainRx([&](const uint8_t *p, size_t n) {
@@ -1085,6 +1088,74 @@ static void testSrsAtomicScanTranslation()
     assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x29, 0xfe, 0x00}));
     assert(shim.leScanActive == on && !shim.txPending());
   }
+
+  // 7. Direct 0x2042(enable=1, fdup=1, dur=0, per=0) uses periodic reset scaled to 0x2041 Scan_Interval,
+  //    and transparently falls back to fdup=0 if controller rejects 0x02 with 0x12.
+  toCtrl.clear();
+  const uint64_t vscBeforeDirect = shim.vscCount;
+  const uint64_t transBeforeDirect = shim.scanTranslated;
+  // 0x2041 with 1M PHY interval = 0x0fa0 (4000 slots = 2500 ms) -> requires Period=3 (3.84 s), Duration=368 (3.68 s = 0x0170).
+  txIn.push({0x01, 0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0xa0, 0x0f, 0x30, 0x00});
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u);
+  assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0x70, 0x01, 0x03, 0x00}));
+  assert(shim.vscCount == vscBeforeDirect && shim.scanTranslated == transBeforeDirect);
+  toCtrl.clear();
+  // Transient 0x0c (Command Disallowed) must NOT latch extScanPeriodUnsupported or silently retry.
+  assert(shim.forwardRealRx(cc2042Err, sizeof(cc2042Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(!shim.extScanPeriodUnsupported && !shim.txPending());
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x0c}));
+  // Re-issue direct 0x2042(1, 1, 0, 0) -> still tries periodic 0x02; controller rejects with 0x12 ->
+  // shim latches extScanPeriodUnsupported and transparently retries 0x2042(1, 0x00, 0, 0).
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0x70, 0x01, 0x03, 0x00}));
+  toCtrl.clear();
+  const uint8_t cc2042Invalid[7] = {0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x12};
+  assert(shim.forwardRealRx(cc2042Invalid, sizeof(cc2042Invalid), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(shim.extScanPeriodUnsupported && shim.txPending() && shim.rxAvailable() == 0u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x00}));
+  assert(shim.leScanActive && !shim.txPending());
+  // Subsequent enable with fdup=1 goes straight to 0x00 while extScanPeriodUnsupported is latched.
+  txIn.push({0x01, 0x29, 0xfe, 0x09, 0x43, 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x29, 0xfe, 0x00}));
+  // Direct 0x2042 with fdup=0 or explicit non-zero Duration/Period passes through untouched.
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x64, 0x00, 0x00, 0x00});
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 3u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x64, 0x00, 0x00, 0x00}));
+  assert((toCtrl[2] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  assert(!shim.leScanActive && !shim.txPending());
 }
 
 static void testExtAdvSetRandDeferredReplay()
