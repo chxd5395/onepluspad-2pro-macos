@@ -227,14 +227,26 @@ void testMhiRuntimePm()
   pm.maybeIdle(io, hw.reglen, 1620, true, setNoc);
   assert(pm.nocRestoreNeeded && nocIsLow && pm.nextDeadlineMs() == 0u);
 
-  // Host needs BAR0/CE/DP access -> ensureAwake restores SN4 first, asserts wake=1, polls until M0.
-  assert(!pm.ensureAwake(io, hw.reglen, 1999, reject, udelay));
-  assert(pm.nocRestoreNeeded && !pm.wakeAsserted);
+  // Host needs BAR0/CE/DP access -> ensureAwake retries transient RPMh busy (-16) before failing closed.
+  unsigned rejectCalls = 0;
+  auto rejectCounted = [&](bool) { ++rejectCalls; return -16; };
+  assert(!pm.ensureAwake(io, hw.reglen, 1998, rejectCounted, udelay));
+  assert(rejectCalls == kNocRestoreRetries && pm.nocRestoreNeeded && !pm.wakeAsserted);
+  assert(sleptUs == (kNocRestoreRetries - 1u) * kMhiWakePollUs);
+  unsigned timeoutCalls = 0;
+  assert(!pm.ensureAwake(io, hw.reglen, 1999, [&](bool) { ++timeoutCalls; return -60; }, udelay));
+  assert(timeoutCalls == 1u && pm.nocRestoreNeeded && !pm.wakeAsserted);
+  sleptUs = 0;
+  unsigned busyThenOkCalls = 0;
+  auto busyThenOk = [&](bool low) {
+    if (++busyThenOkCalls <= 2u) return -16;
+    return setNoc(low);
+  };
   hw.pollsUntilM0 = 4;
-  assert(pm.ensureAwake(io, hw.reglen, 2000, setNoc, udelay));
-  assert(!pm.nocRestoreNeeded && !nocIsLow);
+  assert(pm.ensureAwake(io, hw.reglen, 2000, busyThenOk, udelay));
+  assert(busyThenOkCalls == 3u && !pm.nocRestoreNeeded && !nocIsLow);
   assert(pm.state == MhiPmState::M0Active && pm.wakeAsserted && hw.wakeDb == 1u);
-  assert(sleptUs == 3u * kMhiWakePollUs);
+  assert(sleptUs == (2u + 3u) * kMhiWakePollUs);
   assert(pm.nextDeadlineMs() == 2000 + kMhiIdleMs);
 
   // M1 while wake is held (e.g., busy race) -> answers M2 then toggles wake 0->1 to bring chip back to M0.

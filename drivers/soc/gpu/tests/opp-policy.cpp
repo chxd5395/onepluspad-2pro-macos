@@ -540,16 +540,18 @@ static void testEfficiencyCurveAndCliffGating()
         power.release();
         dcvs.serviceTick(gEnv.now);
 
-        // Slow typing across idleMs (64 ms): key boost + submit waking from active-idle stays at 443 MHz / bus 2
-        // instead of bouncing to 660 MHz resumeKhz().
+        // Slow typing across idleMs (64 ms): key boost + in-flight glyph submit waking from active-idle stays at
+        // 443 MHz / bus 2 instead of bouncing to 660 MHz resumeKhz() / bus 6.
         gEnv.now+=80*Ms;
         dcvs.serviceTick(gEnv.now);
         CHECK(dcvs.isIdle());
         sm8750_gpu_key_boost();
-        dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+        dcvs.noteSubmit();++gOps.lastSubmitted;   // frame still in flight (retired < lastSubmitted)
+        CHECK(power.inFlight());
         gEnv.now+=1*Ms;
         dcvs.serviceTick(gEnv.now);
         CHECK(!dcvs.isIdle() && dcvs.khz(dcvs.level())==443000 && dcvs.bus()==2 && dcvs.stats().keyBoosts>=2);
+        gOps.retired=gOps.lastSubmitted;
 
         // Real non-boost animation waking from idle gets nominal DDR bus (6 at L8 660 MHz) on its opening frame
         // instead of dropping to bus_min (4) from the 0%-busy idle gap measurement.

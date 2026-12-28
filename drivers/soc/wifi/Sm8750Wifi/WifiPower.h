@@ -200,6 +200,7 @@ constexpr uint32_t kMhiIdleMs = 100;
 constexpr uint32_t kNocIdleMs = 500;
 constexpr uint32_t kMhiWakePollUs = 50;
 constexpr uint32_t kMhiWakeTimeoutMs = 50;
+constexpr unsigned kNocRestoreRetries = 5;
 
 enum class MhiPmState : uint8_t { M0Active = 0, M0IdleReleased, M2Sleep };
 
@@ -235,7 +236,15 @@ struct MhiRuntimePm {
   {
     lastActivityMs = nowMs;
     if (nocRestoreNeeded) {
-      if (setNoc(false) != 0) return false;   // no BAR access until peak SN4 is restored
+      // Retry transient RPMh TCS busy (-16) before failing closed so concurrent display/GPU/UFS
+      // votes do not spuriously kill the radio or permanently disable runtime PM.
+      int rc = -16;
+      for (unsigned attempt = 0; attempt < kNocRestoreRetries; ++attempt) {
+        rc = setNoc(false);
+        if (rc != -16) break;
+        if (attempt + 1u < kNocRestoreRetries) udelay(kMhiWakePollUs);
+      }
+      if (rc != 0) return false;   // no BAR access until peak SN4 is restored
       nocRestoreNeeded = false;
     }
     if (wakeAsserted && state == MhiPmState::M0Active) return true;

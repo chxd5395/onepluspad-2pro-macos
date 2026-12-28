@@ -491,9 +491,10 @@ uint8_t A830Dcvs::wanted(uint64_t now,bool &boostOnly) const
     const uint8_t top=ceiling();
     uint8_t base=idle_?floor_:max8(levelAtLeast(governor_.demandKhz()),floor_);
     if(!idle_ && governor_.resuming()) {
-        // A key can replace the normal wake floor only for a light wake with no outstanding render work.
+        // A key can replace the normal wake floor on a light wake even while the keystroke's glyph frame is
+        // still in flight; heavy prior demand has khz(base) >= keyBoostKhz and sustained work clears resuming_.
         const bool lightKey=now<keyUntil_ && now>=touchUntil_ && now>=until &&
-                            khz(base)<config_.keyBoostKhz && !power_->inFlight();
+                            khz(base)<config_.keyBoostKhz;
         if(!lightKey)base=max8(base,levelAtLeast(governor_.resumeKhz()));
     }
     uint8_t level=base;

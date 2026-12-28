@@ -1106,6 +1106,8 @@ inline bool deliverCoalescedEn0(Dp &dp, const uint8_t *const *vas, uint32_t coun
   ++dp.st.rxFrames;
   ++dp.st.rxCoalesced;
   dp.st.rxBytes += totalLen;
+  if (group && (!(get32(firstVa + kRxDescMpduInfo4) & kRxMpduAddr2Valid) || sameMac(firstVa + kRxDescMpduAddr2, dp.bssid)))
+    ++dp.st.groupRead;
   if (eapol) {
     ++dp.st.rxEapol;
     dp.st.lastEapolLength = totalLen;

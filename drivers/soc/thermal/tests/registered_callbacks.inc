@@ -789,11 +789,16 @@ void testThreadGroupDynamicPlacement()
     clockNow += 20000;
     evaluateThreadGroup(&appT, 0, 0, 0, clockNow);
     CHECK(tgApp.rec == CLUSTER_TYPE_E);
-    // An obsolete demotion cannot remove a later promotion. A full registry cannot strand P.
+    // An obsolete demotion cannot remove a later promotion. A full registry backs off cleanly without stranding P.
     for (auto &entry : schedState.trackedPrimeTgs) entry = &tgBg.machineData;
     installed.thread_group_init(&idlePDesc);
     CHECK(tgIdleP.rec == CLUSTER_TYPE_E);
     CHECK(cluster::detail::unpackRec(tgIdleP.machineData) == cluster::detail::kRecE);
+    CHECK((cluster::detail::unpackHold(tgIdleP.machineData) & cluster::detail::kHoldCooldownBit) != 0u);
+    const uint64_t upBeforeRetry = clusterPolicy.upMigrations;
+    perfcontrol_thread_data idlePT{PERFCONTROL_CLASS_UI, &appLoad, 0, &tgIdleP.machineData};
+    evaluateThreadGroup(&idlePT, 950, 950, 0, clockNow + 5000);
+    CHECK(tgIdleP.rec == CLUSTER_TYPE_E && clusterPolicy.upMigrations == upBeforeRetry);
     for (auto &entry : schedState.trackedPrimeTgs) entry = nullptr;
     installed.thread_group_init(&idlePDesc);
     CHECK(tgIdleP.rec == CLUSTER_TYPE_P);

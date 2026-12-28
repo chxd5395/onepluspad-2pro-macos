@@ -188,7 +188,7 @@ void applyTgRecommendation(void *tgData, cluster::Recommendation rec) {
 // so publish P outside the tracking lock and reconcile a concurrent sweep afterwards.
 void publishTg(void *tgData, cluster::Recommendation change) {
     using namespace cluster;
-    if (change == Recommendation::None) return;
+    if (!tgData || !schedState.tgTrackLock || change == Recommendation::None) return;
     auto *slot = static_cast<uint64_t *>(tgData);
     {
         FcGuard guard(schedState.tgTrackLock);
@@ -200,9 +200,11 @@ void publishTg(void *tgData, cluster::Recommendation change) {
             return;
         }
         if (!trackPrimeTgLocked(tgData)) {
-            // A full table cannot expire a new P group. Leave it eligible to promote again.
+            // A full table cannot expire a new P group. Back off briefly (30 ms) so hot csw paths
+            // do not spin-retry promotion on every switch while waiting for a slot to free.
+            constexpr uint32_t kFullTableBackoff = detail::kHoldCooldownBit | 30u;
             while (detail::unpackRec(word) == detail::kRecP) {
-                const auto next = detail::pack(detail::unpackMs(word), detail::unpackUtil(word), 0,
+                const auto next = detail::pack(detail::unpackMs(word), detail::unpackUtil(word), kFullTableBackoff,
                                                detail::unpackCls(word) & ~detail::kClsLaunch, detail::kRecE);
                 if (__atomic_compare_exchange_n(slot, &word, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     applyTgRecommendation(tgData, Recommendation::E);
