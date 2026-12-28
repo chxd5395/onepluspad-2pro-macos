@@ -105,6 +105,7 @@ public:
         return true;
     }
     bool resuming() const {return resuming_;}
+    bool hasHistory() const {return filled_!=0;}
     uint32_t cliffGates() const {return __atomic_load_n(&cliff_gates_,__ATOMIC_RELAXED);}
     uint64_t periodNs() const {return __atomic_load_n(&period_ns_,__ATOMIC_ACQUIRE);}
     uint32_t resumeKhz() const
@@ -136,7 +137,7 @@ public:
     }
     uint32_t khz() const
     {
-        const uint32_t demand=demandKhz(),floor=resuming_?resumeKhz():0;
+        const uint32_t demand=demandKhz(),floor=(resuming_ && !filled_)?resumeKhz():0;
         return demand>floor?demand:floor;
     }
 

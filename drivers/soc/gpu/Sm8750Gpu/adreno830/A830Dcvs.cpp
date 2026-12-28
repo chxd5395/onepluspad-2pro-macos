@@ -355,10 +355,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         if(!haveSample_ || now-lastSample_>=period())window(now);
         bool boostOnly;
         const uint8_t level=wanted(now,boostOnly);
-        /* On the opening frame waking from idle (when measure() saw 0% busy over the idle gap),
-         * give real non-boost animations nominal DDR bandwidth instead of bus_min to prevent a
-         * first-frame bandwidth dip and a redundant second HFI vote 16 ms later. */
-        const uint32_t effBusy=(resumingBus_ && !idle_ && !boostOnly && lastBusyPermille_<500u)?500u:lastBusyPermille_;
+        /* On a cold wake from idle (no recent history) or a genuinely heavy warm resume, give real
+         * non-boost animations nominal DDR bandwidth instead of bus_min to prevent a first-frame
+         * bandwidth dip; light 7-15 FPS background submits keep bus_min instead of bouncing DDR. */
+        const bool heavyResume=resumingBus_ && (!governor_.hasHistory() || khz(level)>=governor_.resumeKhz());
+        const uint32_t effBusy=(heavyResume && !idle_ && !boostOnly && lastBusyPermille_<500u)?500u:lastBusyPermille_;
         vote(now,level,busFor(level,effBusy,idle_ && !boostOnly,boostOnly),lastBusyPermille_);
         seenSubmits_=submits;
         lookAt(lastSample_+period());
@@ -491,11 +492,12 @@ uint8_t A830Dcvs::wanted(uint64_t now,bool &boostOnly) const
     const uint8_t top=ceiling();
     uint8_t base=idle_?floor_:max8(levelAtLeast(governor_.demandKhz()),floor_);
     if(!idle_ && governor_.resuming()) {
-        // A key can replace the normal wake floor on a light wake even while the keystroke's glyph frame is
-        // still in flight; heavy prior demand has khz(base) >= keyBoostKhz and sustained work clears resuming_.
+        // Only apply the cold-animation resumeKhz() floor once recent demand history has expired;
+        // warm wakes with recent history (e.g. light 7-15 FPS background submits crossing idleMs)
+        // trust 2x demandKhz() instead of bouncing every frame to 660 MHz.
         const bool lightKey=now<keyUntil_ && now>=touchUntil_ && now>=until &&
                             khz(base)<config_.keyBoostKhz;
-        if(!lightKey)base=max8(base,levelAtLeast(governor_.resumeKhz()));
+        if(!lightKey && !governor_.hasHistory())base=max8(base,levelAtLeast(governor_.resumeKhz()));
     }
     uint8_t level=base;
     if(now<touchUntil_)level=max8(level,levelAtLeast(touchBoostTargetKhz()));

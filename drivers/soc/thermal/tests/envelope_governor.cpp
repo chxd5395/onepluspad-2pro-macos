@@ -1282,7 +1282,9 @@ void testMemorySteps()
     CHECK(governor::memoryKbps(0, 0) == 547 * 4000 && governor::memoryKbps(0, 748800) == 547 * 4000 &&
           governor::memoryKbps(0, 748801) == 1353 * 4000 && governor::memoryKbps(0, 3072000) == 3686 * 4000 &&
           governor::memoryKbps(0, 3532800) == 4761 * 4000);
-    CHECK(governor::memoryKbps(1, 614400) == 547 * 4000 && governor::memoryKbps(1, 3513600) == 4224 * 4000 &&
+    CHECK(governor::memoryKbps(1, 614400) == 547 * 4000 && governor::memoryKbps(1, 1017600) == 547 * 4000 &&
+          governor::memoryKbps(1, 1017601) == 1353 * 4000 && governor::memoryKbps(1, 1344000) == 1353 * 4000 &&
+          governor::memoryKbps(1, 1344001) == 2092 * 4000 && governor::memoryKbps(1, 3513600) == 4224 * 4000 &&
           governor::memoryKbps(1, 4473600) == 4761 * 4000);
     for (unsigned d = 0; d < 2; ++d)
         for (uint32_t khz = 300000; khz < 4500000; khz += 19200)

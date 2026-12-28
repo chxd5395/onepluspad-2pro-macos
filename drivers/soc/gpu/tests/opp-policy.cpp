@@ -553,13 +553,47 @@ static void testEfficiencyCurveAndCliffGating()
         CHECK(!dcvs.isIdle() && dcvs.khz(dcvs.level())==443000 && dcvs.bus()==2 && dcvs.stats().keyBoosts>=2);
         gOps.retired=gOps.lastSubmitted;
 
-        // Real non-boost animation waking from idle gets nominal DDR bus (6 at L8 660 MHz) on its opening frame
-        // instead of dropping to bus_min (4) from the 0%-busy idle gap measurement.
+        // Real non-boost animation waking from cold idle (history expired) gets 660 MHz / nominal DDR bus (6).
         gEnv.now+=120*Ms;
         dcvs.serviceTick(gEnv.now);
         gEnv.now+=80*Ms;
         dcvs.serviceTick(gEnv.now);
         CHECK(dcvs.isIdle());
+        dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+        gEnv.now+=1*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(!dcvs.isIdle() && dcvs.khz(dcvs.level())==660000 && dcvs.bus()==6);
+
+        // Light ~13 Hz background submits crossing idleMs (72 ms gap, no user input) stay at low clock & bus_min
+        // instead of bouncing to 660 MHz / bus 6 on every frame while recent demand history is warm.
+        // First settle 6 light windows so the prior cold-wake window ages out.
+        for(unsigned w=0;w<6;++w) {
+            dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+            gEnv.now+=16*Ms;
+            gHw.busyTicks+=19200u;   // 1 ms busy in 16 ms (~6% busy)
+            dcvs.serviceTick(gEnv.now);
+        }
+        CHECK(!dcvs.isIdle() && dcvs.level()==1 && dcvs.bus()==2);
+        for(unsigned frame=0;frame<5;++frame) {
+            // 72 ms idle gap (> 64 ms idleMs, < 64+96 ms history expiry) triggers pause() with warm light history.
+            gEnv.now+=65*Ms;
+            dcvs.serviceTick(gEnv.now);
+            CHECK(dcvs.isIdle());
+            gEnv.now+=7*Ms;
+            dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+            gEnv.now+=1*Ms;
+            dcvs.serviceTick(gEnv.now);
+            CHECK(!dcvs.isIdle() && dcvs.khz(dcvs.level())<=222000 && dcvs.bus()==2);
+            gEnv.now+=16*Ms;
+            gHw.busyTicks+=19200u;   // 1 ms busy
+            dcvs.serviceTick(gEnv.now);
+        }
+        // Once the pause outlasts history expiry (>= idleMs + 96 ms), cold wake restores 660 MHz / bus 6.
+        gEnv.now+=70*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.isIdle());
+        gEnv.now+=100*Ms;
+        dcvs.serviceTick(gEnv.now);
         dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
         gEnv.now+=1*Ms;
         dcvs.serviceTick(gEnv.now);
