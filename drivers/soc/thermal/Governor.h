@@ -491,8 +491,7 @@ class Tracker {
         fi = fade(fi, f);
       }
     }
-    const uint32_t active = t->fiEst > fi ? t->fiEst : fi;
-    return active >> 10;
+    return fi >> 10;
   }
 
   // The core's task demand at `now`, kSlotOne units; starts the next peak window.

@@ -410,7 +410,8 @@ void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint
             const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
             const uint32_t liveFi = tracker.liveThreadFiSlot(load, timestamp, curKhz, maxKhz, true);
             const uint32_t liveWall = tracker.liveThreadWallSlot(load, timestamp, true);
-            evaluateThreadGroup(thread, liveFi, liveWall, 0, timestamp, liveFi);
+            const uint32_t estimatedFi = load->fiEst >> 10;
+            evaluateThreadGroup(thread, estimatedFi > liveFi ? estimatedFi : liveFi, liveWall, 0, timestamp, liveFi);
         }
     } else if (event == PERFCONTROL_ATTR_UPDATE || event == THREAD_GROUP_UPDATE) {
         // Refresh per-core fastPeak / lowQosCap / interactiveFloor immediately on QoS inheritance or

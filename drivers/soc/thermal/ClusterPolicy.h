@@ -790,8 +790,8 @@ class ClusterPolicy {
           nextHold = 0u;
         }
       } else if (nextRec == detail::kRecP) {
-        if (nextUtil < th.downUtil) {
-          if (launchEnded && !th.urgentPromote) {
+        if (nextUtil < th.downUtil && !th.urgentPromote) {
+          if (launchEnded) {
             nextRec = detail::kRecE;
             nextHold = detail::kHoldCooldownBit | detail::demoteCooldownMs(cls, perfClass, inputActive);
             change = Recommendation::E;
