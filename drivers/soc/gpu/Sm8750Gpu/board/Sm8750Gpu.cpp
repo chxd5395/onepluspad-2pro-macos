@@ -574,12 +574,13 @@ __attribute__((format(printf, 1, 2))) void gpuLine(const char *format, ...)
 }
 }  // namespace
 
-// The idle GPU (adreno830/A830Idle.h): sm8750-gpu-idle-ms=<ms> (2000, 100..60000): quiet this long -> slumber.
+// The idle GPU (adreno830/A830Idle.h): sm8750-gpu-idle-ms=<ms> (250, 100..60000): quiet this long -> slumber.
 extern "C" void adreno830_board_idle(A830IdleConfig *config)
 {
   if (!config) return;
-  // 2 s quiet window halves GX/CX/GMU standby tail (touch pre-wake hides slumber wake) while avoiding churn between taps.
-  const uint32_t ms = bootArg("sm8750-gpu-idle-ms", 2000);
+  // 250 ms quiet window (matching A830PowerConfig::idleMs) lets GX/CX/GMU collapse between 1-2 Hz desktop repaints/caret blinks
+  // instead of holding 160 MHz active; touchPrewake hides the ~1.5-2 ms wake latency on touch/pen/trackpad input.
+  const uint32_t ms = bootArg("sm8750-gpu-idle-ms", 250);
   config->idleMs = ms < 100 ? 100 : ms > 60000 ? 60000 : ms;
   gpuLine("idle: slumber after %u ms", config->idleMs);
 }

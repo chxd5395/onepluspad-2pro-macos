@@ -707,11 +707,13 @@ enum class FastRequest { Demand, RiseOnly, SetUnknown, Clamp };
 
 // The DRAM's rate that a cluster needs at a frequency, up to each entry's: sun-v2.dtsi qcom_memlat, ddr, gold and prime. There gold ends
 // at 3686 MHz and the bandwidth monitor (bwmon) raises a DRAM found busy. Nothing measures it here, so gold's last step is the most.
+// Align Perf's 2092 MHz DDR step with OPP 8 (1996.8 MHz: hispeed, touch boost, and Low Power Mode ceiling) so routine 2 GHz interactive
+// bursts stay at 8368 MB/s instead of bumping LPDDR5X to 3187 MHz (12748 MB/s).
 struct MemoryStep {
   uint32_t khz, mhz;
 };
 constexpr MemoryStep kMemorySteps[2][7] = {
-  {{748800, 547}, {960000, 1353}, {1363200, 1555}, {1785600, 2092}, {2572800, 3187}, {3072000, 3686}, {UINT32_MAX, 4761}},
+  {{748800, 547}, {960000, 1353}, {1363200, 1555}, {1996800, 2092}, {2572800, 3187}, {3072000, 3686}, {UINT32_MAX, 4761}},
   {{1017600, 547}, {1344000, 1353}, {1689600, 2092}, {2246400, 3187}, {2841600, 3686}, {3513600, 4224}, {UINT32_MAX, 4761}},
 };
 // kB/s of each channel, which is 4 bytes wide.
