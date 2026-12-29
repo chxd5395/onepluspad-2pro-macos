@@ -8,22 +8,23 @@
 {"screen":"layouts","disk_gb":512,"options":[{"id":"macos","parts":[["macos",442,64]]},{"id":"android-macos","parts":[["android",16,16],["macos",442,64]]},{"id":"linux-macos","parts":[["linux",221,61],["macos",221,64]]},{"id":"android-linux-macos","parts":[["android",16,16],["linux",221,61],["macos",221,64]]}],"selected":"android-macos","region":"zh_CN","regions":["zh_CN","zh_TW","en_US","en_GB","ja_JP","ko_KR"]}
 {"screen":"account","error":null}
 {"screen":"account","error":"user"}
-{"screen":"wifi","networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":null,"error":"auth","download_mib":13312}
-{"screen":"wifi","networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":null,"error":"dns","download_mib":13312}
-{"screen":"wifi","networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":"Home-5G","error":null,"download_mib":13312}
+{"screen":"wifi","can_back":true,"networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":null,"error":"auth","download_mib":13312}
+{"screen":"wifi","can_back":true,"networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":null,"error":"dns","download_mib":13312}
+{"screen":"wifi","can_back":true,"networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":"Home-5G","error":null,"download_mib":13312}
 {"screen":"confirm","mode":"install","erase":["android_data"],"keep":["android_system"],"sizes":[["macos",443],["android",16]],"minutes":20,"reserved":[],"change":null,"target_version":null}
 {"screen":"confirm","mode":"install","erase":["android_data","linux_data"],"keep":["android_system"],"sizes":[["macos",315],["linux",128],["android",16]],"minutes":20,"reserved":["linux"],"change":null,"target_version":null}
 {"screen":"progress","battery":74,"charging":false,"mode":"install","percent":42,"eta_s":720,"steps":[{"id":"check","state":"done"},{"id":"partition","state":"done"},{"id":"download","state":"active","done_bytes":6012954214,"total_bytes":13958643712,"rate_bps":48000000},{"id":"assemble","state":"pending"},{"id":"boot","state":"pending"}]}
-{"screen":"done","mode":"install","reboot_in":10,"reserved":[],"unmarked":false}
-{"screen":"done","mode":"install","reboot_in":10,"reserved":["linux"],"unmarked":false}
-{"screen":"done","mode":"install","reboot_in":0,"reserved":["linux"],"unmarked":true}
+{"screen":"done","mode":"install","reboot_in":10,"reserved":[],"note":null}
+{"screen":"done","mode":"install","reboot_in":10,"reserved":["linux"],"note":null}
+{"screen":"done","mode":"install","reboot_in":0,"reserved":["linux"],"note":"unmarked"}
 {"screen":"confirm","mode":"update","erase":[],"keep":["android_data","android_system","macos_data"],"sizes":[["macos",443],["android",16]],"minutes":20,"reserved":[],"change":{"from":null,"to":"27.3.1 (26C91)","gib":24},"target_version":null}
 {"screen":"confirm","mode":"restore-android","erase":["all"],"keep":["android_system"],"sizes":[],"minutes":1,"reserved":[],"change":null,"target_version":null}
 {"screen":"progress","battery":null,"charging":true,"mode":"restore-android","percent":60,"eta_s":30,"steps":[{"id":"check","state":"done"},{"id":"boot","state":"active"},{"id":"partition","state":"pending"}]}
-{"screen":"done","mode":"restore-android","reboot_in":10,"reserved":[],"unmarked":false}
+{"screen":"done","mode":"restore-android","reboot_in":10,"reserved":[],"note":null}
+{"screen":"done","mode":"restore-android","reboot_in":0,"reserved":[],"note":"slot-b"}
 {"screen":"confirm","mode":"update-installer","erase":[],"keep":["android_data","android_system","linux_data","macos_data"],"sizes":[],"minutes":1,"reserved":[],"change":null,"target_version":"0.15.0"}
 {"screen":"progress","battery":100,"charging":true,"mode":"update-installer","percent":40,"eta_s":20,"steps":[{"id":"check","state":"done"},{"id":"download","state":"active","done_bytes":40000000,"total_bytes":100663296,"rate_bps":5000000}]}
-{"screen":"done","mode":"update-installer","reboot_in":0,"reserved":[],"unmarked":false}
+{"screen":"done","mode":"update-installer","reboot_in":0,"reserved":[],"note":null}
 {"screen":"error","step":"download","detail":"HTTP 404 while fetching the kernelcache member of UniversalMac_27.3_26C62_Restore.ipsw","log":"EFI/erhai-installer/install.log"}
 {"screen":"error","step":"partition","detail":"sgdisk: the partition table could not be read","log":null}
 {"screen":"host_busy"}

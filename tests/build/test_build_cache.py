@@ -841,6 +841,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(len(r0), 64)
         self.assertIn('usr/local/libexec/erhai-osk', util['REQUIRED'])
         self.assertIn('Library/LaunchAgents/org.erhai.osk.plist', util['REQUIRED'])
+        self.assertIn('Library/LaunchAgents/org.erhai.touchkeyboard.plist', util['REQUIRED'])
         self.assertIn('Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard', util['BINARIES'])
         self.assertIn('usr/local/libexec/erhai-panel-rate', util['REQUIRED'])
         self.assertIn('Library/LaunchAgents/org.erhai.panel-rate.plist', util['REQUIRED'])
@@ -1038,6 +1039,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=True)
         id_cfg = tomllib.loads(id_out.read_text())
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u32'], {'installed-os': 0})
+        with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
+            kc_mod['write_identity_with_tail'](board_file, id_out, None, product='OPPO Pad 4 Pro')
+        self.assertEqual(tomllib.loads(id_out.read_text())['adt']['product']['string'],
+                         tomllib.loads(orig_board)['adt']['product']['string'] | {'product-name': 'OPPO Pad 4 Pro'})
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u64'],
                          {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x70})
 
@@ -1049,6 +1054,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         memory = runpy.run_path(str(repo / 'tools/erhai-memory.py'))
         header = memory['render_board_reserved_header'](tomllib.loads(adsp_board.read_text()))
         self.assertIn('{0x9ee00000ULL, 0xa3f00000ULL}', header)
+
+        board_file.write_text(orig_board.replace('display-scale = 2', 'display-scale = 1'))
+        self.assertNotEqual(build_mod['firmware_version'](False), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True), fw0_esp)
 
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(build_mod['firmware_version'](True), fw0_esp)

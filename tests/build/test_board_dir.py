@@ -90,6 +90,14 @@ class BoardDirectory(unittest.TestCase):
                      'sm8750-sleep-kbd-gpio'):
             self.assertNotIn(name, arguments)
 
+    def test_a_key_wakes_only_a_board_that_can_tell_an_open_cover(self):
+        toml = self.board / 'board.toml'
+        bare = toml.read_text()
+        hall = 'hall_gpio = 97\nlid_enabled = true\n'
+        for keys, wake in ((hall, 0x7), ('kbd_gpio = 96\n', 0x5), (hall + 'kbd_gpio = 96\n', 0x17)):
+            toml.write_text(f'{bare}\n[sleep]\n{keys}')
+            self.assertIn(f'sm8750-sleep-wake={wake:#x}', self.probe()['arguments'])
+
     def test_a_stage_0_that_resets_to_the_bootloader_is_another_one(self):
         found = self.probe()
         self.assertEqual(found['stage0 flags'], '-DSTAGE0_REBOOT_PPID=0x71u -DSTAGE0_REBOOT_OFFSET=0x48u '
@@ -118,7 +126,17 @@ class BoardDirectory(unittest.TestCase):
     def test_generated_headers_leave_the_sdam_alone(self):
         out = self.root / 'header.h'
         subprocess.run([sys.executable, REPO / 'drivers/soc/usb/host/board-header.py', self.board / 'board.toml', out], check=True)
-        self.assertIn('traceSdamOffset = 0x0;', out.read_text())
+        text = out.read_text()
+        self.assertIn('traceSdamOffset = 0x0;', text)
+        self.assertIn('forceGen1 = true;', text)
+        omitted = self.root / 'omitted-board.toml'
+        omitted.write_text(re.sub(r'(?m)^force_gen1\s*=.*\n', '', self.board.joinpath('board.toml').read_text()))
+        subprocess.run([sys.executable, REPO / 'drivers/soc/usb/host/board-header.py', omitted, out], check=True)
+        self.assertIn('forceGen1 = false;', out.read_text())
+        bad = self.root / 'bad-board.toml'
+        bad.write_text(re.sub(r'(?m)^force_gen1\s*=.*$', 'force_gen1 = "false"', self.board.joinpath('board.toml').read_text()))
+        r = subprocess.run([sys.executable, REPO / 'drivers/soc/usb/host/board-header.py', bad, out], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
 
     def test_the_desktop_is_the_board_s(self):
         toml = self.board / 'board.toml'

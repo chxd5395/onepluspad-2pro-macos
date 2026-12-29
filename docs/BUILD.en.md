@@ -187,7 +187,6 @@ The defaults amount to:
 user = "erhai"
 password = "yzddmr6"
 auto_login = true
-accessibility_keyboard = true
 skip_setup = true
 ```
 
@@ -195,7 +194,6 @@ skip_setup = true
 | --- | --- |
 | `user`, `password` | Short name (starts with a lowercase letter; lowercase letters, digits and underscores only) and password of the local administrator account, UID 501 |
 | `auto_login` | Log in to this account automatically at startup |
-| `accessibility_keyboard` | Turn on the Accessibility Keyboard, which types at the login window with the keyboard cover detached; on the desktop this project's own touch keyboard takes its place |
 | `reduce_transparency`, `reduce_motion` | Turn on the account's Reduce transparency and Reduce motion (Accessibility > Display); off by default, as on macOS |
 | `skip_setup` | Skip Setup Assistant; defaults to true when `user` is set |
 | `language`, `locale` | System language and region, default `zh-Hans` and `zh_CN`; with `language = "en"` the region defaults to `en_US`, other languages need `locale` too |
@@ -220,7 +218,6 @@ An example in English with a German time zone:
 user = "alice"
 password = "change-me"
 auto_login = true
-accessibility_keyboard = true
 language = "en"
 locale = "en_DE"
 time_zone = "Europe/Berlin"
@@ -336,7 +333,7 @@ Use a new, empty directory outside the source directory for `--work`; the execut
 | `installer-device android-archive` | Ubuntu is installed (`linux_rootfs` exists); the stock partitions saved by Ubuntu's switcher are used |
 | `copy original host Android triplet` | The files given with `--android-backup` |
 
-If this project has been installed on the tablet before, always add `--android-backup` pointing to `backup/android/` in the `--work` of the earlier installation, such as `--android-backup ~/erhai-macos/install-1/backup/android`. Layouts without Linux are refused without it; layouts with Linux otherwise look for the stock partitions saved by Ubuntu's switcher on the Linux partition, and if they are not there, the execution fails only at its backup step. These files must be full partition images of this tablet's stock partitions; a modified boot image is not a stock backup.
+If this project has been installed on the tablet before, always add `--android-backup` pointing to `backup/android/` in the `--work` of the earlier installation, such as `--android-backup ~/erhai-macos/install-1/backup/android`. Layouts without Linux are refused without it; layouts with Linux otherwise look for the stock partitions saved by Ubuntu's switcher on the Linux partition, and if they are not there, the execution fails only at its backup step. These files must be full partition images of this tablet's stock partitions; a modified boot image is not a stock backup. Leave it out when Android was installed again after this project (its full package wrote slot A's boot partitions): the installer then backs up what is on the tablet now.
 
 If the earlier installation's `--work` is lost, extract `boot.img`, `init_boot.img` and `vendor_boot.img` from the full update package of the same version as the Android on the tablet, rename them to `boot_a.img`, `init_boot_a.img` and `vendor_boot_a.img` in one directory, and use that as `--android-backup`; the installer checks that each file's size equals its partition's.
 
@@ -522,6 +519,7 @@ Nearly every recovery needs the backups the installer left on the computer. Find
 | `backup/gpt.bin`, `backup/table.txt`, `backup/backup.json` | The partition table before installation and its record | Restoring the partition table when restoring Android |
 | `backup/current/` | Slot A's `boot_a.img`, `init_boot_a.img` and `vendor_boot_a.img` before installation | Returning to the previous system while the partition table is unchanged |
 | `backup/android/` | The three stock Android boot partitions | Restoring Android; `--android-backup` for later reinstallations of layouts without Linux |
+| `backup/bootloader/` | This tablet's own `abl_a`, `abl_b`, `engineering_cdt_a` and `engineering_cdt_b` | Kept only: the installer does not write these partitions |
 | `install-state.json` | How far the installation got | `resume` after an interruption |
 | `identity/IDENTITY.BIN` | The identity generated for this tablet | Record |
 | `update-backup/<time>/` | The ESP files before each upgrade; when `boot_a` was replaced, the previous `boot_a.img` and its record, `backup.json` | Going on after an interrupted upgrade; going back after an upgrade |
@@ -595,7 +593,7 @@ python3 tools/install restore-android --serial SERIAL \
   --backup ~/erhai-macos/install-1/backup --erase-android
 ```
 
-For `--backup`, use `--work/backup` of the first installation, which records the partition table from before this project changed it; a later backup already has the macOS partitions, and with one the stock partition table is restored. The installer checks that the backup belongs to this tablet and disk, restores the partition table, erases `userdata` and `metadata`, flashes the three stock boot partitions back, starts Android and prints `Original Android boot and GPT restored. Complete Android setup again.`. Erased Android files and earlier Linux and macOS installations cannot be recovered. The bootloader stays unlocked.
+For `--backup`, use `--work/backup` of the first installation, which records the partition table from before this project changed it; a later backup already has the macOS partitions, and with one the stock partition table is restored. The installer checks that the backup belongs to this tablet and disk, flashes the three stock boot partitions back, restores the partition table, erases `userdata` and `metadata`, starts Android (for one in slot B it flashes no boot partitions and switches to slot B at the end) and prints `Original Android boot and GPT restored. Complete Android setup again.`. Erased Android files and earlier Linux and macOS installations cannot be recovered. The bootloader stays unlocked.
 
 ## Messages on the computer route
 
@@ -675,6 +673,7 @@ When the installer fails after starting the RAM installer environment (a preview
 | `boot_a holds the RAM installer that an earlier installation put there before it stopped` | An earlier installation stopped midway; `boot_a` is not stock | Use that installation's `--android-backup` as printed, or flash its `backup/current/boot_a.img` first |
 | `Current boot is Linux; supply --android-backup`, `Current boot already carries Stage 0; supply --android-backup` | `boot_a` is not stock Android | Add `--android-backup` |
 | `RuntimeError` right after `SERIAL installer-device android-archive` | The Linux partition has no stock Android boot partitions saved by Ubuntu's switcher | Use a new `--work` and add `--android-backup` |
+| `Android is in slot B …`, `Android has not finished a system update …` | Android would not start after the installation | Nothing was written. See the [FAQ](FAQ.en.md#the-installer-says-that-android-is-in-slot-b-or-has-not-finished-an-update) |
 | `Live init_boot_a, vendor_boot_a differ from stock Android` | Layouts with Android require these two partitions to be stock | Restore stock Android first |
 | `… transfer mismatch`, `… readback mismatch`, `Incomplete … backup` | A USB transfer failed its check | Try another cable or USB port. Run again (with a new `--work`) while the partition table is unchanged, otherwise `resume` |
 | `Fastboot has stale geometry for …` | fastboot still uses the old partition sizes | `fastboot -s SERIAL reboot bootloader`, then `resume` |
@@ -701,7 +700,7 @@ When the installer fails after starting the RAM installer environment (a preview
 | `Missing typed macOS partitions` | No recognisable installation of this project on the tablet | Install afresh |
 | `boot_a does not carry the unified Stage 0 boot image; reinstall with a full bundle` | A very early version is installed | Install afresh |
 | `Temporary boot of updated boot_a did not clear the boot guard counters; original boot_a and ESP updates were rolled back` | The new boot image did not reach the desktop; everything was restored | Nothing changed. Open an issue |
-| `Trial boot of updated boot_a did not return to the RAM installer within 300 s` | The trial boot did not come back | Force a restart into fastboot and flash back the saved `boot_a` named in the message, or run `update` again |
+| `Trial boot did not return to the RAM installer within 300 s` | The trial boot did not come back | Force a restart into fastboot and flash back the saved `boot_a` named in the message, or run `update` again |
 | `Updated boot_a readback mismatch; restored original boot_a and ESP files` | `boot_a` read back differently and was restored | Check the cable and run `update` again |
 
 ### While restoring
@@ -710,6 +709,7 @@ When the installer fails after starting the RAM installer environment (a preview
 | --- | --- | --- |
 | `Backup belongs to a different tablet or disk` | The backup is not this tablet's | Use this tablet's backup |
 | `GPT backup differs from saved record`, `Original Android triplet backup differs` | Backup files were changed or damaged | Use an intact backup |
+| `Android was updated after this backup was made …` | Android took a system update after the backup; the boot partitions in the backup do not fit the updated system, which would not start | Nothing was written and macOS works as before. Take the three boot images from the full package of the version there now, put them in a directory as in [Preview first](#preview-first), and run again with `--android-backup` |
 | `Protected partitions differ from backup` | The stock partitions differ from the time of the backup | Stop and open an issue |
 | `GPT verification failed`, `Written GPT differs from plan` | The restored partition table failed its check | Stop, keep the backup and open an issue |
 
@@ -846,7 +846,7 @@ Products: `volumes/disk.img` (the system disk), `volumes/disk.json` (where the t
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-It takes the [TurnipMetal](https://github.com/yzddmr6/TurnipMetal) that `pins/turnipmetal.lock.toml` pins into `turnipmetal/source` of the output directory, builds `TurnipMetal.bundle` with TurnipMetal's own `tools/build`, then compiles the firmware loader and the probe. How TurnipMetal is built, and what a change makes it repeat, is in its [Building](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/BUILDING.md); the container, the SDK, the downloads and the compile cache are this repository's.
+It takes the [TurnipMetal](https://github.com/yzddmr6/TurnipMetal) that `pins/turnipmetal.lock.toml` pins into `turnipmetal/source` of the output directory, builds `TurnipMetal.bundle` with TurnipMetal's own `tools/build`, then compiles the firmware loader and the probe. How TurnipMetal is built, and what a change makes it repeat, is in its [Building](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/BUILDING.en.md); the container, the SDK, the downloads and the compile cache are this repository's.
 
 To change TurnipMetal at the same time, name a local checkout instead of the pinned commit; changes not yet committed count:
 
@@ -953,7 +953,7 @@ Hardware the board does not have is left out: its whole section in `board.toml` 
 
 For a device without an ESP, use `tools/build boot` without `--esp`, which puts the kernel collection behind the UEFI, without a system disk, and then `tools/boot-hook.py --no-android --ram`, which puts Stage 0 in front. The image is for `fastboot boot` only. Its Stage 0 can be built with `tools/build stage0 --reboot-to-bootloader`: it first sets the PMIC's reboot reason to bootloader, so that every later reset stops in fastboot. Leave the option out for what goes into `boot_a`.
 
-`tools/build bundle` builds the tablet's installation environment by default. For a board that has its own, `--installer-image <file>` names it: a boot image, AVB sealed to fill `boot_a`, with `erhai.installer=1` on the kernel command line of its header and of the running system, which after `fastboot boot` runs `boot/installer/server` on its USB serial port and carries `boot/installer/device`, `boot/installer/reboot-bootloader.S` and what `tools/installer/boot_slot.py` and `tools/installer/isc_volumes.py` need: Python, `mkapfs` and `unshare`, with the repository's sources in `/opt/erhai/src` and `mkapfs` in `/opt/erhai/bin`.
+`tools/build bundle` builds the tablet's installation environment by default. For a board that has its own, `--installer-image <file>` names it: a boot image, AVB sealed to fill `boot_a`, with `erhai.installer=1` on the kernel command line of its header and of the running system, which after `fastboot boot` runs `boot/installer/server` on its USB serial port and carries `boot/installer/device`, `boot/installer/reboot-bootloader.S` and what `slots.py`, `boot_slot.py` and `isc_volumes.py` in `tools/installer/` need: Python, `mkapfs` and `unshare`, with the repository's sources in `/opt/erhai/src` and `mkapfs` in `/opt/erhai/bin`.
 
 The board's own drivers are in the `drivers` directory of `modules.toml`, one subdirectory with a `compile.py` per group. Backlight, touchscreen and keyboard drivers register under the service names in `drivers/common/include/Sm8750BoardServices.h`, by which the shared drivers and tools find them. Drivers of touch controllers share `drivers/common/touch`: the SPI bus on GPIO pins, the HID touch screen and the sleep and wake state machine. A group that uses it lists the directory in `uses`.
 
@@ -967,7 +967,7 @@ The `copyright` field of each driver's JSON description is mandatory and gives t
 
 `tools/pr-check` is the one gate for a change: contributors, CI and the release run the same command (see [Contributing](../CONTRIBUTING.en.md#self-review-before-opening-a-pull-request)). The host tests it runs need the tools named at the top of `tests/host-tests.toml` (`sudo apt install mtools llvm libssl-dev libfdt-dev gcc-aarch64-linux-gnu`); the inputs pinned in `pins/` it fetches itself.
 
-The `gpu-*` and `display` tests use the pinned TurnipMetal commit. Its own tests run in its repository (`tools/test`), see its [Testing](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.md). `TURNIPMETAL_DIR=/path/to/TurnipMetal` makes the tests here use a local checkout.
+The `gpu-*` and `display` tests use the pinned TurnipMetal commit. Its own tests run in its repository (`tools/test`), see its [Testing](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.en.md). `TURNIPMETAL_DIR=/path/to/TurnipMetal` makes the tests here use a local checkout.
 
 Offline regressions do not touch devices:
 

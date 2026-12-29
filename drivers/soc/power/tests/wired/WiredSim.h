@@ -9,11 +9,11 @@ struct WiredSim {
     erhaipower::ChargeModel m;
     erhaipower::Facts f;
     uint64_t now = 1000;
-    unsigned refused = 0, otgWrites = 0;
+    unsigned refused = 0;
 
     WiredSim(uint32_t adapterType, int temp, int mv) {
         m.fixedMv = ERHAI_FIXED_PD_MV; m.maxInputUA = ERHAI_PD_INPUT_MAX_UA;
-        m.pumpSourceUA = ERHAI_PUMP_SOURCE_5V_UA; m.otgBoostMa = ERHAI_OTG_BOOST_MA;
+        m.pumpSourceUA = ERHAI_PUMP_SOURCE_5V_UA;
         f.battery.known = f.battery.qualified = true;
         f.battery.mv = mv; f.battery.ma = 1000; f.battery.temp = temp; f.battery.capacity = 5000; f.battery.cycles = 10;
         f.battery.fccKnown = f.battery.fccMaxKnown = f.battery.enableKnown = true;
@@ -36,7 +36,6 @@ struct WiredSim {
             if (!w.valid) return;
             const bool no = w.lever == Fcc && w.value > f.battery.fccMaxUA;
             refused += no;
-            otgWrites += w.lever >= OtgAp && w.lever <= OtgVbus;
             if (w.lever == Pdo) f.usb.vbusUV = w.value * 1000;
             if (w.lever == ChgEn) f.battery.enable = w.value;
             m.ack(no ? 514 : 0, now);

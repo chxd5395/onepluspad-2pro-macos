@@ -50,10 +50,17 @@ fi
 # Storage and the USB controller probe asynchronously. There is no installed
 # root, filesystem repair, swap activation or automatic storage mount.
 has_partitions() {
-    for name; do grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1; done
+    # Each SCSI disk (type 0) gets its block device as its probe finishes, and opening that waits for the partition scan.
+    # A card reader without a card has a size of 0 and does not open.
+    for unit in /sys/bus/scsi/devices/*; do
+        [ "$(cat "$unit/type" 2>/dev/null)" = 0 ] || continue
+        disk=$(ls "$unit/block" 2>/dev/null) || return 1
+        [ "$(cat "$unit/block/$disk/size")" = 0 ] || blockdev --getsize64 "/dev/$disk" >/dev/null 2>&1 || return 1
+    done
+    for name in $NEEDED; do grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1; done
 }
 i=0
-until has_partitions super persist boot_a init_boot_a vendor_boot_a && [ -e /sys/class/udc/* ]; do
+until has_partitions && [ -e /sys/class/udc/* ]; do
     i=$((i+1)); [ "$i" -lt 60 ] || break
     sleep 1
 done

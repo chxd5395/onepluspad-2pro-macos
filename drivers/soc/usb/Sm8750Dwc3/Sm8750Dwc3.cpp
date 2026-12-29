@@ -81,7 +81,6 @@ using sm8750smmu::planSmmuStream;
 #include "BtRpmh.h"           // package/Sm8750Bluetooth: one VRM transaction on apps DRV-2 (and ErhaiKeyboard's CmdDb.h lookup)
 #include "ChargerPmic.h"      // package/Sm8750Power: the PMIC's Type-C block, found read only (only where no other kext reads it)
 #include "Sm8750Irq.h"
-#include "../../power/UsbcWake.h"   // ErhaiPower's USB-C presence word
 #include <Sm8750PowerContract.h>
 #include <Sm8750Spmi.h>   // the SPMI lock and the transactions every kext shares
 
@@ -285,7 +284,7 @@ UsbSleep gSleep;
 enum : uint32_t { kAskNone = 0, kAskOff = 1, kAskOn = 2 };
 uint32_t gSleepAsk = kAskNone, gSleepSeq, gSleepDone;
 bool qsWrite(uint32_t offset, uint32_t value);
-bool sessionValid(bool on);
+void sessionValid(bool on);
 // The monitor's `usb cold [sim MASK]` for the USB thread (UsbCold.h): bit 31 pending, bits 4:0 the test hook's mask; due at gColdAskAtMs.
 volatile uint32_t gColdAsk;
 uint64_t gColdAskAtMs;
@@ -1005,15 +1004,14 @@ struct KernelHal {
     }
   }
   // ErhaiPower's word (UsbcPresence): until it is published, and without ErhaiPower, nothing is known.
-  bool usbcEmpty(uint32_t *detaches)
+  uint32_t usbcPort()
   {
     erhaipower::UsbcPort *const port = erhaipower::UsbcPort::find();
-    if (port) port->follow(&gWake.gen);
-    const uint32_t w = port ? port->read() : 0;
-    *detaches = erhaipower::UsbcPresence::detaches(w);
-    return erhaipower::UsbcPresence::empty(w);
+    if (!port) return erhaipower::UsbcPresence::kUnknown;
+    port->follow(&gWake.gen);
+    return port->read();
   }
-  // Awake only: asleep, the change waits for the wake's takeover to have set the override.
+  // Awake only: asleep, the change waits for the wake's takeover.
   bool sessionOverride(bool on)
   {
     if (gSleep.state() != SleepState::awake) return false;
@@ -1404,10 +1402,9 @@ void selectUtmi()
   note("QSCRATCH general %08x: UTMI clock as PIPE clock", rd32(cfg));
 }
 
-// The Qualcomm glue's VBUS/session override: without it the core sees no attach (Project-SunUEFI test 65 on piano). Set by the
-// takeover, cleared and set again as UCSI reports the port (Dwc3Gadget.h followPort), the bits and order of Linux's
-// dwc3_qcom_vbus_override_enable.
-bool sessionValid(bool on)
+// The Qualcomm glue's VBUS/session override: without it the core sees no attach (Project-SunUEFI test 65 on piano). It follows the
+// port as UCSI reports it (Dwc3Gadget.h followPort), with the bits and order of Linux's dwc3_qcom_vbus_override_enable.
+void sessionValid(bool on)
 {
   using namespace sm8750hw;
   const uintptr_t hs = gQs.va + kQsHsPhyCtrl, ss = gQs.va + kQsSsPhyCtrl;
@@ -1416,8 +1413,7 @@ bool sessionValid(bool on)
   const uint32_t ssWant = on ? rd32(ss) | kQsLane0PwrPresent : rd32(ss) & ~kQsLane0PwrPresent;
   qsWrite(kQsSsPhyCtrl, ssWant);
   qsWrite(kQsHsPhyCtrl, hsWant);
-  note("QSCRATCH session%s: hs_phy %08x ss_phy %08x", on ? "" : " off", rd32(hs), rd32(ss));
-  return rd32(hs) == hsWant && rd32(ss) == ssWant;
+  note("USB-C port: VBUS/session override %s: hs_phy %08x ss_phy %08x", on ? "on" : "off", rd32(hs), rd32(ss));
 }
 
 bool dmaAlloc()
@@ -1763,7 +1759,7 @@ void lineOff()
 uint32_t gLastDsts = ~0u;
 
 // The controller recovery (Dwc3Gadget.h recover(), USB-WEDGE.md): at most kWedgeTries in a row (the reference's DWC3_ERR_RECOVERY_MAX),
-// the count reset once a host has configured the device again or a USB-C detach ended the session (the gadget's budget, so followPort
+// the count reset once a host has configured the device again or the partner changed (the gadget's budget, so followPort
 // gives it back); then the core is left alone, as before. gWedgeSimAtMs: the test hook's moment (sm8750-usb-wedge-sim).
 constexpr unsigned kWedgeTries = Gadget<KernelHal>::kRecoveryTries;
 unsigned &gWedgeRow = gGadget.recoveryRow;
@@ -1878,7 +1874,7 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
          gHal.rd(GTXFIFOSIZ0 + 12), gHal.rd(GTXFIFOSIZ0 + 16), gHal.rd(GTXFIFOSIZ0 + 20), gHal.rd(GTXFIFOSIZ0 + 24), gHal.rd(GTXFIFOSIZ0 + 28),
          gHal.rd(GTXFIFOSIZ0 + 32));
   stage(18, "takeover: VBUS/session override");
-  if (!sessionValid(true)) note("QSCRATCH readback differs (continuing)");
+  gGadget.followPort();
   stage(19, "takeover: run");
   // From here on the host may be enumerating: notes only through the note thread.
   if (!gGadget.run(50)) {
@@ -2320,8 +2316,8 @@ void usbThread(void *prepared, wait_result_t)
     gHal.note("cold: no link watch (%s)", gArgs.cold == cold::Mode::inherited ? "sm8750-usb-cold=0" : "sm8750-usb-cold-wait=0");
   } else {
     gWatch.arm(gArgs.coldWait * 1000, nowNs() / 1000000);
-    gHal.note("cold: link watch: no bus reset from a host within %u s: a cold start (the wait doubles; at most %u cold starts this boot, %u "
-              "so far)", gArgs.coldWait, cold::kColdTries, gWatch.colds);
+    gHal.note("cold: link watch: no bus reset within %u s of a computer or a charger on the port: a cold start (the wait doubles; at most "
+              "%u cold starts this boot, %u so far)", gArgs.coldWait, cold::kColdTries, gWatch.colds);
   }
   uint64_t lastReport = nowNs();
   sm8750irq::WakeStats wakes = sm8750irq::wakeStats(sm8750irq::wakeLogMs());
@@ -2333,16 +2329,18 @@ void usbThread(void *prepared, wait_result_t)
       gWake.wait(seen, sm8750irq::kLongestWaitMs);
       continue;
     }
+    // First the override, as the link watch counts from it.
     // The monitor's `usb cold` and the link watch (sm8750-usb-cold=1|auto): a cold start, only while awake. A host seen once ends the
     // watch for the boot; a cold start that does not go through leaves the core alone from then on (parked, as a failed takeover).
     if (gSleep.state() == SleepState::awake) {
+      gGadget.followPort();
       const uint64_t ms = nowNs() / 1000000;
       uint32_t sim = 0;
       const char *why = nullptr;
       if (coldAskDue(ms, &sim)) {
         why = "asked on the console";
       } else if (gWatch.armed) {
-        const cold::WatchDo d = gWatch.step(ms, gGadget.stats.resets != 0 || gGadget.stats.connects != 0);
+        const cold::WatchDo d = gWatch.step(ms, gGadget.stats.resets != 0 || gGadget.stats.connects != 0, gGadget.session());
         if (d == cold::WatchDo::coldStart) why = "no bus reset from a host since the last run (the link watch)";
         if (d == cold::WatchDo::giveUp)
           gHal.note("cold: link watch: still no host after %u cold starts: given up for this boot (DSTS %08x)", gWatch.colds, gHal.rd(dwc3::DSTS));

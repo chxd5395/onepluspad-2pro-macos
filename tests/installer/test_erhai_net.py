@@ -43,6 +43,17 @@ class ControlSocket(unittest.TestCase):
             thread.join(5)
             server.close()
 
+    def test_quotes_and_backslashes_reach_both_passphrase_fields_literally(self):
+        net = load()
+        wpa = mock.Mock()
+        wpa.request.side_effect = lambda command: '0' if command == 'ADD_NETWORK' else 'OK'
+        wpa.status.return_value = {'wpa_state': 'COMPLETED'}
+        with mock.patch.object(net.subprocess, 'run', return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(net, 'check_names'), mock.patch.object(net, 'set_clock'):
+            net.connect(wpa, 'home', r'abc"def\ghi')
+        wpa.request.assert_any_call(r'SET_NETWORK 0 psk "abc"def\ghi"')
+        wpa.request.assert_any_call(r'SET_NETWORK 0 sae_password "abc"def\ghi"')
+
     def test_events_arriving_during_request_are_buffered(self):
         net = load()
         with tempfile.TemporaryDirectory() as tmp:

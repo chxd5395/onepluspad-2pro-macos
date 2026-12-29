@@ -9,7 +9,7 @@ AppleParavirtDisplay registry name. The AppleParavirtGPU nub is this package's o
 kext is not linked natively.
 Changed: class and registry name NativeGopDisplay; probe() gate (the ADT marker native-gop-display, boot-arg native-gop-display=0/1
 over it, never with /arm-io/virtio-gpu); piano defaults (239x163 mm, 60 Hz) and the ADT's panel-*/refresh-hz/framebuffer-* properties; integer dot pitch;
-"NativeGopDisplay: ..." logs at every init step; optional colour bars (native-gop-display-bars=1); product attributes.
+"NativeGopDisplay: ..." logs at every init step; product attributes.
 
 IOMobileFramebufferABI.h is not copied: tooling/k27/build-native-gop-display.sh generates it at build time with the k27 tree's
 scripts/gen-iomfb-abi.py from the collection the KC is built from (out/kc/kc27.bin, 27.0.1 26A434); the result is byte-identical to

@@ -179,6 +179,12 @@ void wait(unsigned observed,unsigned timeoutMs) {
 }
 void armDetect(){detectPin.clear();detectPin.arm();}
 void disarmDetect(){detectPin.mask();detectPin.clear();}
+// For a system sleep: the kernel wakes on the line only if it finds it latching edges (Sm8750PowerContract.h).
+void parkDetect(bool wakes){
+    using namespace sm8750irq::tlmm;
+    sm8750irq::wr32(detectPin.page+kIntrCfg,wakes?detectPin.masked:detectPin.masked&~kCfgRawStatus);
+    detectPin.clear();
+}
 bool consumeDetectIrq() {
     if(!detectPin.latched())return false;
     detectPin.mask();

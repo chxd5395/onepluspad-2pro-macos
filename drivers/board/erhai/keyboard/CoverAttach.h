@@ -38,6 +38,17 @@ constexpr uint64_t silentAt(uint64_t poweredMs, uint64_t lastRxMs) {
     return grace > silence ? grace : silence;
 }
 
+// A cover sends keys nobody pressed while it starts. Its keys count from its first heartbeat, which follows the host's
+// "awake" (oneplus-pogo-keyboard.c pogo_kb_rx_sync), or from the end of the handshake, in case that answer was lost. Without
+// either, as when the charger domain never lets the host send, they count after the grace time of silentAt.
+struct KeyGate {
+    uint64_t fromMs = 0;
+
+    void starting(uint64_t nowMs) { fromMs = nowMs + 2000; }
+    void ready() { fromMs = 0; }
+    bool open(uint64_t nowMs) const { return nowMs >= fromMs; }
+};
+
 // Supply-off attach sensing on the line the cover pulls low, with the states, sample counts and periods of the Linux
 // driver (oneplus-pogo-keyboard.c POGO_KB_IDLE/DETECT/RECHECK, POGO_KB_DETECT_*, POGO_KB_RECHECK_*).
 // A connection that failed on our side waits in idle for new evidence: a new falling edge, detach, or a hall change.

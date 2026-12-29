@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build, sign and stage the on-screen keyboard and the LaunchAgent that decides between it and the system's."""
+"""Build, sign and stage the on-screen keyboard, the program that decides between it and the system's, and their LaunchAgents."""
 import os
 from pathlib import Path
 import plistlib
@@ -31,26 +31,27 @@ def build(work):
                         f'-DTOUCH_KEYBOARD_ID="{IDENTIFIER}"', f'-DTOUCH_KEYBOARD_PRODUCT="{NAME}"', f'-DTOUCH_KEYBOARD_APP="/{APP}"',
                         '-c', source / f'{program}.m', '-o', obj], check=True)
         subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1', '-syslibroot', sdk, '-o', target, obj,
-                        *(v for f in ('Carbon', 'CoreFoundation', 'CoreGraphics', 'Foundation', 'IOKit', *frameworks)
+                        f'-F{sdk}/System/Library/PrivateFrameworks', *(v for f in ('Carbon', 'CoreFoundation', 'CoreGraphics', 'Foundation', 'IOKit', *frameworks)
                           for v in ('-framework', f)), '-lobjc', '-lSystem'], check=True)
         target.chmod(0o755)
 
-    def sign(target, entitlement, *options):
+    def sign(target, entitlements, *options):
         rights = work / f'{target.name}.entitlements.plist'
-        rights.write_bytes(plistlib.dumps({entitlement: True}))
+        rights.write_bytes(plistlib.dumps(dict.fromkeys(entitlements, True)))
         subprocess.run([signer, 'sign', '--config-file', '/dev/null', *options, '--entitlements-xml-file', rights, target], check=True)
 
     agent = root / 'usr/local/libexec/erhai-osk'
-    link('erhai-osk', agent, 'AppKit')
-    sign(agent, 'com.apple.private.accessibility.visuals', '--binary-identifier', 'org.erhai.osk')
-    launch = root / 'Library/LaunchAgents/org.erhai.osk.plist'
-    launch.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source / launch.name, launch)
-    launch.chmod(0o644)
+    link('erhai-osk', agent)
+    sign(agent, ['com.apple.private.accessibility.visuals'], '--binary-identifier', 'org.erhai.osk')
+    agents = root / 'Library/LaunchAgents'
+    agents.mkdir(parents=True, exist_ok=True)
+    for launch in source.glob('*.plist'):
+        shutil.copyfile(launch, agents / launch.name)
+        (agents / launch.name).chmod(0o644)
 
     app = root / APP
     shutil.rmtree(app, ignore_errors=True)
-    link('TouchKeyboard', app / 'Contents/MacOS' / NAME, 'AppKit', 'InputMethodKit', 'QuartzCore')
+    link('TouchKeyboard', app / 'Contents/MacOS' / NAME, 'AppKit', 'InputMethodKit', 'QuartzCore', 'SkyLight')
     info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName=TITLE['en'], CFBundleExecutable=NAME, CFBundleIdentifier=IDENTIFIER,
                 CFBundleName=TITLE['en'], CFBundlePackageType='APPL', LSMinimumSystemVersion='14.0', LSUIElement=True,
                 InputMethodType='palette', ComponentInvisibleInSystemUI=True, InputMethodConnectionName=f'{IDENTIFIER}_Connection',
@@ -61,7 +62,7 @@ def build(work):
         strings = app / f'Contents/Resources/{language}.lproj/InfoPlist.strings'
         strings.parent.mkdir(parents=True)
         strings.write_bytes(plistlib.dumps({'CFBundleDisplayName': title, 'CFBundleName': title}))
-    sign(app, 'com.apple.developer.hid.virtual.device')
+    sign(app, ['com.apple.developer.hid.virtual.device', 'com.apple.private.SkyLight.accessibility.ui'])
 
 
 if __name__ == '__main__':

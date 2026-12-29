@@ -139,7 +139,7 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
 - (void)connect:(CBPeripheral *)p {
     if (peer && peer != p) [central cancelPeripheralConnection:peer];
     peer = p;
-    session.linked = false;
+    if (penUnlink(&session)) [self send:(PenFrames){0}];
     [central connectPeripheral:p options:nil];
     [self record:@"waiting for the pen to answer" error:nil];
 }
@@ -148,7 +148,7 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
     // Every peripheral of before is invalid once the radio went off.
     if (manager.state != CBManagerStatePoweredOn) {
         peer = nil;
-        session.linked = false;
+        if (penUnlink(&session)) [self send:(PenFrames){0}];
     }
     [self record:manager.state == CBManagerStatePoweredOn ? @"no pen yet" : @"Bluetooth is not available" error:nil];
     [self seek];

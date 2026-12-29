@@ -39,6 +39,7 @@ def render_boot_board_header(board_cfg):
         ("ERHAI_SDAM_PPID", sdam_ppid, "U"),
         ("ERHAI_SDAM_OFFSET", sdam_offset, "U"),
         ("ERHAI_SDAM_STAGE_OFFSET", sdam_stage_offset, "U"),
+        ("ERHAI_DISPLAY_SCALE", board_cfg["adt"]["chosen"]["u32"]["display-scale"], "U"),
         ("ERHAI_REBOOT_REASON_PPID", reason.get("reboot_reason_ppid", 0), "U"),
         ("ERHAI_REBOOT_REASON_OFFSET", reason.get("reboot_reason_offset", 0), "U"),
         ("ERHAI_REBOOT_REASON_SHIFT", reason.get("reboot_reason_shift", 0), "U"),

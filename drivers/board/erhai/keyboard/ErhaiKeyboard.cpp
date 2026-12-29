@@ -30,6 +30,7 @@ extern "C" void sm8750_cpu_input_boost(void);
 extern "C" void sm8750_cpu_key_boost(void);
 extern "C" void sm8750_gpu_input_boost(void);
 extern "C" void sm8750_gpu_key_boost(void);
+extern "C" void sm8750_display_input(void);   // the panel leaves the 30 Hz of a still picture (Sm8750Dpu)
 
 namespace {
 using erhaiwire::little16;
@@ -72,12 +73,13 @@ struct Session {
     uint64_t touchEpoch, lastTouchRx;
     erhaimt::FrameClock touchClock;
     unsigned featureGets, featureSets, featureFailures;
-    uint8_t lastKeys[9],lastMedia[5];
     Pending pending;
     bool synced,heartbeat,restarted,online,capsSeen,inUse;
     unsigned frames,syncs,heartbeats,keyPackets,touchPackets,reports,echoes,replies,attachments;
     unsigned rxBytes,failedReports,ledEchoes,ledFailures,powerCycles;
     unsigned touchOffline,touchRejected,touchDelivered,touchFailures;
+    unsigned touchPauses,touchPausesBusy,earlyKeys;
+    uint64_t waited;   // how long the worker last slept, in ms
     uint8_t rejectedTouch[255]; unsigned rejectedTouchLength;
     unsigned hostFrames,unmatchedHost,passthroughFrames,versionFrames,generalFrames,awakeFrames,otherFrames,txAttempts,txCompleted;
     ControlReceipt control[6];
@@ -96,7 +98,9 @@ struct Session {
     int touchpadState,touchpadAtSync;
     unsigned touchpadChanges,touchpadReports,heartbeatLength;
     bool touchpadOnSent;
+    erhaiwire::CoverBattery battery;
     erhaiwire::AttachState attach;
+    erhaiwire::KeyGate keyGate;
     erhaiwire::TouchpadPolicy touchpadPolicy;
 };
 Session session;
@@ -349,6 +353,7 @@ public:
     uint64_t generation = 0;
     IOLock *featureLock = nullptr;
     IOBufferMemoryDescriptor *input = nullptr;
+    erhaiwire::KeyDelivery delivered{};
     erhaimt::Trackpad pad{};
     bool closed = false;
     unsigned modeGeneration = 0, observedGeneration = 0;
@@ -466,6 +471,19 @@ void publishKeyboardInUse(bool inUse) {
     session.owner->setProperty("erhai-keyboard-in-use",inUse?kOSBooleanTrue:kOSBooleanFalse);
     session.owner->messageClients(kIOMessageServicePropertyChange,const_cast<char *>("erhai-keyboard-in-use"));
 }
+// Only the attached cover reports it here; over Bluetooth macOS reads the battery service itself.
+void publishBattery(erhaiwire::CoverBattery battery) {
+    if (!(battery != session.battery)) return;
+    session.battery=battery;
+    if (battery.percent < 0) {
+        session.owner->removeProperty("CoverBatteryPercent");
+        session.owner->removeProperty("CoverBatteryCharge");
+    } else {
+        session.owner->setProperty("CoverBatteryPercent",uint64_t(battery.percent),32);
+        session.owner->setProperty("CoverBatteryCharge",uint64_t(battery.charge),32);
+    }
+    session.owner->messageClients(kIOMessageServicePropertyChange,const_cast<char *>("CoverBatteryPercent"));
+}
 void publishCoverAttached(bool attached) {
     session.owner->setProperty("CoverConnected",attached?kOSBooleanTrue:kOSBooleanFalse);
     session.owner->setProperty("erhai-keyboard-attached",attached?kOSBooleanTrue:kOSBooleanFalse);
@@ -473,6 +491,7 @@ void publishCoverAttached(bool attached) {
     publishKeyboardInUse(attached);
 }
 void setCoverAttached(bool attached) {
+    if(!attached) publishBattery({});
     if(session.attach.setHardware(attached)) publishCoverAttached(session.attach.published);
 }
 void syncAttachSim() {
@@ -510,6 +529,8 @@ void counts() {
     count("CoverHeartbeatLength",session.heartbeatLength);
     count("TouchpadCrcErrors",session.parser.touchCrcErrors);count("TouchpadBadTrailers",session.parser.touchBadTail);
     count("TouchpadOfflineFrames",session.touchOffline);count("TouchpadRejectedFrames",session.touchRejected);
+    count("TouchpadPauses",session.touchPauses);count("TouchpadPausesWorkerBusy",session.touchPausesBusy);
+    count("KeyPacketsBeforeStart",session.earlyKeys);
     count("TouchpadDelivered",session.touchDelivered);count("TouchpadDeliveryFailures",session.touchFailures);
     count("TouchpadFeatureGets",__atomic_load_n(&session.featureGets,__ATOMIC_RELAXED));
     count("TouchpadFeatureSets",__atomic_load_n(&session.featureSets,__ATOMIC_RELAXED));
@@ -548,14 +569,17 @@ void counts() {
         session.owner->setProperty(key,line);
     }
 }
-void deliverKey(const uint8_t *data,unsigned length) {
-    if(!devices[0]) return;
+bool deliverKey(const uint8_t *data,unsigned length) {
+    if(!devices[0]) return false;
     sm8750_cpu_key_boost();
     sm8750_gpu_key_boost();
+    sm8750_display_input();
     auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
-    if(r && devices[0]->handleReport(r)==kIOReturnSuccess) ++session.reports;
+    bool sent=r && devices[0]->handleReport(r)==kIOReturnSuccess;
+    if(sent) ++session.reports;
     else ++session.failedReports;
     if(r)r->release();
+    return sent;
 }
 
 // The UART worker owns both snapshots and the preallocated input descriptor.
@@ -563,7 +587,7 @@ void deliverKey(const uint8_t *data,unsigned length) {
 bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &now) {
     auto *h = devices[1];
     if (!h) return false;
-    if (now.occupied()) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
+    if (now.occupied()) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); sm8750_display_input(); }
     erhaimt::InputReport r;
     r.encode(last, now, surface, session.touchClock.next(erhaiuart::milliseconds() - session.touchEpoch));
     h->input->setLength(r.length);
@@ -607,8 +631,7 @@ bool touchEnabled() {
 }
 void sendKeys() {
     uint8_t k[9],m[5];session.keys.reports(k,m);
-    if(memcmp(k,session.lastKeys,sizeof(k))){deliverKey(k,sizeof(k));memcpy(session.lastKeys,k,sizeof(k));}
-    if(memcmp(m,session.lastMedia,sizeof(m))){deliverKey(m,sizeof(m));memcpy(session.lastMedia,m,sizeof(m));}
+    if(auto *h=devices[0]) h->delivered.publish(k,m,deliverKey);
     if(gInjectLock){
         IOLockLock(gInjectLock);
         memcpy(gInjectKeys,k,sizeof(k));
@@ -794,6 +817,7 @@ void frame(const uint8_t *f) {
             ++session.generalFrames;
             const int v=erhaiwire::touchpadStatus(d,n);
             if(v>=0){++session.touchpadReports;session.touchpadPolicy.onUserToggle(v);touchpad(v);}
+            if(erhaiwire::CoverBattery b;erhaiwire::batteryStatus(d,n,b))publishBattery(b);
         }
         const bool lcdState=cmd==0x3b && n==4 && d[0]==2 && d[1]==2;
         if(lcdState && d[2]==0 && d[3]==1)++session.awakeFrames;
@@ -823,11 +847,11 @@ void frame(const uint8_t *f) {
             if (!session.online && !publishHids()) phase("HID publication failed");
         }
         if(d[0]==1 && session.heartbeat){
-            session.restarted=true;session.heartbeat=false;
+            session.restarted=true;session.heartbeat=false;session.keyGate.starting(session.lastRx);
             session.awaitHeartbeat=session.awaitChange=false;releaseInput();
         }
         if(d[0]==5){
-            session.heartbeat=true;++session.heartbeats;session.capsSeen=d[2]&1;
+            session.heartbeat=true;++session.heartbeats;session.capsSeen=d[2]&1;session.keyGate.ready();
             if(session.awaitHeartbeat || (session.awaitChange && session.capsSeen==session.sent.target)) {
                 const CapsReceipt r={session.sent.tx,session.sent.generation,session.heartbeats,session.capsSeen};
                 if(session.awaitHeartbeat){session.fresh=r;session.awaitHeartbeat=false;}
@@ -835,19 +859,25 @@ void frame(const uint8_t *f) {
                     session.changed=r;session.awaitChange=false;
                 }
             }
-            if (devices[1] && erhaimt::shouldReleaseOnHeartbeat(devices[1]->pad.delivered, session.touchRxErr,
-                                                                session.lastTouchRx, session.lastRx))
-                releaseInput();
+            if (devices[1] && devices[1]->pad.shouldReleaseOnHeartbeat(session.touchRxErr, session.lastTouchRx, session.lastRx))
+                releaseTouch();
         }
         return;
     }
     if(!session.online){if(cmd==3)++session.touchOffline;return;}
+    const bool early=!session.keyGate.open(session.lastRx);
+    if((cmd==1 || cmd==2) && n>=4) {
+        session.earlyKeys+=early;
+        if(session.traceTransfers && session.lastRx-session.powerOn<2000)
+            IOLog("ErhaiKeyboard: +%llums cmd %u %08x %s\n",(unsigned long long)(session.lastRx-session.powerOn),cmd,
+                  d[0]<<24|d[1]<<16|d[2]<<8|d[3],early?"ignored":"taken");
+    }
     if(cmd==1 && n>=8) {
-        if (!session.keys.applyKeyboard(d, session.hallClosed)) return;
+        if (!session.keys.applyKeyboard(d, session.hallClosed || early)) return;
         ++session.keyPackets;
         sendKeys();
     } else if(cmd==2 && n>=4) {
-        if (!session.keys.applyConsumer(d, session.hallClosed)) return;
+        if (!session.keys.applyConsumer(d, session.hallClosed || early)) return;
         ++session.keyPackets;
         sendKeys();
     } else if(cmd==3) {
@@ -855,6 +885,12 @@ void frame(const uint8_t *f) {
         auto publish = [](const erhaiwire::Contacts &next) {
             devices[1]->pad.publish(next, deliverTouch);
         };
+        // A pause within a touch is either quiet on the line or a worker that was away from it.
+        if (const uint64_t gap = session.lastRx - session.lastTouchRx; gap >= 40 && devices[1]->pad.occupied()) {
+            ++session.touchPauses;
+            session.touchPausesBusy += 2 * session.waited < gap;
+        }
+        session.touchClock.paced(session.lastRx - session.touchEpoch);
         if (devices[1]->pad.raw.update(d, n, publish)) {
             ++session.touchPackets;
             session.lastTouchRx = session.lastRx;
@@ -875,15 +911,17 @@ void drain() {
             const unsigned errBefore = session.parser.crcErrors + session.parser.badTail;
             if(session.parser.push(scratch[i]))frame(session.parser.frame);
             else if(session.parser.crcErrors + session.parser.badTail != errBefore &&
-                    devices[1] && devices[1]->pad.delivered.occupied())
+                    devices[1] && devices[1]->pad.occupied())
                 session.touchRxErr = true;
         }
     }
 }
 enum class Result { okay, tx, echo, reply, unavailable };
-Result transfer(uint8_t cmd,const uint8_t *data,unsigned n,bool reply,const CapsTransfer *caps=nullptr) {
-    if(session.restarted || !session.synced || !erhaicharger::stillReady(session.charger) ||
-       __atomic_load_n(&sleepWant,__ATOMIC_ACQUIRE))return Result::unavailable;
+// A system sleep cuts every transfer short but its own (atSleep).
+Result transfer(uint8_t cmd,const uint8_t *data,unsigned n,bool reply,const CapsTransfer *caps=nullptr,bool atSleep=false) {
+    auto interrupted=[&]{return !atSleep && __atomic_load_n(&sleepWant,__ATOMIC_ACQUIRE);};
+    if(session.restarted || !session.synced || !erhaicharger::stillReady(session.charger) || interrupted())
+        return Result::unavailable;
     if(caps){
         session.sent=*caps;
         session.awaitHeartbeat=session.awaitChange=false;
@@ -985,7 +1023,7 @@ Result transfer(uint8_t cmd,const uint8_t *data,unsigned n,bool reply,const Caps
     const uint64_t echoEnd=erhaiuart::milliseconds()+50;
     uint64_t replyEnd=0;
     for(;;){
-        if(__atomic_load_n(&sleepWant,__ATOMIC_ACQUIRE))return finish(Result::unavailable);
+        if(interrupted())return finish(Result::unavailable);
         unsigned seen=erhaiuart::generation();drain();
         const uint64_t now=erhaiuart::milliseconds();
         if(p.echo){
@@ -1013,15 +1051,26 @@ bool version(char (&text)[65]) {
     }
     text[chars]=0;return true;
 }
-bool awake(unsigned attempts=3) {
-    const uint8_t payload[]={2,1,0};
+// oneplus-pogo-keyboard.c pogo_kb_set_awake: one attempt to put the cover to sleep, up to three to wake it.
+bool setAwake(bool on,unsigned attempts) {
+    const uint8_t payload[]={2,1,uint8_t(on?0:1)};
     for(unsigned i=0;i<attempts;++i) {
-        Result r=transfer(0x3a,payload,sizeof(payload),true);
+        Result r=transfer(0x3a,payload,sizeof(payload),true,nullptr,!on);
         if(r==Result::reply && i+1<attempts)continue;
         const auto &p=session.pending;
-        return r==Result::okay && p.length>=4 && p.payload[2]==0 && p.payload[3]==1;
+        return r==Result::okay && p.length>=4 && p.payload[2]==payload[2] && p.payload[3]==1;
     }
     return false;
+}
+// Whether a key may end this system sleep: Sm8750Policy has the cover, the sleep state and the kernel's wake mask.
+bool keyMayWake() {
+    OSDictionary *match=IOService::serviceMatching("Sm8750Policy");
+    IOService *policy=match?IOService::copyMatchingService(match):nullptr;
+    OSSafeReleaseNULL(match);
+    bool allowed=false;
+    if(policy)policy->callPlatformFunction("sm8750-policy-keyboard-wake",false,&allowed,nullptr,nullptr,nullptr);
+    OSSafeReleaseNULL(policy);
+    return allowed;
 }
 // The cover reports a touchpad switch in its sync and heartbeat packets and
 // takes 0x3a/0x11 to set it (vendor pogo_keyboard_set_touch_status). macOS has
@@ -1058,7 +1107,7 @@ void clearControls(const char *state) {
 void queryControls(bool afterBusinessEcho=false) {
     char fw[65]={};
     bool identified=session.knownVersion || version(fw);
-    const bool awakeConfirmed=session.knownAwake || awake(afterBusinessEcho?1:3);
+    const bool awakeConfirmed=session.knownAwake || setAwake(true,afterBusinessEcho?1:3);
     // Preserve the initial handshake on a newly confirmed awake transition.
     if(!afterBusinessEcho && !identified && awakeConfirmed)identified=version(fw);
     if(session.restarted || !erhaicharger::stillReady(session.charger))return;
@@ -1114,7 +1163,7 @@ void worker(void *,wait_result_t) {
     erhaiwire::AttachSense sense;
     uint64_t seenLeds=0;
     bool lastSense=false,senseKnown=false,detectArmed=false,hallArmed=false;
-    bool powered=false,handshakeAttempted=false;
+    bool powered=false,asleep=false,handshakeAttempted=false;
     uint64_t poweredAt=0,lastStats=0,lastLed=0,rxBefore=0,nextSample=0;
     auto pollHall=[&](){
         int hall=erhaiuart::hallOpen();
@@ -1128,22 +1177,44 @@ void worker(void *,wait_result_t) {
             IOLog("ErhaiKeyboard: hall %s\n",hall?"open":"closed");
         }
     };
+    auto receiving=[&](){
+        session.parser.reset();session.restarted=false;
+        session.pending={};session.lastRx=poweredAt=erhaiuart::milliseconds();rxBefore=session.rxBytes;
+        session.powerOn=poweredAt;session.lastCommand=0;
+        session.lastTouchRx=0;session.touchRxErr=false;
+        handshakeAttempted=false;powered=true;
+    };
     phase("waiting for unpowered attach sense");
     for(;;) {
         unsigned seen=erhaiuart::generation();uint64_t now=erhaiuart::milliseconds();
         if(__atomic_load_n(&sleepWant,__ATOMIC_ACQUIRE)){
+            if(__atomic_load_n(&sleepDone,__ATOMIC_ACQUIRE)){   // the wake line is the kernel's until the wake
+                erhaiuart::wait(seen,sm8750irq::kLongestWaitMs);continue;
+            }
             serviceBle(false);
-            erhaiuart::disarmDetect();detectArmed=false;
+            detectArmed=false;
             erhaiuart::disarmHall();hallArmed=false;
             if(powered){
+                // The vendor's handle_host_lcd_off: a cover told that the screen is off keeps its supply and pulls the detect
+                // line at a key. One that does not confirm would go on with its heartbeats on that line: it is switched off.
+                asleep=keyMayWake() && setAwake(false,1);
                 releaseInput();
-                erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
+                if(!asleep){erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);}
                 if(!erhaiuart::stop())phase("DMA quiescence unconfirmed; reset at the next attach");
                 powered=false;senseKnown=false;
             }
+            erhaiuart::parkDetect(asleep);
             sense.reset(session.online);nextSample=0;
-            __atomic_store_n(&sleepDone,1u,__ATOMIC_RELEASE);
-            erhaiuart::wait(seen,sm8750irq::kLongestWaitMs);continue;
+            __atomic_store_n(&sleepDone,1u,__ATOMIC_RELEASE);continue;
+        }
+        if(asleep){
+            // oneplus-pogo-keyboard.c pogo_kb_resume: still connected, a new grace time; the handshake below wakes the cover.
+            asleep=false;
+            if(erhaiuart::start(session.owner))receiving();
+            else {
+                erhaiuart::stop();
+                erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
+            }
         }
         syncAttachSim();
         drainInject();
@@ -1219,12 +1290,10 @@ void worker(void *,wait_result_t) {
                     phase("UART setup failed; tried again when the cover is reattached or the hall sensor changes");
                     counts();continue;
                 }
-                session.parser.reset();session.synced=session.heartbeat=session.restarted=false;
-                session.pending={};session.lastRx=poweredAt=erhaiuart::milliseconds();rxBefore=session.rxBytes;
-                session.powerOn=poweredAt;session.lastCommand=0;
+                receiving();
+                session.synced=session.heartbeat=false;
                 session.touchpadState=session.touchpadAtSync=-1;
-                session.lastTouchRx=0;session.touchRxErr=false;
-                handshakeAttempted=false;powered=true;
+                session.keyGate.starting(poweredAt);
                 erhaiuart::power(true);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanTrue);phase("powered, receiving sync");
                 continue;
             }
@@ -1239,6 +1308,7 @@ void worker(void *,wait_result_t) {
         if(session.synced && !handshakeAttempted && session.charger.ready){
             handshakeAttempted=true;
             clearControls("querying cover");queryControls();
+            if(!session.restarted)session.keyGate.ready();
             lastLed=0;
             counts();now=erhaiuart::milliseconds();
         }
@@ -1276,6 +1346,7 @@ void worker(void *,wait_result_t) {
         due.add(erhaiwire::silentAt(poweredAt,session.lastRx));
         if(session.online && session.charger.ready && session.heartbeat && session.capsSeen!=bool(capsRequest()&1))due.add(lastLed+1000);
         erhaiuart::wait(seen,due.waitMs(now));
+        session.waited=erhaiuart::milliseconds()-now;
     }
 }
 }
@@ -1310,6 +1381,9 @@ public:
         if(state==0){
             if(!powerSeenOn)return kIOPMAckImplied;
             __atomic_store_n(&sleepDone,0u,__ATOMIC_RELEASE);
+            // Until the worker has told the cover to sleep, its heartbeats must not wake: a worker busy publishing the HID devices,
+            // say, may not get there within the wait below.
+            erhaiuart::parkDetect(false);
             __atomic_store_n(&sleepWant,1u,__ATOMIC_RELEASE);
             erhaiuart::notify();
             bool ack=false;

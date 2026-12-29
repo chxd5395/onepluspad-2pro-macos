@@ -1,0 +1,360 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:24:01 +0800
+Subject: [PATCH] arm64: say who reset the tablet, from the PMIC's own log
+
+The cause byte tells the resets this kernel made. For every other one it
+read "no recorded cause", which put a watchdog, a drop of the supply
+voltage, a shorted rail and a key held down into one sentence, although
+the PMIC logs each of its resets and faults.
+
+machdep.sm8750_last_reset and the boot log now add the PMIC's last three
+resets, newest first, each as who made it with the records that say so.
+The ring is read once at boot through the SPMI observer, whichever side
+owns its channel.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 8514829..d88021b 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -202,7 +202,7 @@ static int
+ sysctl_erhai_last_reset SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2, oidp)
+-	char buf[192];
++	char buf[512];
+ 	size_t n = erhai_reset_cause_format(buf, sizeof(buf));
+ 	return SYSCTL_OUT(req, buf, n + 1);
+ }
+diff --git a/osfmk/arm64/erhai_pmic_log.h b/osfmk/arm64/erhai_pmic_log.h
+new file mode 100644
+index 0000000..194b842
+--- /dev/null
++++ b/osfmk/arm64/erhai_pmic_log.h
+@@ -0,0 +1,158 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * What the PMIC's sequencer logged about the tablet's resets: a ring of 4-byte records (state, event, data high, data low) over
++ * bytes 0x4b..0xbf of PMK8550's SDAM5 and SDAM6, with its push position in SDAM5 0x45..0x47. Every start ends with a "power-on
++ * complete" record, so the records between two of those belong to one reset. Layout and codes: the OnePlus kernel's
++ * drivers/soc/qcom/pmic-pon-log.c. Plain inline C, so host tests compile the same bytes.
++ */
++#ifndef ERHAI_PMIC_LOG_H
++#define ERHAI_PMIC_LOG_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define ERHAI_PMIC_LOG_BLOCKS   2u
++#define ERHAI_PMIC_LOG_FIRST    0x45u   /* the first register read of each block */
++#define ERHAI_PMIC_LOG_BYTES    123u    /* 0x45..0xbf */
++#define ERHAI_PMIC_LOG_HEAD     6u      /* 0x45..0x4a, before the ring's bytes */
++#define ERHAI_PMIC_LOG_RING     (ERHAI_PMIC_LOG_BYTES - ERHAI_PMIC_LOG_HEAD)
++#define ERHAI_PMIC_LOG_RESETS   3u      /* listed; the ring holds about five */
++
++struct erhai_pmic_log {
++	uint8_t bytes[ERHAI_PMIC_LOG_BLOCKS][ERHAI_PMIC_LOG_BYTES];
++};
++
++struct erhai_pmic_record {
++	uint8_t event;
++	uint16_t data;
++};
++
++#define ERHAI_PMIC_PON_TRIGGER          0x01u
++#define ERHAI_PMIC_RESET_TRIGGER        0x06u
++#define ERHAI_PMIC_RESET_TYPE           0x07u
++#define ERHAI_PMIC_FAULT                0x09u   /* the main PMIC's fault reasons 1 (low byte) and 2 */
++#define ERHAI_PMIC_FAULT3               0x0au
++#define ERHAI_PMIC_FUNDAMENTAL          0x0cu   /* the stage 3 reset's reason */
++#define ERHAI_PMIC_ON                   0x0eu
++#define ERHAI_PMIC_FAULT_SID1           0x10u   /* 0x10..0x1c: PMIC 1..13's fault reasons 1 and 2 */
++#define ERHAI_PMIC_FAULT_SID13          0x1cu
++
++/* The ring's size and push position; false when the header is not a valid one. */
++static inline bool
++erhai_pmic_log_ring(const struct erhai_pmic_log *log, unsigned *size, unsigned *end)
++{
++	const unsigned blocks = log->bytes[0][0] + 1u, push = log->bytes[0][1], block = log->bytes[0][2];
++	const unsigned first = ERHAI_PMIC_LOG_FIRST + ERHAI_PMIC_LOG_HEAD;
++	if (blocks > ERHAI_PMIC_LOG_BLOCKS || block >= blocks || push < first || push >= first + ERHAI_PMIC_LOG_RING) {
++		return false;
++	}
++	*size = blocks * ERHAI_PMIC_LOG_RING;
++	*end = block * ERHAI_PMIC_LOG_RING + push - first;
++	return true;
++}
++
++/* The record AGE places before the newest; false past the oldest. */
++static inline bool
++erhai_pmic_log_record(const struct erhai_pmic_log *log, unsigned size, unsigned end, unsigned age, struct erhai_pmic_record *r)
++{
++	uint8_t b[4];
++	if ((age + 1) * 4 > size) {
++		return false;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		const unsigned at = (end + size - (age + 1) * 4 + i) % size;
++		b[i] = log->bytes[at / ERHAI_PMIC_LOG_RING][ERHAI_PMIC_LOG_HEAD + at % ERHAI_PMIC_LOG_RING];
++	}
++	r->event = b[1];
++	r->data = (uint16_t)(b[2] << 8 | b[3]);
++	return (b[0] | b[1] | b[2] | b[3]) != 0;
++}
++
++/* Who reset the tablet, the strongest record of a reset first. */
++enum {
++	ERHAI_PMIC_BY_VOLTAGE,
++	ERHAI_PMIC_BY_HEAT,
++	ERHAI_PMIC_BY_FAULT,
++	ERHAI_PMIC_BY_KEYS,
++	ERHAI_PMIC_BY_SOFTWARE,
++	ERHAI_PMIC_BY_NOBODY,
++};
++
++static inline unsigned
++erhai_pmic_record_by(struct erhai_pmic_record r)
++{
++	if (r.event == ERHAI_PMIC_FAULT || (r.event >= ERHAI_PMIC_FAULT_SID1 && r.event <= ERHAI_PMIC_FAULT_SID13)) {
++		/* FAULT_N (bit 11) and RESTART_PON (bit 14) are set by ordinary sequences too, as the vendor driver skips them. */
++		return r.data & 0x0040u ? ERHAI_PMIC_BY_VOLTAGE : r.data & 0x8000u ? ERHAI_PMIC_BY_HEAT :
++		       r.data & (uint16_t)~0x4800u ? ERHAI_PMIC_BY_FAULT : ERHAI_PMIC_BY_NOBODY;
++	}
++	switch (r.event) {
++	case ERHAI_PMIC_FAULT3:
++		return r.data ? ERHAI_PMIC_BY_FAULT : ERHAI_PMIC_BY_NOBODY;
++	case ERHAI_PMIC_FUNDAMENTAL:
++		return r.data & 0xc000u ? ERHAI_PMIC_BY_VOLTAGE : r.data & 0x0060u ? ERHAI_PMIC_BY_FAULT :
++		       r.data & 0x0080u ? ERHAI_PMIC_BY_KEYS : ERHAI_PMIC_BY_NOBODY;
++	case ERHAI_PMIC_PON_TRIGGER:
++		return r.data == 0x0640u ? ERHAI_PMIC_BY_VOLTAGE : ERHAI_PMIC_BY_NOBODY;   /* SMPL: a short loss of power */
++	case ERHAI_PMIC_RESET_TRIGGER:
++		switch (r.data) {
++		case 0x0080u: case 0x0081u: case 0x0082u: case 0x0086u: case 0x0087u:
++			return ERHAI_PMIC_BY_KEYS;
++		case 0x0083u: case 0x0084u: case 0x0085u:
++			return ERHAI_PMIC_BY_SOFTWARE;
++		case 0x21e3u: case 0x31f5u:   /* the battery current limiter's alarm */
++			return ERHAI_PMIC_BY_VOLTAGE;
++		default:
++			return ERHAI_PMIC_BY_FAULT;   /* a PMIC's over-current (0x?1d0) among them */
++		}
++	default:
++		return ERHAI_PMIC_BY_NOBODY;
++	}
++}
++
++/*
++ * The last resets, newest first, each as who made it and the records that say so ("06:0084 07:0007"). Another system started since
++ * macOS last ran adds its own, so the reset that ended macOS can be the second or the third.
++ */
++static inline size_t
++erhai_pmic_log_format(const struct erhai_pmic_log *log, char *buf, size_t len)
++{
++	static const char *const who[] = {"a drop of the supply voltage", "overheating", "a PMIC fault", "the keys held down",
++		                          "software or a watchdog", "no reset logged"};
++	unsigned size, end, on = 0, listed = 0;
++	struct erhai_pmic_record r;
++	size_t n = 0;
++	if (!erhai_pmic_log_ring(log, &size, &end)) {
++		return (size_t)scnprintf(buf, len, "the PMIC's log does not read");
++	}
++	n += (size_t)scnprintf(buf, len, "the PMIC's resets, newest first:");
++	while (erhai_pmic_log_record(log, size, end, on, &r) && r.event != ERHAI_PMIC_ON) {
++		on++;
++	}
++	while (listed < ERHAI_PMIC_LOG_RESETS) {
++		unsigned by = ERHAI_PMIC_BY_NOBODY, before = on + 1;
++		while (erhai_pmic_log_record(log, size, end, before, &r) && r.event != ERHAI_PMIC_ON) {
++			const unsigned one = erhai_pmic_record_by(r);
++			by = one < by ? one : by;
++			before++;
++		}
++		if (!erhai_pmic_log_record(log, size, end, before, &r)) {
++			break;   /* the ring begins inside this one */
++		}
++		n += (size_t)scnprintf(buf + n, len - n, "%s %s", listed++ ? ";" : "", who[by]);
++		for (unsigned age = before - 1, shown = 0; age > on; age--) {
++			(void)erhai_pmic_log_record(log, size, end, age, &r);
++			if (r.event == ERHAI_PMIC_RESET_TYPE || erhai_pmic_record_by(r) != ERHAI_PMIC_BY_NOBODY) {
++				n += (size_t)scnprintf(buf + n, len - n, "%s%02x:%04x", shown++ ? " " : " (", r.event, r.data);
++			}
++			if (age == on + 1 && shown) {
++				n += (size_t)scnprintf(buf + n, len - n, ")");
++			}
++		}
++		on = before;
++	}
++	return listed ? n : n + (size_t)scnprintf(buf + n, len - n, " none");
++}
++
++#endif /* ERHAI_PMIC_LOG_H */
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index a96d4ec..00359f8 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -977,6 +977,7 @@ ml_read_psci_conduit(void)
+ #include "erhai_halt_policy.h"
+ #include "sm8750_orderly_policy.h"
+ #include "erhai_reset_cause.h"
++#include "erhai_pmic_log.h"
+ #include "erhai_panic_record.h"
+ #define GH_WDT_CONTROL  0x86000005ULL
+ #define GH_WDT_STATUS   0x86000006ULL
+@@ -1112,6 +1113,7 @@ erhai_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ #define SPMI_CHNL       0x0C500000ULL
+ #define SDAM_PPID       0x071u
+ #define SDAM_REASON     0x48u
++#define PMIC_LOG_PPID   0x074u  /* pmk8550 SDAM5, SDAM6 next (OnePlus's sun-pmic-overlay.dtsi, pmic-pon-log) */
+ 
+ /*
+  * One command at a time on the SPMI bus: the arbiter drops a second one (status 0x9). This is the lock of the kexts that drive the bus
+@@ -1193,24 +1195,10 @@ sm8750_spmi_wait(volatile uint32_t *status)
+ 	return false;
+ }
+ 
++/* PPID's channel. A write needs one this side owns (owner 0); a read goes through the observer, which serves any. */
+ static int
+-sm8750_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t **chnl_out, uint32_t *apid_out)
++sm8750_spmi_channel(uint16_t ppid, bool read_only, uint32_t *apid_out)
+ {
+-	if (ppid == 0) {
+-		return -3;
+-	}
+-	boolean_t were = sm8750_spmi_take();
+-	if (sm8750_sdam_cached_ppid == ppid && sm8750_sdam_cached_obsv != NULL && sm8750_sdam_cached_chnl != NULL) {
+-		*obsv_out = sm8750_sdam_cached_obsv;
+-		*chnl_out = sm8750_sdam_cached_chnl;
+-		if (apid_out != NULL) {
+-			*apid_out = sm8750_sdam_cached_apid;
+-		}
+-		sm8750_spmi_give(were);
+-		return 0;
+-	}
+-	sm8750_spmi_give(were);
+-
+ 	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+ 	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
+ 	if (core == NULL || cnfg == NULL) {
+@@ -1223,18 +1211,54 @@ sm8750_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t *
+ 	uint32_t apid = count;
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		uint32_t map = core[(0x2000 >> 2) + i];
+-		if (map != 0 && ((map >> 8) & 0xfff) == ppid && (cnfg[i] & 7) == 0) {
++		if (map == 0 || ((map >> 8) & 0xfff) != ppid) {
++			continue;
++		}
++		if ((cnfg[i] & 7) == 0) {
+ 			apid = i;
+ 			break;
+ 		}
++		if (read_only && apid == count) {
++			apid = i;
++		}
+ 	}
+-	if (apid == count) {
++	*apid_out = apid;
++	return apid == count ? -3 : 0;
++}
++
++static volatile uint32_t *
++sm8750_spmi_observer(uint32_t apid)
++{
++	const vm_offset_t page = ml_io_map((SPMI_OBSV + 0x20ULL * apid) & ~0xfffULL, 0x1000);
++	return page == 0 ? NULL : (volatile uint32_t *)(page + ((0x20ULL * apid) & 0xfff));
++}
++
++static int
++sm8750_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t **chnl_out, uint32_t *apid_out)
++{
++	if (ppid == 0) {
+ 		return -3;
+ 	}
+-	vm_offset_t obsv_page = ml_io_map((SPMI_OBSV + 0x20ULL * apid) & ~0xfffULL, 0x1000);
+-	volatile uint32_t *obsv = (volatile uint32_t *)(obsv_page + ((0x20ULL * apid) & 0xfff));
++	boolean_t were = sm8750_spmi_take();
++	if (sm8750_sdam_cached_ppid == ppid && sm8750_sdam_cached_obsv != NULL && sm8750_sdam_cached_chnl != NULL) {
++		*obsv_out = sm8750_sdam_cached_obsv;
++		*chnl_out = sm8750_sdam_cached_chnl;
++		if (apid_out != NULL) {
++			*apid_out = sm8750_sdam_cached_apid;
++		}
++		sm8750_spmi_give(were);
++		return 0;
++	}
++	sm8750_spmi_give(were);
++
++	uint32_t apid = 0;
++	const int err = sm8750_spmi_channel(ppid, false, &apid);
++	if (err != 0) {
++		return err;
++	}
++	volatile uint32_t *obsv = sm8750_spmi_observer(apid);
+ 	volatile uint32_t *chnl = (volatile uint32_t *)ml_io_map(SPMI_CHNL + 0x1000ULL * apid, 0x1000);
+-	if (obsv_page == 0 || chnl == NULL) {
++	if (obsv == NULL || chnl == NULL) {
+ 		return -4;
+ 	}
+ 
+@@ -1415,6 +1439,33 @@ static uint8_t erhai_reset_cause_reg;           /* 0: off */
+ static uint8_t erhai_reset_cause_now;           /* the cause as this boot last wrote it */
+ static uint8_t erhai_reset_cause_last;          /* the previous session's byte, read at boot */
+ static bool erhai_reset_cause_orderly;          /* an orderly restart or power-off has begun */
++static struct erhai_pmic_log erhai_pmic_log;    /* the PMIC's own record of the resets, read at boot; all 0 when it did not read */
++
++static void
++erhai_pmic_log_read(void)
++{
++	static struct erhai_pmic_log log;
++	for (uint16_t block = 0; block < ERHAI_PMIC_LOG_BLOCKS; block++) {
++		uint32_t apid = 0;
++		volatile uint32_t *obsv = sm8750_spmi_channel((uint16_t)(PMIC_LOG_PPID + block), true, &apid) == 0 ? sm8750_spmi_observer(apid) : NULL;
++		if (obsv == NULL) {
++			return;
++		}
++		for (uint32_t at = 0; at < ERHAI_PMIC_LOG_BYTES; at += 8) {   /* a command reads up to 8 bytes */
++			const uint32_t n = MIN(8, ERHAI_PMIC_LOG_BYTES - at);
++			const boolean_t were = sm8750_spmi_take();
++			obsv[0] = (1u << 27) | ((ERHAI_PMIC_LOG_FIRST + at) << 4) | (n - 1);
++			const bool ok = sm8750_spmi_wait(&obsv[2]);
++			const uint32_t data[2] = {obsv[6], obsv[7]};
++			sm8750_spmi_give(were);
++			if (!ok) {
++				return;
++			}
++			memcpy(&log.bytes[block][at], data, n);
++		}
++	}
++	erhai_pmic_log = log;
++}
+ 
+ void
+ erhai_reset_cause_set(uint8_t cause)
+@@ -1439,7 +1490,12 @@ erhai_reset_cause_format(char *buf, size_t len)
+ 	int n = erhai_reset_cause_reg == 0 ? snprintf(buf, len, "off (erhai-reset-cause-sdam)") :
+ 	    snprintf(buf, len, "%s%s (SDAM2 %#x bits 4..7 were 0x%02x; now 0x%02x)", erhai_reset_cause_text(last),
+ 	    erhai_reset_cause_during(last), erhai_reset_cause_reg, last, os_atomic_load(&erhai_reset_cause_now, relaxed));
+-	return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
++	const size_t used = n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
++	if (erhai_reset_cause_reg == 0) {
++		return used;
++	}
++	const size_t gap = (size_t)scnprintf(buf + used, len - used, "; ");
++	return used + gap + erhai_pmic_log_format(&erhai_pmic_log, buf + used + gap, len - used - gap);
+ }
+ 
+ static void
+@@ -1466,6 +1522,10 @@ erhai_reset_cause_init(void)
+ 	last &= ERHAI_RESET_MASK;
+ 	printf("erhai-reset-cause: the last session ended with %s%s (SDAM2 %#x bits 4..7 = 0x%02x)%s\n", erhai_reset_cause_text(last),
+ 	    erhai_reset_cause_during(last), reg, last, err == 0 ? "" : ": the cause did not clear");
++	erhai_pmic_log_read();
++	char line[240];
++	erhai_pmic_log_format(&erhai_pmic_log, line, sizeof(line));
++	printf("erhai-reset-cause: %s\n", line);
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, erhai_reset_cause_init);
+ 

@@ -87,7 +87,7 @@ struct EdidTile {
 
 struct EdidInfo {
   // Four base DTDs, up to six per extension, and one entry per supported VIC.
-  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
+  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 10;
   char manufacturer[4]{};
   uint16_t productCode = 0;
   uint32_t serial = 0;
@@ -97,7 +97,7 @@ struct EdidInfo {
   uint16_t widthMm = 0, heightMm = 0;  // both zero when the base block gives only an aspect ratio or no size
   uint8_t extensionCount = 0;
   size_t modeCount = 0;
-  EdidMode modes[kMaxModes]{};  // modes[0] is the first base detailed timing
+  EdidMode modes[kMaxModes]{};  // the base block's detailed timings first
   uint32_t vicBits[8]{};        // includes advertised SVDs outside the model's timing table
   uint64_t nativeVicBits = 0;   // only VICs 1–64 can carry the SVD native flag
   uint8_t hdmiVicBits = 0;     // HDMI VICs 1–4 from the HDMI VSDB
@@ -112,9 +112,7 @@ struct EdidInfo {
   constexpr bool operator==(const EdidInfo &) const = default;
 };
 
-enum class EdidStatus : uint8_t {
-  Ok, InvalidSize, BadHeader, BadChecksum, UnsupportedVersion, BadManufacturer, BadTiming, BadExtension,
-};
+enum class EdidStatus : uint8_t { Ok, InvalidSize, BadHeader, BadChecksum, UnsupportedVersion };
 
 namespace edid_detail {
 
@@ -151,7 +149,7 @@ inline bool isDisplayDescriptor(const uint8_t *descriptor)
          (!descriptor[4] || tag == 0xfd);  // EDID 1.4 range limits may use byte 4.
 }
 
-inline EdidStatus appendDtd(EdidInfo &info, const uint8_t *dtd)
+inline void appendDtd(EdidInfo &info, const uint8_t *dtd)
 {
   const bool separateSync = (dtd[17] & 0x18) == 0x18;
   const DpTiming timing{
@@ -162,9 +160,7 @@ inline EdidStatus appendDtd(EdidInfo &info, const uint8_t *dtd)
     uint16_t((dtd[10] >> 4) | ((dtd[11] & 0x0c) << 2)), uint16_t((dtd[10] & 0x0f) | ((dtd[11] & 3) << 4)),
     separateSync && (dtd[17] & 2), separateSync && (dtd[17] & 4), separateSync, bool(dtd[17] & 0x80),
   };
-  if (!validDpTiming(timing) || info.modeCount == EdidInfo::kMaxModes) return EdidStatus::BadTiming;
-  info.modes[info.modeCount++] = {timing, 0};
-  return EdidStatus::Ok;
+  if (validDpTiming(timing) && info.modeCount < EdidInfo::kMaxModes) info.modes[info.modeCount++] = {timing, 0};
 }
 
 // CTA-861 1080p60, UHD and the CTA equivalents of the four HDMI VICs.
@@ -177,96 +173,65 @@ constexpr DpTiming vicTiming(uint8_t vic)
     case 95: case 105: return {297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
     case 97: case 107: return {594000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
     case 98: return {297000, 4096, 1404, 1020, 88, 2160, 90, 8, 10, true, true};
+    case 118: case 120: return {1188000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
     default: return {};
   }
 }
 
-inline EdidStatus appendSvd(EdidInfo &info, uint8_t svd)
+inline void appendSvd(EdidInfo &info, uint8_t svd)
 {
   const bool native = svd >= 129 && svd <= 192;
   const uint8_t vic = native ? uint8_t(svd & 0x7f) : svd;
-  if (vic == 0 || vic == 128 || vic >= 254) return EdidStatus::Ok;   // reserved
+  if (vic == 0 || vic == 128 || vic >= 254) return;   // reserved
   if (native) info.nativeVicBits |= uint64_t{1} << (vic - 1);
-  if (info.hasVic(vic)) return EdidStatus::Ok;
+  if (info.hasVic(vic)) return;
   info.vicBits[vic / 32] |= uint32_t{1} << (vic % 32);
   const DpTiming timing = vicTiming(vic);
-  if (timing.pixelKhz) {
-    if (info.modeCount == EdidInfo::kMaxModes) return EdidStatus::BadExtension;
-    info.modes[info.modeCount++] = {timing, vic};
-  }
-  return EdidStatus::Ok;
+  if (timing.pixelKhz && info.modeCount < EdidInfo::kMaxModes) info.modes[info.modeCount++] = {timing, vic};
 }
 
-inline EdidStatus parseHdmiVsdb(EdidInfo &info, const uint8_t *payload, size_t length)
+inline void parseHdmiVsdb(EdidInfo &info, const uint8_t *payload, size_t length)
 {
-  if (length < 3) return EdidStatus::BadExtension;
-  if (payload[0] != 0x03 || payload[1] != 0x0c || payload[2] != 0x00) return EdidStatus::Ok;
-  if (length < 5) return EdidStatus::BadExtension;  // OUI and physical address
-  if (length < 8) return EdidStatus::Ok;
-
+  if (length < 8 || payload[0] != 0x03 || payload[1] != 0x0c || payload[2] != 0x00) return;
   const uint8_t flags = payload[7];
-  if ((flags & 0xc0) == 0x40) return EdidStatus::BadExtension;
   const size_t video = 8 + ((flags & 0x80) ? 2 : 0) + ((flags & 0x40) ? 2 : 0);
-  if (video > length) return EdidStatus::BadExtension;
-  if (!(flags & 0x20)) return EdidStatus::Ok;
-  if (length - video < 2) return EdidStatus::BadExtension;
+  if (!(flags & 0x20) || (flags & 0xc0) == 0x40 || video + 2 > length) return;
   const unsigned vicLength = payload[video + 1] >> 5, stereoLength = payload[video + 1] & 31;
-  if (vicLength + stereoLength > length - video - 2) return EdidStatus::BadExtension;
+  if (vicLength + stereoLength > length - video - 2) return;
   constexpr uint8_t ctaVics[] = {95, 94, 93, 98};
   for (unsigned i = 0; i < vicLength; ++i) {
     const unsigned vic = payload[video + 2 + i];
-    if (vic < 1 || vic > sizeof ctaVics) return EdidStatus::BadExtension;
+    if (vic < 1 || vic > sizeof ctaVics) continue;
     info.hdmiVicBits |= uint8_t(1u << (vic - 1));
-    const EdidStatus status = appendSvd(info, ctaVics[vic - 1]);
-    if (status != EdidStatus::Ok) return status;
+    appendSvd(info, ctaVics[vic - 1]);
   }
-  return EdidStatus::Ok;
 }
 
-inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
+inline void parseCta(EdidInfo &info, const uint8_t *block)
 {
   constexpr size_t end = kEdidBlockBytes - 1;  // checksum byte, excluded
-  const unsigned revision = block[1];
   const size_t start = block[2];
-  if (!revision || revision > 3 || (revision == 1 && block[3])) return EdidStatus::BadExtension;
   info.audio |= block[3] & 0x40;   // basic audio
-  if (!start) return allZero(block + 4, end - 4) ? EdidStatus::Ok : EdidStatus::BadExtension;
-  if (start < 4 || start > end) return EdidStatus::BadExtension;
+  if (start < 4 || start > end) return;   // 0: no timings and no data blocks
 
-  size_t offset = start;
-  while (end - offset >= kDescriptorBytes && !allZero(block + offset, kDescriptorBytes)) {
-    const uint8_t *descriptor = block + offset;
-    if (!isDisplayDescriptor(descriptor)) {
-      const EdidStatus status = appendDtd(info, descriptor);
-      if (status != EdidStatus::Ok) return status;
-    }
-    offset += kDescriptorBytes;
-  }
+  for (size_t offset = start; end - offset >= kDescriptorBytes && !allZero(block + offset, kDescriptorBytes); offset += kDescriptorBytes)
+    if (!isDisplayDescriptor(block + offset)) appendDtd(info, block + offset);
 
   // Revisions 1 and 2 reserve the area before the DTDs. Revision 3 frames it as data blocks.
-  if (revision < 3) return allZero(block + 4, start - 4) ? EdidStatus::Ok : EdidStatus::BadExtension;
-  for (offset = 4; offset < start;) {
+  for (size_t offset = 4; block[1] >= 3 && offset < start;) {
     const uint8_t header = block[offset++];
-    if (!header) return allZero(block + offset, start - offset) ? EdidStatus::Ok : EdidStatus::BadExtension;
     const size_t length = header & 31;
     const unsigned tag = header >> 5;
-    if (!length || length > start - offset || !tag) return EdidStatus::BadExtension;
+    if (length > start - offset) return;
     if (tag == 1) info.audio = true;   // drm_edid.c _drm_detect_monitor_audio: whatever its descriptors say
-    if (tag == 2) {
-      for (size_t i = 0; i < length; ++i) {
-        const EdidStatus status = appendSvd(info, block[offset + i]);
-        if (status != EdidStatus::Ok) return status;
-      }
-    } else if (tag == 3) {
-      const EdidStatus status = parseHdmiVsdb(info, block + offset, length);
-      if (status != EdidStatus::Ok) return status;
-    }
+    if (tag == 2)
+      for (size_t i = 0; i < length; ++i) appendSvd(info, block[offset + i]);
+    if (tag == 3) parseHdmiVsdb(info, block + offset, length);
     offset += length;
   }
-  return EdidStatus::Ok;
 }
 
-inline EdidStatus appendDisplayIdTiming(EdidInfo &info, const uint8_t *dtd, bool type7, unsigned revision)
+inline void appendDisplayIdTiming(EdidInfo &info, const uint8_t *dtd, bool type7, unsigned revision)
 {
   const uint32_t clock = 1u + (uint32_t(dtd[0]) | (uint32_t(dtd[1]) << 8) | (uint32_t(dtd[2]) << 16));
   // Width and total validation below also rejects zero from a 65536 encoded field.
@@ -278,65 +243,58 @@ inline EdidStatus appendDisplayIdTiming(EdidInfo &info, const uint8_t *dtd, bool
     uint16_t((le16(dtd + 16) & 0x7fff) + 1), uint16_t(le16(dtd + 18) + 1),
     bool(dtd[9] & 0x80), bool(dtd[17] & 0x80), true, bool(dtd[3] & 0x10),
   };
-  if (!validDpTiming(timing) || info.modeCount == EdidInfo::kMaxModes) return EdidStatus::BadTiming;
+  if (!validDpTiming(timing) || info.modeCount == EdidInfo::kMaxModes) return;
   // DisplayID Type VII revision 2 repurposes the preferred bit for YCbCr 4:2:0.
   const bool flag = dtd[3] & 0x80;
   const bool y420 = type7 && revision >= 2 && flag;
   info.modes[info.modeCount++] = {timing, 0, !y420, flag && !y420};
-  return EdidStatus::Ok;
 }
 
-inline EdidStatus parseDisplayIdTile(EdidTile &tile, const uint8_t *payload, size_t length)
+inline void parseDisplayIdTile(EdidTile &tile, const uint8_t *payload, size_t length)
 {
-  if (length != 22 || tile.columns) return EdidStatus::BadExtension;
+  if (length != 22 || tile.columns) return;
   const uint8_t high = payload[3];
-  tile.columns = uint8_t(1 + ((payload[1] >> 4) | ((high & 0xc0) >> 2)));
-  tile.rows = uint8_t(1 + ((payload[1] & 15) | (high & 0x30)));
-  tile.column = uint8_t((payload[2] >> 4) | ((high & 0x0c) << 2));
-  tile.row = uint8_t((payload[2] & 15) | ((high & 3) << 4));
-  if (tile.column >= tile.columns || tile.row >= tile.rows) return EdidStatus::BadExtension;
-  tile.width = uint32_t(le16(payload + 4)) + 1;
-  tile.height = uint32_t(le16(payload + 6)) + 1;
-  tile.singleEnclosure = payload[0] & 0x80;
-  for (size_t i = 0; i < sizeof tile.topologyId; ++i) tile.topologyId[i] = payload[13 + i];
-  return EdidStatus::Ok;
+  EdidTile read;
+  read.columns = uint8_t(1 + ((payload[1] >> 4) | ((high & 0xc0) >> 2)));
+  read.rows = uint8_t(1 + ((payload[1] & 15) | (high & 0x30)));
+  read.column = uint8_t((payload[2] >> 4) | ((high & 0x0c) << 2));
+  read.row = uint8_t((payload[2] & 15) | ((high & 3) << 4));
+  read.width = uint32_t(le16(payload + 4)) + 1;
+  read.height = uint32_t(le16(payload + 6)) + 1;
+  read.singleEnclosure = payload[0] & 0x80;
+  for (size_t i = 0; i < sizeof read.topologyId; ++i) read.topologyId[i] = payload[13 + i];
+  if (read.column < read.columns && read.row < read.rows) tile = read;
 }
 
-inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block)
+// Neither the product type nor the count of sections is looked at: displays get both wrong, and no timing depends on them.
+inline void parseDisplayId(EdidInfo &info, const uint8_t *block)
 {
   const size_t end = 5 + size_t(block[2]); // DisplayID checksum follows the payload
-  if (end >= kEdidBlockBytes - 1) return EdidStatus::BadExtension;
+  if (end >= kEdidBlockBytes - 1) return;
   unsigned checksum = 0;
   for (size_t i = 1; i <= end; ++i) checksum += block[i];
-  if (checksum & 0xff) return EdidStatus::BadChecksum;
-  if (!allZero(block + end + 1, kEdidBlockBytes - 2 - end)) return EdidStatus::BadExtension;
+  if (checksum & 0xff) return;
 
   const unsigned version = block[1] >> 4;
-  for (size_t offset = 5; offset < end;) {
-    if (end - offset < 3) return EdidStatus::BadExtension;
+  for (size_t offset = 5; end - offset >= 3;) {   // the rest may be zeros, read as empty blocks
     const unsigned tag = block[offset], revision = block[offset + 1], length = block[offset + 2];
     offset += 3;
-    if (length > end - offset) return EdidStatus::BadExtension;
+    if (length > end - offset) return;
     if ((version == 1 && tag == 0x03) || (version == 2 && tag == 0x22)) {
       const bool type7 = version == 2;
       const size_t stride = 20 + (type7 ? ((revision >> 4) & 7) : 0);
-      if (!length || length % stride) return EdidStatus::BadExtension;
-      for (size_t i = 0; i < length; i += stride) {
-        const EdidStatus status = appendDisplayIdTiming(info, block + offset + i, type7, revision & 7);
-        if (status != EdidStatus::Ok) return status;
-      }
+      for (size_t i = 0; i + stride <= length; i += stride) appendDisplayIdTiming(info, block + offset + i, type7, revision & 7);
     } else if ((version == 1 && tag == 0x12) || (version == 2 && tag == 0x28)) {
-      const EdidStatus status = parseDisplayIdTile(info.tile, block + offset, length);
-      if (status != EdidStatus::Ok) return status;
+      parseDisplayIdTile(info.tile, block + offset, length);
     }
     offset += length;
   }
-  return EdidStatus::Ok;
 }
 
 } // namespace edid_detail
 
-// Expects exactly the declared blocks, including the base. Clears info on every failure.
+// Expects exactly the declared blocks, including the base. Without a base block there is nothing; past it, what cannot be read is left out
+// and the rest counts.
 inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
 {
   using namespace edid_detail;
@@ -346,61 +304,36 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
   if (size_t(bytes[126]) + 1 != length / kEdidBlockBytes) return EdidStatus::InvalidSize;
 
   if (!edidHeaderOk(bytes)) return EdidStatus::BadHeader;
-  for (size_t offset = 0; offset < length; offset += kEdidBlockBytes)
-    if (!edidChecksumOk(bytes + offset)) return EdidStatus::BadChecksum;
+  if (!edidChecksumOk(bytes)) return EdidStatus::BadChecksum;
   if (bytes[18] != 1 || bytes[19] < 3) return EdidStatus::UnsupportedVersion;
 
-  EdidInfo parsed;
   const unsigned pnp = (unsigned(bytes[8]) << 8) | bytes[9];
-  if (pnp & 0x8000) return EdidStatus::BadManufacturer;
-  for (unsigned i = 0; i < 3; ++i) {
-    const unsigned letter = (pnp >> (10 - 5 * i)) & 31;
-    if (!letter || letter > 26) return EdidStatus::BadManufacturer;
-    parsed.manufacturer[i] = char('A' + letter - 1);
-  }
-  parsed.productCode = le16(bytes + 10);
-  parsed.serial = uint32_t(le16(bytes + 12)) | uint32_t(le16(bytes + 14)) << 16;
-  parsed.week = bytes[16] <= 54 ? bytes[16] : 0;   // 0xff: the year is a model year
-  parsed.year = uint16_t(1990 + bytes[17]);
+  for (unsigned i = 0; i < 3; ++i) info.manufacturer[i] = char('@' + ((pnp >> (10 - 5 * i)) & 31));
+  info.productCode = le16(bytes + 10);
+  info.serial = uint32_t(le16(bytes + 12)) | uint32_t(le16(bytes + 14)) << 16;
+  info.week = bytes[16] <= 54 ? bytes[16] : 0;   // 0xff: the year is a model year
+  info.year = uint16_t(1990 + bytes[17]);
   if (bytes[21] && bytes[22]) {
-    parsed.widthMm = uint16_t(bytes[21] * 10);
-    parsed.heightMm = uint16_t(bytes[22] * 10);
+    info.widthMm = uint16_t(bytes[21] * 10);
+    info.heightMm = uint16_t(bytes[22] * 10);
   }
-  parsed.extensionCount = bytes[126];
+  info.extensionCount = bytes[126];
   for (size_t i = 0; i < 4; ++i) {
     const uint8_t *descriptor = bytes + 54 + i * kDescriptorBytes;
-    if (i && isDisplayDescriptor(descriptor)) {
-      if (descriptor[3] == 0xfc)
-        for (size_t c = 0; c < sizeof parsed.name - 1 && descriptor[5 + c] >= 0x20 && descriptor[5 + c] < 0x7f; ++c)
-          parsed.name[c] = char(descriptor[5 + c]);
-      continue;
+    if (!isDisplayDescriptor(descriptor)) {
+      appendDtd(info, descriptor);
+      if (!i && info.modeCount) info.modes[0].preferred = bytes[19] >= 4 || (bytes[24] & 0x02);
+    } else if (descriptor[3] == 0xfc) {
+      for (size_t c = 0; c < sizeof info.name - 1 && descriptor[5 + c] >= 0x20 && descriptor[5 + c] < 0x7f; ++c)
+        info.name[c] = char(descriptor[5 + c]);
     }
-    const EdidStatus status = appendDtd(parsed, descriptor);
-    if (status != EdidStatus::Ok) return status;
   }
-  parsed.modes[0].preferred = bytes[19] >= 4 || (bytes[24] & 0x02);
-  unsigned displayIdVersion = 0, displayIdSectionsLeft = 0;
   for (size_t offset = kEdidBlockBytes; offset < length; offset += kEdidBlockBytes) {
     const uint8_t *block = bytes + offset;
-    EdidStatus status = EdidStatus::Ok;
-    if (!block[0]) return EdidStatus::BadExtension;
-    if (block[0] == 2) status = parseCta(parsed, block);
-    if (block[0] == 0x70) {
-      if (!displayIdVersion) {
-        if (!block[1] || !block[3]) return EdidStatus::BadExtension;
-        displayIdVersion = block[1];
-        displayIdSectionsLeft = block[4];
-      } else {
-        if (!displayIdSectionsLeft || block[1] != displayIdVersion || block[3] || block[4])
-          return EdidStatus::BadExtension;
-        --displayIdSectionsLeft;
-      }
-      status = parseDisplayId(parsed, block);
-    }
-    if (status != EdidStatus::Ok) return status;
+    if (!edidChecksumOk(block)) continue;
+    if (block[0] == 2) parseCta(info, block);
+    if (block[0] == 0x70) parseDisplayId(info, block);
   }
-  if (displayIdSectionsLeft) return EdidStatus::BadExtension;
-  info = parsed;
   return EdidStatus::Ok;
 }
 

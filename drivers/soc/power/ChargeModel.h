@@ -30,7 +30,7 @@ struct ChargeSummary {
 struct ChargeModel {
     ChargeSummary charging, lastCharge;
     uint64_t chargeStarted = 0;
-    uint32_t fixedMv = 9000, maxInputUA = 3000000, pumpSourceUA = 2000000, otgBoostMa = 0; // board values (otgBoostMa == 0: no OTG source)
+    uint32_t fixedMv = 9000, maxInputUA = 3000000, pumpSourceUA = 2000000; // board values
     Cell cell;
     Supply supply;
     Levers levers;
@@ -68,14 +68,6 @@ struct ChargeModel {
     // The PPS write sequence the levers run, taken once it ended.
     enum class PpsScript : uint8_t { None, Entry, Request, Revert } ppsScript = PpsScript::None;
     bool ppsRestart = false;          // the charger service restarted: an open PPS session lost its entry
-    // The port as a USB source (qcom_battmgr_otg_init and qcom_battmgr_otg_worker at
-    // erhai-v0.12.2): when otgBoostMa > 0, the firmware detects a sink after the AP
-    // enabled source detection, then asks for VBUS with a notification; the AP switches
-    // the boost with otgBoostMa (board.toml [power].otg_boost_ma).
-    bool otgRequest = false;          // the firmware's last OTG notification: a sink wants VBUS
-    bool otgReady = false;            // source detection enabled since the service came up
-    bool otgVbus = false;             // the boost as last acknowledged
-    bool otgMaTried = false;          // the current limit was written (a refusal is not retried, as in Linux)
     BatteryLimit limit;
 
     // Linux drivers/power/supply/qcom_battmgr.c (CHARGE_CTRL_END_THR_MIN..MAX,
@@ -98,9 +90,9 @@ struct ChargeModel {
             (online && (r.open || r.closing || r.reserved || r.pps.reserved || pumpFirst));
     }
     // The connector's own plug detection decides, as in the stock driver (oplus_wired_get_hw_detect). The port cannot: a
-    // USB-A brick's cable pulls CC up from VBUS, so it reads empty whenever the brick cuts VBUS. OTG ends a source too.
+    // USB-A brick's cable pulls CC up from VBUS, so it reads empty whenever the brick cuts VBUS. A partner the tablet supplies is another one.
     bool unplugged(const Facts &f) const {
-        return (f.usb.cidKnown && !f.usb.cid) || (otgBoostMa != 0 && otgRequest);
+        return (f.usb.cidKnown && !f.usb.cid) || f.port.provider;
     }
     bool voocKeepActive(const Facts &f, uint64_t now) const {
         return voocOnlineKeepUntil != 0 && now < voocOnlineKeepUntil && !unplugged(f);
@@ -125,8 +117,6 @@ struct ChargeModel {
         supply = {}; supply.pump = pump; fccTouched = false;
         supply.ppsDirty = dirty; supply.ppsMa = ppsMa;
         ppsRestart = pump.open && pump.kind == PumpWant::Pps;
-        // A restarted firmware starts with the boost off and source detection disabled.
-        otgRequest = otgReady = otgVbus = otgMaTried = false;
     }
     // After a system sleep the firmware may have changed anything.
     void wake(uint64_t slept) {
@@ -146,15 +136,12 @@ struct ChargeModel {
             // HVDCP detection leaves the QC voltage to the firmware.
             if (w.lever == QcDetect) levers.applied[Qc] = {};
             if (w.lever == PpsMa) supply.ppsMa = uint16_t(w.value);
-            if (w.lever == OtgSwitch) otgReady = true;
-            if (w.lever == OtgVbus) { otgVbus = w.value != 0; if (!otgVbus) otgMaTried = false; }
         } else {
             levers.applied[w.lever] = {};
             levers.retryAt[w.lever] = now + Levers::retryMs;
         }
         // Detection is asked once per 30 s, answered or not.
         if (w.lever == QcDetect) { supply.qcProbed = true; supply.qcProbedAt = now; }
-        if (w.lever == OtgMa) otgMaTried = true;
         if (levers.scripted) {
             levers.script.answered(!result);
             if (!levers.script.active()) recordPpsPair();
@@ -170,13 +157,9 @@ struct ChargeModel {
         if (pendingOffline && w.lever == Qc) supply.qcTouched = false;
     }
 
-    Write decide(const Facts &in, uint64_t now) {
+    Write decide(const Facts &f, uint64_t now) {
         // A buck sample belongs to the decision that read it.
         if (levers.inFlight) { pumpWant.buckSampled = false; pumpWant.buckUA = 0; return {}; }
-        // While the port sources VBUS the bus is ours, not a supply: charging
-        // sees no input (Linux: buck_online = online && !otg_request).
-        Facts f = in;
-        if (otgBoostMa && otgRequest) f.usb.online = false;
         const Source s = classify(f, fixedMv);
         scriptEnded(now);
         noteSvoocEvidence(f);
@@ -258,12 +241,9 @@ struct ChargeModel {
             levers.same(Icl, Supply::suspendUA) && f.usb.known && f.usb.ibusKnown;
         pumpWant.buckUA = pumpWant.buckSampled ? f.usb.ibusUA : 0;
 
-        Write w = otgWrite(true, now);
-        bool fromLevers = false;
-        if (!w.valid) { w = levers.next(p, now); fromLevers = w.valid; }
-        if (!w.valid) w = otgWrite(false, now);
+        const Write w = levers.next(p, now);
         if (w.valid) {
-            levers.inFlight = true; levers.pending = w; levers.scripted = fromLevers && levers.script.active();
+            levers.inFlight = true; levers.pending = w; levers.scripted = levers.script.active();
             pendingOffline = !online;
         }
         planned = p;
@@ -281,24 +261,6 @@ private:
             if (w.lever == PpsMv) charging.ppsMv = uint16_t(w.value);
             if (w.lever == PpsMa) charging.ppsMa = uint16_t(w.value);
         }
-    }
-
-    // qcom_battmgr_otg_init and qcom_battmgr_otg_worker. First (before any
-    // charging write): the boost off as soon as the sink is gone. Last: source
-    // detection enabled once per service generation; the boost on only after
-    // the charging side has nothing left to write and no pump session runs
-    // (Linux stops PPS and PD first), its current limit before it.
-    Write otgWrite(bool first, uint64_t now) const {
-        if (!otgBoostMa || levers.script.active()) return {};
-        auto ready = [&](Lever l) { return now >= levers.retryAt[l]; };
-        if (first) return !otgRequest && otgVbus && ready(OtgVbus) ? Write{true, OtgVbus, 0} : Write{};
-        if (!otgReady) {
-            if (!levers.same(OtgAp, 1)) return ready(OtgAp) ? Write{true, OtgAp, 1} : Write{};
-            return ready(OtgSwitch) ? Write{true, OtgSwitch, 1} : Write{};
-        }
-        if (!otgRequest || otgVbus || supply.pump.open || supply.pump.closing) return {};
-        if (!otgMaTried) return Write{true, OtgMa, otgBoostMa};
-        return ready(OtgVbus) ? Write{true, OtgVbus, 1} : Write{};
     }
 
     // What the pump session gets from this decision. Each change of the

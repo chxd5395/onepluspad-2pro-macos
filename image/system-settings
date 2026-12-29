@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Preferences of the system for all accounts that this tablet needs, set by image/project-links.sh at each start: the domain in
+# /Library/Preferences, the key (or key/entry for one entry of a dictionary), its type, its value, and when it is written: always,
+# or once, while nobody has set it, for one that the user may choose. Each line says why.
+
+# The detached keyboard cover's HID report map is 567 bytes, over ATT's 512-byte attribute limit. At an MTU of 517 bluetoothd
+# hands HID only the first 516 bytes; at 512 it reads the whole map.
+com.apple.MobileBluetooth.debug GATT/MTU int 512 always
+
+# High Performance needs an HEVC 4:4:4 encoder, and the video encoder does Main and Main 10. Viewers are then offered Standard.
+com.apple.ScreenSharingServer hostSettings/preventHighPerformanceConnections bool true always
+
+# Mirroring over AVConference always picks 4:4:4. The path that is left sends it to receivers that take it, and asks for Apple's
+# own HEVC encoder by name unless a codec is named: every receiver takes avc1.
+com.apple.airplay AVConferenceBasedScreenMirroring int 0 always
+com.apple.airplay senderSupports4k60444 int 0 always
+com.apple.coremedia wirelessdisplay_encoder_codec_type string avc1 always
+
+# With pairing codes on, macOS 27 lists a device of the same Apple Account only through Apple's device registration, which this
+# tablet cannot have, and drops the way that recognizes it by the account's certificate.
+com.apple.Sharing PINPairingAirDrop bool false once
+
+# Music streams songs as HLS, whose keys need the Secure Enclave. Without HLS it plays Apple's 256 kbps AAC files.
+com.apple.Music noHLS bool true once

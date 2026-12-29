@@ -90,6 +90,7 @@ struct Status {
     bool charging = false;
     bool full = false;
     bool mislocated = false;
+    bool scan = false;
     StopReason stopReason = StopReason::None;
     uint16_t fwVersion = 0;
     uint8_t caliTimes = 0;
@@ -110,7 +111,8 @@ struct Status {
     bool operator==(const Status &o) const
     {
         return phase == o.phase && ready == o.ready && attached == o.attached && charging == o.charging &&
-               full == o.full && mislocated == o.mislocated && stopReason == o.stopReason &&
+               full == o.full && mislocated == o.mislocated && scan == o.scan &&
+               stopReason == o.stopReason &&
                fwVersion == o.fwVersion && caliTimes == o.caliTimes && penSoc == o.penSoc && bleMac == o.bleMac &&
                hboostCode == o.hboostCode && txVoltageMv == o.txVoltageMv && txCurrentMa == o.txCurrentMa &&
                pingCount == o.pingCount && pingWidth == o.pingWidth && eptCode == o.eptCode &&
@@ -128,6 +130,13 @@ public:
 
     const Status &status() const { return st_; }
     bool sleepAckReady() const { return st_.phase == Phase::Suspended; }
+
+    // Stock cps_panel_notifier_callback: scan is high while the panel is lit.
+    void setDisplay(bool lit)
+    {
+        lit_ = lit;
+        driveScan();
+    }
 
     void beginSuspend(uint64_t nowMs, const erhaipower::PenHboostState &hb)
     {
@@ -230,6 +239,8 @@ public:
                 st_.initRetries = 0;
                 wantHboostCode_ = cfg_.hboostDefaultCode;
                 resetTransientHboost();
+                scanDip_ = ScanDip::Due;
+                scanAtMs_ = nowMs + kScanDipDelayMs;
                 st_.phase = Phase::Running;
                 return irqPending ? stepRunning(nowMs, hb, true) : 0u;
             }
@@ -288,6 +299,29 @@ private:
         hw_.setSleep(hw_.ctx, false);
         hw_.setScan(hw_.ctx, false);
         hw_.setOffState(hw_.ctx, false);
+        scanReady_ = st_.scan = false;
+        scanDip_ = ScanDip::None;
+    }
+
+    void driveScan()
+    {
+        const bool high = scanReady_ && lit_ && scanDip_ != ScanDip::Low;
+        if (high == st_.scan) return;
+        st_.scan = high;
+        hw_.setScan(hw_.ctx, high);
+    }
+
+    // One edge on scan once the MCU runs, for a pen that already sits on the coil.
+    uint32_t stepScan(uint64_t nowMs)
+    {
+        if (scanDip_ == ScanDip::Due && nowMs >= scanAtMs_) {
+            scanDip_ = st_.attached ? ScanDip::None : ScanDip::Low;
+            scanAtMs_ = nowMs + kHwResetPulseMs;
+        } else if (scanDip_ == ScanDip::Low && nowMs >= scanAtMs_) {
+            scanDip_ = ScanDip::None;
+        }
+        driveScan();
+        return scanDip_ == ScanDip::None ? kIdle : remainingMs(nowMs, scanAtMs_);
     }
 
     void clearDockState()
@@ -436,7 +470,8 @@ private:
 
         // The order in which cps8601_init_work() and stock init_work_func() end: sw_en restarts the MCU with
         // charging allowed and wake low. An attach during the reset stays latched until Running.
-        hw_.setScan(hw_.ctx, true);
+        scanReady_ = true;
+        driveScan();
         hw_.armIrq(hw_.ctx, true);
         hw_.setOffState(hw_.ctx, false);
         hw_.setSleep(hw_.ctx, false);
@@ -533,14 +568,12 @@ private:
         st_.eptCode = ept;
         if (ept & kEptFaultMask) {
             hw_.setOffState(hw_.ctx, true);
-            hw_.setScan(hw_.ctx, true);
             st_.charging = false;
             st_.txVoltageMv = 0;
             st_.txCurrentMa = 0;
             st_.stopReason = StopReason::EptFault;
         } else if (ept & kEptLvpBit) {
             hw_.setOffState(hw_.ctx, true);
-            hw_.setScan(hw_.ctx, true);
             st_.charging = false;
             st_.txVoltageMv = 0;
             st_.txCurrentMa = 0;
@@ -667,7 +700,7 @@ private:
             }
         }
 
-        uint32_t next = kIdle;
+        uint32_t next = stepScan(nowMs);
         auto soonest = [&](uint64_t atMs) {
             const uint32_t d = remainingMs(nowMs, atMs);
             if (d < next) next = d;
@@ -683,6 +716,10 @@ private:
     Config cfg_;
     Status st_{};
     uint32_t activePd_ = 0;
+    enum class ScanDip : uint8_t { None, Due, Low } scanDip_ = ScanDip::None;
+    uint64_t scanAtMs_ = 0;
+    bool lit_ = true;
+    bool scanReady_ = false;
     bool hboostActive_ = false;
     bool backoffDropPending_ = false;
     bool resumePending_ = false;

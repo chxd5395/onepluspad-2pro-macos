@@ -24,13 +24,6 @@ inline const Sm8750DpDisplay::Mode *findMode(const Sm8750DpDisplay &d, uint32_t 
 
 constexpr uint32_t hertz(const Sm8750DpDisplay::Mode &m) { return (m.refresh + 0x8000) >> 16; }
 
-// Whether a flip leaves nothing to do. An output that does not run is owed nothing: when it starts, the frame of the moment is brought
-// to it. Black is not offered twice either: there is no surface a retry could hold.
-constexpr bool settled(bool frame, uint32_t result)
-{
-    return !frame || result == kSm8750DpuFlipShown || result == kSm8750DpuFlipPaused;
-}
-
 // EDID's word for the vendor's three letters.
 constexpr uint32_t vendorNumber(const char (&v)[4]) { return (v[0] & 31u) << 10 | (v[1] & 31u) << 5 | (v[2] & 31u); }
 

@@ -56,12 +56,15 @@ int main() {
     assert(penScanType(s.docked, -1, s.type) == 3 && penScanType(s.docked, 5, s.type) == 5 && penScanType(s.docked, 0, s.type) == 0);
 
     // The link drops: nothing is sent, and the pen keeps its type for when it comes back.
-    s.linked = false;
+    assert(penInUse(&s, 3));
+    assert(penUnlink(&s) && !penInUse(&s, 3));
+    assert(!penUnlink(&s));
     assert(hex(penActivate(&s)).empty() && hex(penDock(&s, true)).empty() && hex(penDock(&s, false)).empty());
     assert(penScanType(s.docked, -1, s.type) == 3);
 
     // The same pen with no readable version keeps the remembered type and is asked over its own service.
     penLinked(&s, 3);
+    assert(penInUse(&s, 3));
     assert(hex(penFirmwareRead(&s, nullptr)) == "2c90010101 2c390101 2c060105" && s.type == 3 && !s.firmware[0]);
 
     // Another pen must not inherit that type; its own reply sets it.

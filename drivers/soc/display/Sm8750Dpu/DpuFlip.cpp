@@ -439,8 +439,8 @@ class KernelHw {
     IOFree(c, sizeof(Cookie));
   }
 
-  // Level 3: 3200x2136 'BGRA' at row 12800, eight vertical bars (white yellow cyan green magenta red blue black, NativeGopDisplay's
-  // native-gop-display-bars), a 16-pixel white border, a 256x256 black-and-white checker of 32-pixel squares at the top left inside it.
+  // Level 3: 3200x2136 'BGRA' at row 12800, eight vertical bars (white yellow cyan green magenta red blue black), a 16-pixel white
+  // border, a 256x256 black-and-white checker of 32-pixel squares at the top left inside it.
   bool testBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie)
   {
     static const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
@@ -662,12 +662,68 @@ void flipInvalidateCleanEpochs()
   gFlipper.invalidateCleanEpochs();
 }
 
+uint32_t flipRefresh() { return gFlipper.refresh(); }
+
 uint32_t flipPendingUnderruns(bool clear)
 {
   const uint32_t bits = clear ? __atomic_fetch_and(&gHw.sticky, ~flip::kUnderrunBits, __ATOMIC_ACQ_REL)
                               : __atomic_load_n(&gHw.sticky, __ATOMIC_ACQUIRE);
   return bits & flip::kUnderrunBits;
 }
+
+#if !SM8750_DPU_COMMAND_PANEL
+namespace {
+struct TimingIo {
+  uint32_t rd(uint64_t pa) { return rd32(gBlock.mdss + uintptr_t(pa - kMdss)); }
+  void wr(uint64_t pa, uint32_t v)
+  {
+    storeRaw(pa, v);
+    dsb();
+  }
+  void delayUs(uint32_t us) { IODelay(us); }
+  void sleepMs(uint32_t ms) { IOSleep(ms); }
+  uint64_t nowUs() { return sm8750dpu::nowUs(); }
+  uintptr_t irqOff() { return uintptr_t(ml_set_interrupts_enabled(FALSE)); }
+  void irqRestore(uintptr_t s) { ml_set_interrupts_enabled(boolean_t(s)); }
+  bool bandwidth(uint32_t kbps)
+  {
+    panelBandwidth(kbps);
+    return !sm8750_bandwidth_settle();
+  }
+};
+
+unsigned gModeAsked;   // under gLock; the panel's is gFlipper.mode, another one only while it sleeps
+
+// Under gLock, the panel awake.
+const char *takeMode()
+{
+  const unsigned from = gFlipper.mode, to = gModeAsked;
+  if (to == from) return nullptr;
+  TimingIo io;
+  gFlipper.hold();
+  const char *why = timing::change(io, unsigned(gFlipper.path.ctl), kModes[from], kModes[to]);
+  if (!why) {
+    gFlipper.mode = to;
+    gOwner->setProperty("sm8750-dpu-refresh-mhz", kModes[to].hz * 1000ull, 64);
+  }
+  gFlipper.vsyncOff();
+  note("panel: %u Hz -> %u Hz: %s", kModes[from].hz, kModes[to].hz, why ? why : "done");
+  return why;
+}
+}  // namespace
+
+IOReturn modeFunction(unsigned mode)
+{
+  if (mode >= sizeof kModes / sizeof kModes[0]) return kIOReturnBadArgument;
+  if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+  IOLockLock(gLock);
+  gModeAsked = mode;
+  const char *why = gPanelPaused ? nullptr : takeMode();
+  if (why) gModeAsked = gFlipper.mode;
+  IOLockUnlock(gLock);
+  return why ? kIOReturnIOError : kIOReturnSuccess;
+}
+#endif
 
 void flipPanelBegin()
 {
@@ -689,7 +745,12 @@ void flipPanelEnd(bool paused)
   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
     IOLockLock(lock);
     __atomic_store_n(&gPanelPaused, paused, __ATOMIC_RELEASE);
-    if (!paused) gFlipper.invalidateCleanEpochs();
+    if (!paused) {
+      gFlipper.invalidateCleanEpochs();
+#if !SM8750_DPU_COMMAND_PANEL
+      takeMode();
+#endif
+    }
     IOLockUnlock(lock);
     gWatch.kick();
 #if SM8750_DPU_EXTERNAL
@@ -729,50 +790,6 @@ void PanelLink::afterFlush() { gFlipper.afterFlush(); }
 void flipCrash()
 {
   if (gBlock.mdss) gFlipper.crashToBoot();
-}
-#endif
-
-#if !SM8750_DPU_COMMAND_PANEL
-namespace {
-struct TimingIo {
-  uint32_t rd(uint64_t pa) { return rd32(gBlock.mdss + uintptr_t(pa - kMdss)); }
-  void wr(uint64_t pa, uint32_t v)
-  {
-    storeRaw(pa, v);
-    dsb();
-  }
-  void delayUs(uint32_t us) { IODelay(us); }
-  void sleepMs(uint32_t ms) { IOSleep(ms); }
-  uint64_t nowUs() { return sm8750dpu::nowUs(); }
-  uintptr_t irqOff() { return uintptr_t(ml_set_interrupts_enabled(FALSE)); }
-  void irqRestore(uintptr_t s) { ml_set_interrupts_enabled(boolean_t(s)); }
-  bool bandwidth(uint32_t kbps)
-  {
-    panelBandwidth(kbps);
-    return !sm8750_bandwidth_settle();
-  }
-};
-}  // namespace
-
-IOReturn modeFunction(unsigned mode)
-{
-  if (mode >= sizeof kModes / sizeof kModes[0]) return kIOReturnBadArgument;
-  if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
-  IOLockLock(gLock);
-  const unsigned from = gFlipper.mode;
-  const bool asleep = gPanelPaused;
-  const char *why = nullptr;
-  if (!asleep && mode != from) {
-    TimingIo io;
-    gFlipper.hold();
-    why = timing::change(io, unsigned(gFlipper.path.ctl), kModes[from], kModes[mode]);
-    if (!why) gFlipper.mode = mode;
-    gFlipper.vsyncOff();
-  }
-  IOLockUnlock(gLock);
-  if (asleep) return kIOReturnNotReady;
-  note("panel: %u Hz -> %u Hz: %s", kModes[from].hz, kModes[mode].hz, why ? why : "done");
-  return why ? kIOReturnIOError : kIOReturnSuccess;
 }
 #endif
 
@@ -1002,10 +1019,18 @@ IOReturn steadyFunction(bool on)
   gHw.withIntrLock([&] {
     gFlipper.steady = on;
     if (!irqLive || !panelServing()) return;
-    if (gFlipper.vblank.activity(kSm8750DpuVsyncOffFrames)) storeVsync<flip::PanelOutput>(gFlipper, true);
-    gFlipper.still(false);
+    if (gFlipper.expect()) storeVsync<flip::PanelOutput>(gFlipper, true);
   });
   return kIOReturnSuccess;
+}
+
+extern "C" void sm8750_display_input(void)
+{
+  if (!ensureIntrLock()) return;
+  const bool irqLive = gHw.irqLive();
+  gHw.withIntrLock([&] {
+    if (irqLive && panelServing() && gFlipper.expect()) storeVsync<flip::PanelOutput>(gFlipper, true);
+  });
 }
 
 namespace {

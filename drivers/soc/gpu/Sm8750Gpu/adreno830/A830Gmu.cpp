@@ -179,8 +179,7 @@ void A830GmuDefaultConfig(A830GmuConfig *config)
     if(!config)return;
     *config={};
     config->chip_id=A830_GMU_CHIPID;
-    /* KGSL's 0x8A0 lower bound; with IFPC off the range is not enforced. */
-    config->ahb_fence_range=A830_AHB_FENCE_RANGE_KGSL;
+    config->ahb_fence_range=A830_AHB_FENCE_RANGE_VALUE;
     config->idle_level=A830_GMU_RPMH_POWER_STATE_ACTIVE;
     config->hfi_irq=336;
     config->gmu_irq=337;

@@ -36,9 +36,32 @@ inline uint8_t decodeKeys(uint8_t pon, uint8_t gpio)
   return uint8_t(power | volUp | volDown);
 }
 
-// A key changes state after its new state has been read for kDebounceMs. A sample that could not be read counts as all keys up,
-// so a bus fault longer than the debounce releases everything instead of leaving a key stuck down. A key down in the first
-// stable state (held at start, or a level that reads as held when it is not) is reported only after it has been up once.
+// The RESIN key is left at 0 degrees, then top, right and bottom as the panel turns clockwise (TouchRotation.h).
+struct VolumeKeys {
+  static constexpr uint8_t both = kKeyVolumeUp | kKeyVolumeDown;
+  bool swapped = false;
+
+  template <class Rotation>
+  void latch(uint8_t down, uint8_t previous, Rotation rotation)
+  {
+    const uint8_t volume = down & both;
+    // Overlapping holds share the mapping so that a turn cannot reverse a held key.
+    if (volume && !(volume & previous)) {
+      const uint32_t degrees = rotation();
+      swapped = degrees == 0 || degrees == 270;
+    }
+  }
+
+  uint8_t map(uint8_t down) const
+  {
+    const uint8_t volume = down & both;
+    return swapped && volume && volume != both ? uint8_t(down ^ both) : down;
+  }
+};
+
+// A key changes state after its new state has been read for kDebounceMs. A sample that could not be read says nothing and changes
+// nothing: a released power key would put the tablet to sleep. A key down in the first stable state (held at start, or a level
+// that reads as held when it is not) is reported only after it has been up once.
 struct Debounce {
   uint8_t candidate = 0, stable = 0, armed = 0;
   bool primed = false, settled = false;   // settled: `stable` holds a debounced state
@@ -47,7 +70,8 @@ struct Debounce {
   // Returns the keys to report as down after the sample taken at `ms` (milliseconds, any origin).
   uint8_t update(bool valid, uint8_t keys, uint64_t ms)
   {
-    keys = valid ? uint8_t(keys & kKeysAll) : 0;
+    if (!valid) return uint8_t(stable & armed);
+    keys &= kKeysAll;
     if (!primed || keys != candidate || ms < since) {
       candidate = keys;
       since = ms;

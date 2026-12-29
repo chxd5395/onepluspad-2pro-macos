@@ -1397,7 +1397,7 @@ extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
     if (surface && status == kIOReturnSuccess) status = device->waitSurface(surface, frame->deadline, &run);
   frame->fence = run.seq;
   frame->done = run.done;
-  if (status == kIOReturnSuccess && frame->wanted && run.done)
+  if (status == kIOReturnSuccess && run.done)
     adreno830_dcvs_frame(GpuAbsToNs(run.since), GpuAbsToNs(run.done), GpuAbsToNs(frame->wanted), GpuAbsToNs(frame->period));
   return status == kIOReturnAborted ? kIOReturnNotResponding : status;
 }

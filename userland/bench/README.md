@@ -26,7 +26,7 @@ Sm8750Thermal 的 `kern.erhai_cpu.mode`：0 恢复启动档，1 固定档，2 �
 
 比较时固定分辨率、刷新率、供电、温度起点、线程数、工具版本和操作脚本；每种配置至少三次，保留每次结果并报告中位数。先测 mode=0，再测 mode=2，最后用相同二进制工作负载测 Ubuntu；另记温度及频率读回。帧数在相同操作时间窗内独立测，不与 CPU 压力测试同时跑。
 
-Metal 的一致性测试 `metal-conformance`、计时工具 `metal-bench` 和光线追踪场景 `metal-rays` 随 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal) 交付，构建和用法见它的 [docs/TESTING.zh-CN.md](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.zh-CN.md)。
+Metal 的一致性测试 `metal-conformance`、计时工具 `metal-bench` 和光线追踪场景 `metal-rays` 随 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal) 交付，构建和用法见它的 [docs/TESTING.zh-CN.md](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.md)。
 
 `build.py` 也生成 [Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 的测量工具，原样放在 `snapdragon-hackintosh/`（见其 `ORIGIN.toml`），结果可与它公布的 Snapdragon X Elite 数据对比：
 

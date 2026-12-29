@@ -11,11 +11,11 @@
 //   uintptr_t irqOff(); void irqRestore(uintptr_t)   a few back-to-back stores with nothing in between
 //
 // The store guard (storeAllowed) is the whole list of registers the three slices write: CTL flush words, INTF1/INTF2's timing
-// engine enable, fetch configuration and counter enable, the DSPPs' PCC, the DSI controllers' command-DMA words, the TPG
+// engine enable, fetch configuration and counter enable, the DSPPs' PCC, the pipes' UCSC, the DSI controllers' command-DMA words, the TPG
 // FIFO reset in the third timing shadow word, the panel transaction's DSI host reset and local clock control, and the DPU's INTF underrun
 // status (write-one-to-clear, those two bits only). Never TLMM (so
 // never the panel's reset gpio98 or the supply enables gpio117/118 that switch the KTZ8866's AVDD/AVEE), never the backlight's I2C,
-// the display clocks, the DSI PHYs, VBIF, REGDMA, the SSPPs, the LMs, the DSC or the SMMU.
+// the display clocks, the DSI PHYs, VBIF, REGDMA, anything else of the SSPPs, the LMs, the DSC or the SMMU.
 #pragma once
 #include <stdint.h>
 #include "DpuSurvey.h"
@@ -44,6 +44,7 @@ constexpr unsigned kVActiveEnd = 2242;   // Legacy VFP-only panel sequence, unus
 constexpr uint64_t intfReg(unsigned i, uint32_t off) { return kMdp + kIntfBase + uint64_t(kIntfStride) * i + off; }
 constexpr uint64_t ctlReg(unsigned c, uint32_t off) { return kMdp + kCtlBase + uint64_t(kCtlStride) * c + off; }
 constexpr uint64_t pccReg(unsigned d, uint32_t off) { return kMdp + kDsppBase + uint64_t(kDsppStride) * d + kPcc + off; }
+constexpr uint64_t ucscReg(unsigned pipe, unsigned rect, unsigned word) { return kMdp + kPipes[pipe].base + kUcsc[rect] + 4 * word; }
 constexpr uint64_t dsiReg(unsigned l, uint32_t off) { return kDsi[l] + off; }
 
 // The DSI 6G words the slices write, offsets from the controller's base (DpuHw.h counts like the hardware: msm's dsi.xml + 4).
@@ -78,6 +79,9 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, int panelCtl = -1)
   }
   for (unsigned d = 0; d < kDsppCount; ++d)
     if (pa == pccReg(d, 0) || (pa >= pccReg(d, 0x10) && pa <= pccReg(d, 0x30))) return true;
+  for (unsigned p = 0; p < kPipeCount; ++p)
+    for (unsigned r = 0; r < 2; ++r)
+      if (pa >= ucscReg(p, r, 0) && pa < ucscReg(p, r, kUcscWords)) return true;
   for (unsigned l = 0; l < kPanelLinks; ++l) {
     if (kPanelCommand && pa == dsiReg(l, kDsiReadCtrl)) return v <= 1;
     if (panelCtl >= 0 && unsigned(panelCtl) < kCtlCount) {

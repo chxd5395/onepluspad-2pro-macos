@@ -7,8 +7,6 @@
 com.apple.watchdogd  # Apple's IOWatchdog is not on this board, and the kernel panics when watchdogd exits
 com.apple.mobileactivationd  # crashes validating a factory identity (UIK, UCRT) only Apple hardware carries; lskdd and App Store hang on it
 com.apple.prngseedd  # seputil finds no Secure Enclave and exits; respawned 113 times in 25 minutes
-com.apple.security.xprotectd  # exits at once without the EndpointSecurity driver; respawned 140 times in 25 minutes
-com.apple.endpointsecurity.endpointsecurityd  # same driver; respawned 46 times in 25 minutes
 
 # MobileGestalt answers DeviceSupportsGenerativeModelSystems true on every Mac that is not a virtual machine, so macOS counts
 # this tablet eligible for Apple Intelligence. These two would download its foundation models, gigabytes built for the Neural

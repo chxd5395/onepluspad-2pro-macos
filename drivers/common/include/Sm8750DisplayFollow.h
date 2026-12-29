@@ -13,6 +13,9 @@
 // The panel's instance is preferred: one with sm8750-display-power-messages replaces one without. Without the property (a NativeGopDisplay from before 2026-11-12)
 // the messages still arrive if it sends them (from 2026-11-11); state() is then what the property says, read at each message and at
 // start. Use it from one translation unit of a kext (its functions are inline).
+//
+// Follow(service, key) follows a boolean or number property of a board's own driver the same way: the driver sets it, then sends its
+// name.
 #ifndef SM8750_DISPLAY_FOLLOW_H
 #define SM8750_DISPLAY_FOLLOW_H
 
@@ -31,12 +34,12 @@ constexpr const char *kMessagesKey = "sm8750-display-power-messages";
 
 // The property as a state: -1 absent (no NativeGopDisplay, or before WindowServer's first power call), 0 off, 1 on.
 inline int
-readState(IOService *display)
+readState(IOService *display, const char *key = kPowerKey)
 {
 	if (display == nullptr) {
 		return kUnknown;
 	}
-	OSObject *o = display->copyProperty(kPowerKey);
+	OSObject *o = display->copyProperty(key);
 	int r = kUnknown;
 	if (OSBoolean *b = OSDynamicCast(OSBoolean, o)) {
 		r = b->isTrue() ? kOn : kOff;
@@ -61,6 +64,10 @@ public:
 	using Callback = void (*)(void *context, int state);
 	using PublishedCallback = void (*)(void *context, IOService *display);
 
+	constexpr Follow() = default;
+	// SERVICE: the name a driver gives its service (Sm8750BoardServices.h).
+	constexpr Follow(const char *service, const char *key) : service_(service), key_(key) {}
+
 	// Once, thread context. False when nothing could be set up (no lock, no notification): state() then stays unknown.
 	bool
 	start(Callback callback, void *context, PublishedCallback onPublished = nullptr)
@@ -76,7 +83,7 @@ public:
 		if (lock_ == nullptr) {
 			return false;
 		}
-		OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
+		OSDictionary *match = service_ ? IOService::nameMatching(service_) : IOService::serviceMatching("NativeGopDisplay");
 		if (match == nullptr) {
 			callback_ = nullptr;
 			onPublished_ = nullptr;
@@ -156,15 +163,15 @@ private:
 			return kIOReturnUnsupported;
 		}
 		const char *name = static_cast<const char *>(arg);
-		if (name == nullptr || strcmp(name, kPowerKey) != 0) {
+		Follow *self = static_cast<Follow *>(target);
+		if (name == nullptr || strcmp(name, self->key_) != 0) {
 			return kIOReturnSuccess;
 		}
-		Follow *self = static_cast<Follow *>(target);
 		if (__atomic_load_n(&self->stopped_, __ATOMIC_ACQUIRE) != 0) {
 			return kIOReturnSuccess;
 		}
 		__atomic_add_fetch(&self->messages_, 1u, __ATOMIC_ACQ_REL);
-		self->update(readState(provider));
+		self->update(readState(provider, self->key_));
 		return kIOReturnSuccess;
 	}
 
@@ -204,7 +211,7 @@ private:
 			oldInterest->remove();
 		}
 		OSSafeReleaseNULL(old);
-		const int s = readState(service);
+		const int s = readState(service, key_);
 		if (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&gen_, __ATOMIC_ACQUIRE) != gen) {
 			return;
 		}
@@ -217,6 +224,7 @@ private:
 		}
 	}
 
+	const char *service_ = nullptr, *key_ = kPowerKey;
 	IOLock *lock_ = nullptr;
 	IONotifier *notifier_ = nullptr, *interest_ = nullptr;
 	IOService *display_ = nullptr;

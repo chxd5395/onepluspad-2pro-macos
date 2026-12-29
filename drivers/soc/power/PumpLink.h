@@ -14,7 +14,8 @@ struct PumpFeed {
     int32_t temp;               // 0.1 C
     int32_t mv, ma;             // cell voltage; current, charging positive
     uint32_t gaugeAgeMs;        // how long ago the oldest of the four was read
-    bool inputAt5V;             // nothing of a pump session is left: the buck input is released and VBUS back at 5 V
+    bool inputAt5V;             // nothing of a pump session is left: the buck input is released and VBUS back at 5 V; after
+                                // erhai_power_stop nothing of a raised contract either
 };
 // What the pump delivers, for the adapter details while it holds the input (zero otherwise).
 struct PumpPower {
@@ -32,6 +33,8 @@ bool erhai_power_pump_attach(void (*wake)(void *ctx), void *ctx);
 void erhai_power_pump_detach(void);
 // Hands over the session's report (recheck: the model should run now) and returns the model's want and battery facts.
 void erhai_power_pump_sync(const erhaipower::PumpStatus *status, bool recheck, erhaipower::PumpFeed *out);
+// The charge model ends for good: no pump session, the input back to 5 V.
+void erhai_power_stop(void);
 // The pump's input power while it delivers; zeroes when it does not.
 void erhai_power_pump_power(const erhaipower::PumpPower *power);
 }

@@ -231,6 +231,18 @@ inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
   });
 }
 
+// The raw owner must have room for the entire latched FIFO snapshot, including RX_LAST.
+inline bool portRxFits(const Port &p, const RxStatus &rs)
+{
+  return !p.raw || (p.rawHave <= p.rawCap && rxBytes(rs) <= p.rawCap - p.rawHave);
+}
+
+inline bool portRxReady(const Port &p)
+{
+  const RxStatus rs = decodeRxStatus(detail::seRd(p, kRxFifoStatus));
+  return rs.words && portRxFits(p, rs);
+}
+
 // Pops what the RX FIFO holds. Returns the bytes taken.
 inline size_t portPoll(Port &p)
 {
@@ -239,8 +251,7 @@ inline size_t portPoll(Port &p)
   if (!rs.words) return 0;
   // A raw owner must make room before popping any FIFO word. The GENI's hardware RFR
   // watermark holds the controller while the owner's downstream byte FIFO is full.
-  const size_t bytes = size_t(rs.words) * 4 - (rs.last ? 4 - rs.lastBytes : 0);
-  if (p.raw && (p.rawHave > p.rawCap || bytes > p.rawCap - p.rawHave)) {
+  if (!portRxFits(p, rs)) {
     ++p.backpressurePolls;
     return 0;
   }
@@ -304,7 +315,8 @@ inline void portStopTx(Port &p)
 }
 
 // Sends n bytes as one TX command. 0, kBtTx (the deadline passed: the command cancelled) or kBtCancelled (nothing was sent).
-inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
+template <class Wait>
+inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs, Wait wait)
 {
   using namespace detail;
   if (!n) return kBtOk;
@@ -330,7 +342,7 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
       return kBtTx;
     }
     if (p.rxOn) (void)portPoll(p);
-    hw.udelay(hw.ctx, 5);
+    wait(false, deadline);
   }
   while (!(seRd(p, kMIrqStatus) & kMCmdDone)) {
     if (hw.nowUs(hw.ctx) >= deadline) {
@@ -339,11 +351,24 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
       return kBtTx;
     }
     if (p.rxOn) (void)portPoll(p);
-    hw.udelay(hw.ctx, 5);
+    wait(true, deadline);
   }
   seWr(p, kMIrqClear, kMCmdDone | kMTxFifoWatermark, "clear the main sequencer's done");
   p.txBytes += n;
   return kBtOk;
+}
+
+// Bring-up and an unattached IRQ still use the original 5 us polled path from portSend.
+inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
+{
+  return portSend(p, b, n, timeoutMs, [&](bool, uint64_t) { p.hw->udelay(p.hw->ctx, 5); });
+}
+
+template <class Irq>
+inline int portSendRuntime(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs, Irq &irq)
+{
+  if (!irq.attached) return portSend(p, b, n, timeoutMs);
+  return portSend(p, b, n, timeoutMs, [&](bool done, uint64_t deadline) { irq.waitTx(p, done, deadline); });
 }
 
 // The next HCI event: its length, 0 at the timeout, negative when cancelled.
@@ -795,9 +820,26 @@ inline void withdrawClockVotes(UartState &u, const Hw &hw)
 }
 }  // namespace detail
 
+// portStopRx takes two FIFO snapshots. SE_HW_PARAM_1 has at most eight depth bits
+// (Linux geni-se.h, RX_FIFO_DEPTH_MSK_256_BYTES), and each word carries four bytes.
+constexpr size_t kSleepRxTail = 2 * UINT8_MAX * sizeof(uint32_t);
+
+inline void portReleaseRfr(Port &p)
+{
+  if (p.rawHave <= p.rawCap) detail::seWr(p, kUartManualRfr, 0, "RFR by the engine");
+}
+
+inline void portConsumeRaw(Port &p, size_t n)
+{
+  const bool held = p.rawHave > p.rawCap;
+  p.rawHave -= n;
+  if (held) portReleaseRfr(p);
+}
+
 // Parks QUP2 SE6 for system sleep while keeping WCN7860 powered (BT_EN high, rails held, b.up and
 // p.raw/p.baud intact; Linux qcom_geni_serial_suspend/deactivate, sm8750-erhai.dts default pins).
-inline int uartSuspend(Bringup &b, const Hw &hw)
+// rawBytes is the full size of the backing array, including kSleepRxTail, or zero for the decoder.
+inline int uartSuspend(Bringup &b, const Hw &hw, size_t rawBytes)
 {
   if (!hwUsable(hw)) return kBtArgument;
   UartState &u = b.uart;
@@ -807,7 +849,11 @@ inline int uartSuspend(Bringup &b, const Hw &hw)
     p.hw = &hw;
     detail::seWr(p, kUartManualRfr, kRfrManual | kRfrNotReady, "RFR held not ready");
     (void)portDrain(p, 100);  // 100 ms TX drain matching portSetBaud/portSetFlow and Linux qcom_geni_serial.c
-    portStopTx(p); portStopRx(p);
+    portStopTx(p);
+    const size_t limit = p.rawCap;
+    p.rawCap = rawBytes;
+    portStopRx(p);
+    p.rawCap = limit;
     hw.write(hw.ctx, kWinSe, kMIrqClear, hw.read(hw.ctx, kWinSe, kMIrqStatus), "clear the main sequencer's status");
     hw.write(hw.ctx, kWinSe, kSIrqClear, hw.read(hw.ctx, kWinSe, kSIrqStatus), "clear the secondary sequencer's status");
     hw.write(hw.ctx, kWinSe, kSeIrqEn, 0, "interrupt outputs off (polled)");
@@ -898,7 +944,8 @@ inline int uartResume(Bringup &b, const Hw &hw, const Options &o)
   }
   u.engineUp = true; p.baud = plan.clock.baud; p.flow = true;
   portStartRx(p);
-  detail::seWr(p, kUartManualRfr, 0, "RFR by the engine");
+  // Keep room for another park even if the reader has not consumed the previous tail.
+  portReleaseRfr(p);
   u.ios = hw.read(hw.ctx, kWinSe, kGeniIos);
   return u.error = kBtOk;
 }

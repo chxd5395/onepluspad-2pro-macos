@@ -18,7 +18,7 @@ constexpr uint32_t kNoPingpong = 0xf;
 // dpu_encoder_dsc_initial_line_calc. The multiplexer holds a chunk back, a byte per pixel.
 constexpr uint32_t initialLines(const Sm8750DpuDscConfig &c)
 {
-  constexpr uint32_t kMuxWord = 48, kSsmDelay = 4 * (c.kBpc + 3) + kMuxWord - 1, kOutputBits = 64;
+  constexpr uint32_t kMuxWord = 48, kSsmDelay = 4 * (Sm8750DpuDscConfig::kBpc + 3) + kMuxWord - 1, kOutputBits = 64;
   const uint32_t latency = c.kInitialXmitDelay + 28 + 3 * (kSsmDelay + 2) * (c.slices / 2) + (9 * kOutputBits + kMuxWord + c.kBpp - 1) / c.kBpp + 1;
   return (latency + c.sliceWidth + c.sliceWidth - 1) / c.sliceWidth;
 }

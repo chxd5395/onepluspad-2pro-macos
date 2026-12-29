@@ -182,7 +182,8 @@ private:
 extern "C" {
 /* All are interrupt-safe and do nothing before S10. */
 void adreno830_dcvs_submit(void);
-/* A830Dcvs::noteFrame, in A830PowerEnv::nowNs's time. */
+/* A830Dcvs::noteFrame, in A830PowerEnv::nowNs's time; due 0: of a display whose deadlines the clock does not follow. From one thread at a
+ * time, any, but for those with due 0. */
 void adreno830_dcvs_frame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
 /* sm8750-gpu-boost (Sm8750GpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch
  * hold, at most 5000. -1 before the DCVS runs. */

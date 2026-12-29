@@ -52,6 +52,11 @@ The writing slices' facts (specifications only, nothing copied):
   Asahi Linux (github.com/AsahiLinux/linux, branch asahi, GPL-2.0-only OR MIT) drivers/gpu/drm/apple/iomfb.h (iomfb_set_matrix_req:
     a location word and nine 64-bit words) and iomfb_template.c (the identity as 1 << 32 on the diagonal, DRM's S31.32 CTM passed
     through): the layout taken for IOMFBColorFixedMatrix (DpuPcc.h), to be confirmed by B1d-0's log.
+  Qualcomm's display driver (github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750,
+    cc463675855afb8702a263f415330a240f5cd919, GPL-2.0-only) vendor/qcom/opensource/display-drivers/msm/sde/sde_hw_color_proc_v4.c, include/uapi/display/drm/
+    msm_drm_pp.h and display-devicetree/display/sun-sde-common.dtsi: the UCSC's offsets, control bits and coefficient order.
+  Qualcomm's display HAL (github.com/LineageOS/android_vendor_qcom_opensource_display-core, 2a8af58154f27c65cb349d816c2131535fc9a2cc)
+    sde-drm/drm_plane.cpp: the matrices of the same coefficient type, which are half floats (DpuUcsc.h, tests/dpu_pcc_host.cpp).
   The iOS gamma table layout (3 x 257 32-bit words, 0xc0c bytes, channels at words 0x001/0x102/0x203) as public open-source iOS
     night-light tools (GammaThingy) wrote it, from memory of their published code, not re-read: the hypothesis behind
     piano-dpu-pcc=2 only, to be confirmed by B1d-0's log.

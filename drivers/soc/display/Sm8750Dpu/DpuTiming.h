@@ -59,7 +59,7 @@ void stage(Io &io, const cold::Image &to, unsigned hz)
   }
 }
 
-// Null once `to` is scanned out, else why not. The caller keeps every other flush of the CTL out.
+// Null once `to` is scanned out, else why not, and `from` runs on. The caller keeps every other flush of the CTL out.
 template <class Io>
 const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
 {
@@ -79,23 +79,33 @@ const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
     if (line >= first && line <= last) break;
     io.irqRestore(interrupts);
   }
-  stage(io, next, to.hz);
-  io.wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi);
-  io.wr(ctlReg(ctl, kCtlFlush), kFlushIntf);
+  const auto put = [&](const cold::Image &image, const Mode &mode) {
+    stage(io, image, mode.hz);
+    io.wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi);
+    io.wr(ctlReg(ctl, kCtlFlush), kFlushIntf);
+  };
+  const auto taken = [&]() -> const char * {
+    // The frame's end, and dsi_ctrl_timing_db_update()'s longest wait after it.
+    Frames edge;
+    const bool ended = waitFrameEdge(io, kLatchUs, &edge);
+    io.sleepMs(2);
+    for (unsigned l = 0; l < kPanelLinks; ++l) {
+      io.wr(dsiReg(l, kDsiTimingFlush), 0);
+      io.wr(dsiReg(l, kDsiTimingDb), 0);
+    }
+    if (!ended) return "no frame followed";
+    return waitFlush(io, ctl, kFlushIntf, kLatchUs) < 0 ? "the timing engines did not take the mode" : nullptr;
+  };
+  put(next, to);
   io.irqRestore(interrupts);
-
-  // The frame's end, and dsi_ctrl_timing_db_update()'s longest wait after it.
-  Frames edge;
-  const bool ended = waitFrameEdge(io, kLatchUs, &edge);
-  io.sleepMs(2);
-  for (unsigned l = 0; l < kPanelLinks; ++l) {
-    io.wr(dsiReg(l, kDsiTimingFlush), 0);
-    io.wr(dsiReg(l, kDsiTimingDb), 0);
+  const char *why = taken();
+  if (why) {   // else the next wake starts the engines with the words of the mode that was refused
+    put(now, from);
+    taken();
   }
-  if (!ended) return "no frame followed";
-  if (waitFlush(io, ctl, kFlushIntf, kLatchUs) < 0) return "the timing engines did not take the mode";
-  if (scanoutKbps(to) < scanoutKbps(from)) io.bandwidth(scanoutKbps(to));
-  return nullptr;
+  const uint32_t runs = scanoutKbps(why ? from : to);
+  if (runs < scanoutKbps(from) || runs < scanoutKbps(to)) io.bandwidth(runs);
+  return why;
 }
 
 // The engines' adaptive refresh (Qualcomm sde_hw_intf_avr_setup(), continuous): from here on a 1 in INTF_AVR_CONTROL stretches the

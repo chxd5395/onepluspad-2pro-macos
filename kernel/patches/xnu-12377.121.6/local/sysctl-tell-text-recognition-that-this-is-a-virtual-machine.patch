@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:28:26 +0800
+Subject: [PATCH] sysctl: tell text recognition that this is a virtual machine
+
+macOS's accurate text recognition compiles its models for the CPU on a
+virtual machine and otherwise for a Neural Engine alone. There is no
+such engine here, so the compile failed and Live Text, the search for
+text in Photos and every other user of it got an empty result.
+
+kern.hv_vmm_present now answers 1 to that library, found by the address
+its call returns to. Everyone else still reads 0: other system parts
+take a 1 for Apple's own virtual machine and expect its devices.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+index fb0b67c..deb540e 100644
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -29,6 +29,7 @@
+ #include <sys/sysctl.h>
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
++#include <vm/vm_shared_region_xnu.h>
+ #include <stdbool.h>
+ 
+ /* Translate hypercall error code to syscall error code */
+@@ -132,6 +133,15 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
+ 	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
+ }
+ 
++/*
++ * TextRecognition's code in the shared cache of macOS 27.3.1 (26C91). The library compiles its models for the CPU on a virtual
++ * machine and otherwise for a Neural Engine alone, without asking whether there is one: the compile fails, and every accurate text
++ * recognition returns nothing. This system does run under a hypervisor (Gunyah); the other readers
++ * take a yes for Apple's own virtual machine, with its paravirtual devices, so only this library gets it.
++ */
++#define TEXT_RECOGNITION_START  0x1c2200000ULL
++#define TEXT_RECOGNITION_SIZE   0x28f3c4ULL
++
+ static int
+ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+     __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -141,6 +151,7 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+ #if defined(__arm64__)
+ 	extern int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize );
+ 	(void) IODTGetDefault("vmm-present", &vmm_present, sizeof(vmm_present));
++	vmm_present = vmm_present || vm_shared_region_caller_in(TEXT_RECOGNITION_START, TEXT_RECOGNITION_SIZE);
+ #elif defined(__x86_64__)
+ 	extern boolean_t cpuid_vmm_present(void);
+ 	vmm_present = cpuid_vmm_present();
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 5346f86..7cf9208 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -53,6 +53,7 @@
+ 
+ #include <debug.h>
+ 
++#include <kern/backtrace.h>
+ #include <kern/ipc_tt.h>
+ #include <kern/kalloc.h>
+ #include <kern/thread_call.h>
+@@ -4125,6 +4126,18 @@ vm_shared_region_is_reslide(__unused struct task *task)
+ 	return is_reslide;
+ }
+ 
++/*
++ * Whether the function that called the system call's libsystem wrapper lies in this range of the shared cache (unslid addresses).
++ */
++bool
++vm_shared_region_caller_in(uint64_t start, uint64_t size)
++{
++	uintptr_t frames[2] = {0};   /* the system call, the wrapper's return address */
++	const uint32_t slide = current_task()->task_shared_region_slide;
++
++	return slide != (uint32_t)-1 && backtrace_user(frames, 2, NULL, NULL) == 2 && frames[1] - slide - start < size;
++}
++
+ /*
+  * This is called from powermanagement code to let kernel know the current source of power.
+  * 0 if it is external source (connected to power )
+diff --git a/osfmk/vm/vm_shared_region_xnu.h b/osfmk/vm/vm_shared_region_xnu.h
+index 7755e99..4b3f0b7 100644
+--- a/osfmk/vm/vm_shared_region_xnu.h
++++ b/osfmk/vm/vm_shared_region_xnu.h
+@@ -240,6 +240,7 @@ extern kern_return_t vm_shared_region_sliding_valid(uint32_t slide);
+ extern void vm_commpage_init(void);
+ extern void vm_commpage_text_init(void);
+ extern void vm_shared_region_reslide_stale(boolean_t driverkit);
++extern bool vm_shared_region_caller_in(uint64_t start, uint64_t size);
+ extern kern_return_t vm_shared_region_update_task(
+ 	struct task *task,
+ 	struct vm_shared_region *shared_region,

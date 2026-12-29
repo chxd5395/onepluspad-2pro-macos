@@ -295,6 +295,18 @@ int main()
           events.codes[2] == 2 && events.codes[3] == 3);
     events = associationEvents(open, failed, false);
     CHECK(events.count == 3 && events.codes[0] == 4 && events.codes[1] == 2 && events.codes[2] == 3);
+
+    // An enterprise network is up at association and not again with its keys.
+    for (const uint8_t auth : {SM8750_WIFI_AUTH_WPA2_ENTERPRISE, SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256}) {
+      pending.authType = open.authType = auth;
+      CHECK(associationUp(pending));
+      events = associationEvents(old, pending, false);
+      CHECK(events.count == 4 && events.codes[0] == 9 && events.codes[1] == 4 &&
+            events.codes[2] == 2 && events.codes[3] == 3);
+      open.result = pending.result;
+      CHECK(associationEvents(pending, open, false).count == 0);
+      CHECK(associationLinkDownEvent(pending, Association{}));
+    }
   }
 
   // Post-size checks include both BSD vectors and the 24-byte kernel header.

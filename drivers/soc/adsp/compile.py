@@ -11,11 +11,13 @@ common = repo / 'drivers/common'
 work = Path('/build/adsp')
 work.mkdir(exist_ok=True)
 drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
+config = drivers['BOARD']['CONFIG']
+values = {'soccp_sdam_offset': 0, **config['adsp'], 'sdam_ppid': config['boot']['stage0']['sdam_ppid']}
 (work / 'ErhaiAdspBoard.h').write_text('\n'.join([
     '// SPDX-License-Identifier: BSD-2-Clause-Patent',
-    '// Generated from board.toml [adsp].',
+    '// Generated from board.toml [adsp] and [boot.stage0].',
     '#pragma once',
-    *(f'#define ERHAI_ADSP_{key.upper()} {value:#x}ULL' for key, value in drivers['BOARD']['CONFIG']['adsp'].items()),
+    *(f'#define ERHAI_ADSP_{key.upper()} {value:#x}ULL' for key, value in values.items()),
     '']))
 sources = ['Sm8750Adsp.cpp', 'Sm8750AdspFirmware.c', 'QcomGlink.c', 'QcomQmp.c', 'QcomRpmh.c', 'QcomSmem.c', 'QcomSmp2p.c',
            'Sm8750Qrtr.c', 'QcomQrtr.c', 'QrtrPorts.c']

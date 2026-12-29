@@ -40,6 +40,16 @@ inline int touchpadDisabled(const uint8_t *d,unsigned n) {
 inline int touchpadStatus(const uint8_t *d,unsigned n) {
     return n>=3 && d[0]==0x0c && d[1]==1 ? d[2] : -1;
 }
+// The cover's battery, 3b 04 0e 02 level state (vendor handle_battery_info): percent, and the charge state in bits 4 and 5.
+struct CoverBattery {
+    int percent=-1, charge=-1;
+    bool operator!=(const CoverBattery &o) const { return percent!=o.percent || charge!=o.charge; }
+};
+inline bool batteryStatus(const uint8_t *d,unsigned n,CoverBattery &out) {
+    if(n<4 || d[0]!=0x0e || d[1]!=2 || d[2]>100) return false;
+    out={d[2],(d[3]>>4)&3};
+    return true;
+}
 // General command 0x3a, sub-command 0x11 with 0: switch the touchpad on.
 constexpr uint8_t touchpadOn[3]={0x11,0x01,0x00};
 struct Parser {

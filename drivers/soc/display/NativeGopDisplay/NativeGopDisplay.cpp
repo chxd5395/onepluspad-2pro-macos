@@ -159,7 +159,6 @@ static constexpr size_t kHardwarePowered = 8660;
 static constexpr size_t kVsyncClients = 0x2078;
 // 27.0.1's kSwapInfoHeld (+7634) is AppleParavirtDisplay's own field in the family's tail padding (no family function touches it,
 // and a NativeGopDisplay never writes it: always 0 there); in 27.3's larger instance that place is the family's. Not read: never held.
-static constexpr size_t kSwapInfoTime = 264;
 static constexpr size_t kHardwareStarted = 140;
 // IOMFBSwapIORequest
 static constexpr size_t kSwapLayers = 1144;
@@ -376,11 +375,12 @@ private:
     static void unplugged(void *);
     void plug_gated(const Sm8750DpDisplay &);
     void unplug_gated();
-    void setExternalMode_gated(const Sm8750DpDisplay::Mode &);
+    void setExternalMode_gated();
     void setRefresh_gated(uint32_t hz);
+    IOReturn selectExternal(unsigned int timingID);
     IOReturn selectMode_gated(unsigned int timingID);
     IOReturn publishMode(unsigned int timingID);
-    void askDisplayPort(Sm8750DpDisplayOp, bool on = false);
+    IOReturn askDisplayPort(Sm8750DpDisplayOp, bool on = false, const Sm8750DpuTiming *timing = nullptr);
     void flipExternal(const Job &, bool finished, bool covered, bool *settled);
     void countShown(const Job &, bool latched, uint64_t latchAbs);
     void releaseLayers();
@@ -442,7 +442,6 @@ private:
     void noteLayers(const gopcompose::SwapLayers &, uint32_t swapID);
     static void jobDoneAction(OSObject *, IOInterruptEventSource *, int);
     bool createDisplayAttributes();
-    void drawBars();
     static void vblFired(OSObject *, IOTimerEventSource *);
 
     struct SwapInfo {   // IOMobileFramebufferLegacy::SwapInfoBlob as AppleParavirtDisplay fills it (48 bytes)
@@ -452,7 +451,14 @@ private:
     static_assert(sizeof(SwapInfo) == 48, "IOMobileFramebufferLegacy::SwapInfoBlob");
     static constexpr unsigned kSwapInfoRing = 6;
 
-    PE_Video fVideo;
+    volatile uint64_t fSize = 0;   // the mode's width << 32 | height in one word: the copy thread reads it while an external mode changes
+    void setSize(uint32_t width, uint32_t height) {__atomic_store_n(&fSize, uint64_t(width) << 32 | height, __ATOMIC_RELEASE);}
+    gopexternal::Size modeSize() const
+    {
+        const uint64_t size = __atomic_load_n(&fSize, __ATOMIC_ACQUIRE);
+        return {uint32_t(size >> 32), uint32_t(size)};
+    }
+    PE_Video fVideo;   // the panel's
     uint64_t fVideoPhys;
     IOMemoryMap *fScanoutMap;
     uint8_t *fScanout;
@@ -687,6 +693,11 @@ private:
     IOInterruptEventSource *fVsyncEvent = nullptr;
     bool fDpuVsyncRegistered = false;
     bool fHwVsyncLive = false;
+#if NATIVE_GOP_IOMFB_ABI == 2
+    // We dispatch VBL ourselves, bypassing IOMobileFramebufferLegacy::note_vbl_ISR. Like that ISR,
+    // sample get_current_absolute_time at the edge for FrameInfo, independently of VSync subscribers.
+    uint64_t fFrameVblCont = 0;
+#endif
     volatile uint64_t fVsyncAbs = 0;
     volatile uint64_t fVsyncPrevAbs = 0;
     volatile uint64_t fVsyncSeq = 0;
@@ -818,18 +829,8 @@ bool NativeGopDisplay::readFramebuffer()
     if (size && fVideo.v_rowBytes * fVideo.v_height > size)
         GOPLOG("the framebuffer (%lu bytes) is larger than the ADT's region (%llu bytes)\n",
               fVideo.v_rowBytes * fVideo.v_height, size);
+    setSize(uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
     return true;
-}
-
-// Eight vertical bars, white yellow cyan green magenta red blue black (boot-arg native-gop-display-bars=1): the channel order checks.
-void NativeGopDisplay::drawBars()
-{
-    static const uint32_t colors[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
-    for (unsigned long y = 0; y < fVideo.v_height; y++) {
-        auto *row = reinterpret_cast<volatile uint32_t *>(fScanout + y * fVideo.v_rowBytes);
-        for (unsigned long x = 0; x < fVideo.v_width; x++)
-            row[x] = colors[x * 8 / fVideo.v_width];
-    }
 }
 
 bool NativeGopDisplay::startPanel(IOService *provider)
@@ -1009,45 +1010,7 @@ bool NativeGopDisplay::startPanel(IOService *provider)
     }
     fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
     GOPLOG("framebuffer mapped write-combined at %p (%lu bytes)\n", fScanout, fVideo.v_rowBytes * fVideo.v_height);
-    // The panel until WindowServer's first frame (GopCompose.h startPlan): a verbose boot's text console keeps the framebuffer as it
-    // drew it (it repaints only what changes, so a colour under it stays around the text, crossed by lines: the bluish background of
-    // 2026-11-12), a graphics boot's is cleared to black; native-gop-display-fill=0xRRGGBB paints a colour, -bars=1 the colour bars.
-    // The boot console stops drawing at WindowServer's first frame.
-    unsigned bars = 0;
-    PE_parse_boot_argn("native-gop-display-bars", &bars, sizeof(bars));
-    uint32_t fillRgb = 0;
-    const bool fillGiven = PE_parse_boot_argn("native-gop-display-fill", &fillRgb, sizeof(fillRgb));
-    int verbose = 0;
-    uint32_t vcText = 0;
-    PE_parse_boot_argn("-v", &verbose, sizeof(verbose));
-    PE_parse_boot_argn("vc-text", &vcText, sizeof(vcText));
-    const bool textConsole = gopcompose::textConsole(fVideo.v_display, verbose != 0, vcText);
-    const gopcompose::StartPlan plan = gopcompose::startPlan(bars != 0, fillGiven, fillRgb, textConsole);
-    if (plan.kind == gopcompose::StartFill::Bars) {
-        drawBars();
-    } else if (plan.kind != gopcompose::StartFill::Keep) {
-        for (unsigned long y = 0; y < fVideo.v_height; y++) {
-            auto *row = reinterpret_cast<volatile uint32_t *>(fScanout + y * fVideo.v_rowBytes);
-            for (unsigned long x = 0; x < fVideo.v_width; x++)
-                row[x] = plan.pixel;
-        }
-    }
-    switch (plan.kind) {
-    case gopcompose::StartFill::Bars:
-        GOPLOG("framebuffer shows the colour bars\n");
-        break;
-    case gopcompose::StartFill::Colour:
-        GOPLOG("framebuffer filled with #%06x (native-gop-display-fill)%s\n", plan.pixel & 0xffffff,
-               textConsole ? "; the verbose console's text is drawn over it, around which the colour stays" : "");
-        break;
-    case gopcompose::StartFill::Keep:
-        GOPLOG("framebuffer left to the boot console's text (%s) until WindowServer's first frame\n",
-               verbose ? "-v" : vcText ? "vc-text" : "no graphics mode");
-        break;
-    case gopcompose::StartFill::Black:
-        GOPLOG("framebuffer cleared to black\n");
-        break;
-    }
+    // Until WindowServer's first frame XNU alone draws on it, its text or its progress meter: a fill here would cut into either.
     unsigned shot = 0;
     fShotEnabled = PE_parse_boot_argn("native-gop-display-shot", &shot, sizeof shot) && shot == 1;
     fShotRegistered = false;
@@ -1060,7 +1023,7 @@ bool NativeGopDisplay::startPanel(IOService *provider)
 bool NativeGopDisplay::startExternal()
 {
     fExternal = gopexternal::nothing(kTimingID);
-    setExternalMode_gated(fExternal.modes[0]);
+    setExternalMode_gated();
     fDefer = gopcompose::kDeferAlways;
     fCursorMode = 1;
     fVblDarkStop = fVblIdleStop = true;
@@ -1199,22 +1162,24 @@ bool NativeGopDisplay::displayPortFound(void *target, void *, IOService *service
     return true;
 }
 
-void NativeGopDisplay::askDisplayPort(Sm8750DpDisplayOp op, bool on)
+IOReturn NativeGopDisplay::askDisplayPort(Sm8750DpDisplayOp op, bool on, const Sm8750DpuTiming *timing)
 {
     static constexpr Sm8750DpClient client = {plugged, unplugged};
     if (!fDisplayPort || (op != kSm8750DpAttach && !fPlugged))
-        return;
+        return kIOReturnNotAttached;
     Sm8750DpDisplayRequest request = {};
     request.size = sizeof(request);
     request.version = kSm8750DpDisplayVersion;
     request.op = op;
     request.on = on;
-    request.timing = fExternal.modes[fExternal.current].timing;
+    if (timing)
+        request.timing = *timing;
     request.client = &client;
     request.context = this;
     const IOReturn result = fDisplayPort->callPlatformFunction(kSm8750DpDisplayFunction, false, &request, nullptr, nullptr, nullptr);
     if (result != kIOReturnSuccess)
         GOPLOG("external display: " kSm8750DpClass " refused request %u (%#x)\n", op, result);
+    return result;
 }
 
 // Sm8750Dp's thread.
@@ -1238,12 +1203,18 @@ void NativeGopDisplay::unplugged(void *context)
 
 void NativeGopDisplay::plug_gated(const Sm8750DpDisplay &display)
 {
-    if (!fPlugged) {
-        fExternal = display;
-        const Sm8750DpDisplay::Mode &mode = fExternal.modes[fExternal.current];
-        setExternalMode_gated(mode);
+    fExternal = display;
+    const Sm8750DpDisplay::Mode &mode = fExternal.modes[fExternal.current];
+    setExternalMode_gated();
+    if (fPlugged) {
+        publishMode(mode.id);
+        iomfbSetDisplayRefreshProperties(this);
+    } else {
         if (!createDisplayAttributes())
             return;
+#if NATIVE_GOP_IOMFB_ABI == 2
+        __atomic_store_n(&fFrameVblCont, 0ull, __ATOMIC_RELEASE);
+#endif
         fPlugged = true;
         hotPlug_notify(1);
         GOPLOG("external display: %s %s plugged in, %u modes, %ux%u at %u Hz\n", display.vendor, display.name, display.count,
@@ -1269,11 +1240,10 @@ void NativeGopDisplay::unplug_gated()
     GOPLOG("external display: unplugged after %llu frames\n", fPresented);
 }
 
-void NativeGopDisplay::setExternalMode_gated(const Sm8750DpDisplay::Mode &mode)
+void NativeGopDisplay::setExternalMode_gated()
 {
-    fExternal.current = uint32_t(&mode - fExternal.modes);
-    fVideo.v_width = mode.timing.width;
-    fVideo.v_height = mode.timing.height;
+    const Sm8750DpDisplay::Mode &mode = fExternal.modes[fExternal.current];
+    setSize(mode.timing.width, mode.timing.height);
     fWidthMM = fExternal.widthMm;
     fHeightMM = fExternal.heightMm;
     setRefresh_gated(gopexternal::hertz(mode));
@@ -1387,35 +1357,23 @@ void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
             display->fVBLLateMaxNs = late;
     }
     if (!display->fHwVsyncLive) {
+#if NATIVE_GOP_IOMFB_ABI == 2
+        __atomic_store_n(&display->fFrameVblCont, display->get_current_absolute_time(), __ATOMIC_RELEASE);
+#endif
         display->dispatchVsyncNotify(now, display->effectivePeriodAbs());
         display->recordVblankEdge(now, display->fTickRuns);
     }
     display->swap_begin_gated();
 }
 
-// AppleParavirtDisplay::clean_queue_gated: whether a queued swap is ready to be programmed.
+// AppleParavirtDisplay::clean_queue_gated: whether a queued swap is ready to be programmed. The family's passes for obsolete, no-op and
+// dummy swaps are left out: they compare with the last completed swap, and up to 16 are ahead of it.
 bool NativeGopDisplay::clean_queue_gated()
 {
     if (at<IOMFBSwapIORequest *>(this, kCurrentSwap) || !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         return false;
-    uint32_t queued[32];
-    unsigned count = 0;
-    for (IOMFBSwapIORequest *it = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst); it && count < 32; it = at<IOMFBSwapIORequest *>(it, kSwapNext))
-        queued[count++] = at<uint32_t>(it, kSwapID);
-    const bool obsolete = dropObsoleteSwaps_gated();
-    if (!obsolete) {
-        dropNoOpSwaps_gated();
-        dropAbortedSwaps_gated(false);
-        dropDummySwaps_gated();
-    }
-    for (unsigned i = 0; i < count; i++) {   // what the family dropped from its queue finished
-        bool kept = false;
-        for (IOMFBSwapIORequest *it = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst); it && !kept; it = at<IOMFBSwapIORequest *>(it, kSwapNext))
-            kept = at<uint32_t>(it, kSwapID) == queued[i];
-        if (!kept)
-            finishSwap(queued[i]);
-    }
-    return !obsolete && at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
+    dropAbortedSwaps_gated(false);
+    return at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
 }
 
 // AppleParavirtDisplay::swap_begin_gated: the family calls it when a swap is submitted, the VBL timer every refresh.
@@ -1773,6 +1731,9 @@ void NativeGopDisplay::dpuVsyncDisable()
 void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq)
 {
     auto *self = static_cast<NativeGopDisplay *>(context);
+#if NATIVE_GOP_IOMFB_ABI == 2
+    __atomic_store_n(&self->fFrameVblCont, self->get_current_absolute_time(), __ATOMIC_RELEASE);
+#endif
     const uint64_t prev = __atomic_load_n(&self->fVsyncAbs, __ATOMIC_RELAXED);
     uint32_t deltaUs = 0;
     if (prev && tsAbs > prev) {
@@ -1854,7 +1815,7 @@ void NativeGopDisplay::reconcileIdle_gated()
     IOLockUnlock(lock);
 }
 
-// The family completed or dropped swapID (notify_swap_done_gated, clean_queue_gated) or aborted it (abort_swap_gated).
+// The family completed swapID (notify_swap_done_gated) or aborted it (abort_swap_gated).
 void NativeGopDisplay::finishSwap(uint32_t swapID)
 {
     IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
@@ -2076,6 +2037,9 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     }
     if (on == fDisplayOn)
         return kIOReturnSuccess;
+#if NATIVE_GOP_IOMFB_ABI == 2
+    __atomic_store_n(&fFrameVblCont, 0ull, __ATOMIC_RELEASE);
+#endif
     fDisplayOn = on;
     __atomic_store_n(&at<uint32_t>(this, kHardwarePowered), uint32_t(on), __ATOMIC_RELEASE);
     GOPLOG("%sdisplay %s\n", isExternal() ? "external " : "", on ? "on" : "off");
@@ -2288,7 +2252,8 @@ void NativeGopDisplay::program_hardware_gated()
         uint32_t dirty[4];
         memcpy(dirty, reinterpret_cast<const uint8_t *>(swap) + kSwapDirtyRegion, sizeof(dirty));
         const bool valid = at<uint8_t>(swap, kSwapDirtyValid) & 1;
-        layers.dirty = gopcompose::dirtyRegion(valid, dirty, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+        const gopexternal::Size mode = modeSize();
+        layers.dirty = gopcompose::dirtyRegion(valid, dirty, mode.width, mode.height);
         fPeriodFrames++;
         if (layers.dirty.known) {
             fDirtyFrames++;
@@ -2490,11 +2455,11 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
     if (fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr) != kIOReturnSuccess)
         return false;
     const bool idle = isExternal() && request->result == kSm8750DpuFlipPaused;
+    const bool copies = !isExternal() && !request->flagsRowBytes;
     if ((surface || keepBase) && request->result != kSm8750DpuFlipShown && !idle && fRefusals++ < 8)
         GOPLOG("flip refused (%s): %llux%llu row %llu format %#x%s; %s\n", sm8750DpuFlipResultName(request->result),
               request->width, request->height, request->rowBytes, request->format, keepBase ? " (cursor-only)" : "",
-              isExternal() ? "external display, tried again at the next tick"
-                           : request->flagsRowBytes ? "compressed, so tried again at the next ticks" : "copied");
+              copies ? "copied" : sm8750DpuFlipPasses(request->output, request->result) ? "tried again at the next tick" : "left out");
     return request->result == kSm8750DpuFlipShown;
 }
 
@@ -2666,7 +2631,8 @@ NativeGopDisplay::Pointer NativeGopDisplay::pointerOf(const Job &job)
     const Rect glyph = o.glyph;
     if (!gopscale::sameSize(geometry))
         scalePointer(p, geometry);
-    p.onPanel = gopcompose::overlayOnPanel(o, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+    const gopexternal::Size mode = modeSize();
+    p.onPanel = gopcompose::overlayOnPanel(o, mode.width, mode.height);
     if ((width != fGlyphW || height != fGlyphH || !(glyph == fGlyphLogged)) && fCursorLogs < 8) {   // the first few shapes
         fCursorLogs++;
         fGlyphW = uint32_t(width);
@@ -2702,7 +2668,7 @@ void NativeGopDisplay::scalePointer(Pointer &p, const gopcompose::BaseGeometry &
         invalidateRows(rows, 0, rows.width, first.lo, int64_t(last.hi) + 1);
         __asm__ volatile("dsb sy" ::: "memory");
     }
-    gopscale::scaleGlyph(static_cast<uint32_t *>(buffer->getBytesNoCopy()), kPointerMax, part, rows, geometry, scratch);
+    gopscale::scaleGlyph(static_cast<uint32_t *>(buffer->getBytesNoCopy()), kPointerMax, part, p.overlay.glyph, rows, geometry, scratch);
     IOFree(scratch, scratchBytes);
     fPointerNext = (fPointerNext + 1) % kPointerBuffers;
     p.scaled = buffer;
@@ -2784,6 +2750,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
                                            gopcompose::damageAllowed(fDamageMode && !fDamageAuditOff, frameCovered, fullDue),
                                            fHwCursor);
     Sm8750DpuFlipRequest request{};
+    request.result = kSm8750DpuFlipPaused;   // until it is offered
     bool copied = false, latched = false;
     if (plan.tryFlip) {
         erhaiTrace(fTrace, kErhaiTraceFlipRequest, uint32_t(job.content));
@@ -2813,8 +2780,9 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
         else if (plan.damage && !plan.count)
             fDamageNothing++;
     }
-    if (!*flipped && plan.count && base && compressed(base)) {   // the frame before stays; the next tick offers this one again
-        __atomic_store_n(&fUnfinished, true, __ATOMIC_RELEASE);
+    if (!*flipped && plan.count && base && compressed(base)) {   // not to be copied: the frame before stays
+        fPanel.current = false;
+        __atomic_store_n(&fUnfinished, sm8750DpuFlipPasses(kSm8750DpuPanel, request.result), __ATOMIC_RELEASE);
         return;
     }
     if (!*flipped && plan.count && compose(plan, job, base, pointer, &copied)) {   // a refresh a swap cut short
@@ -2884,23 +2852,24 @@ void NativeGopDisplay::presented(uint64_t content, bool latched, uint32_t what, 
     setProperty("frames-copied", fPresentedCopies, 64);
 }
 
-// One job of the external display: on it, or offered again at the next tick while the frame before stays.
+// One job of the external display: on it, or the frame before stays. Black is not offered twice: no surface is left that a retry could hold.
 void NativeGopDisplay::flipExternal(const Job &job, bool finished, bool covered, bool *settled)
 {
     IOSurface *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
     Sm8750DpuFlipRequest request{};
     request.result = kSm8750DpuFlipPaused;
     if (finished) {
-        const uint32_t width = uint32_t(fVideo.v_width), height = uint32_t(fVideo.v_height);
+        const gopexternal::Size mode = modeSize();
         const Pointer pointer = pointerOf(job);
-        const auto geometry = base ? gopscale::resolve(job.geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)), width, height)
+        const auto geometry = base ? gopscale::resolve(job.geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)),
+                                                       mode.width, mode.height)
                                    : gopcompose::BaseGeometry{};
         if (dpuFlip(base, &request, covered, &geometry, job.kind == Job::kCursor, &pointer)) {
             fFlips++;
             if (request.latched)
                 countShown(job, true, request.latchTimeAbs);
         }
-        *settled = gopexternal::settled(base != nullptr, request.result);
+        *settled = !base || !sm8750DpuFlipPasses(kSm8750DpuExternal, request.result);
     }
     __atomic_store_n(&fUnfinished, !*settled, __ATOMIC_RELEASE);
 }
@@ -3943,8 +3912,8 @@ bool NativeGopDisplay::createDisplayAttributes()
         return false;
     }
     const Sm8750DpuTiming &preferred = fExternal.modes[0].timing;
-    const uint32_t width = isExternal() ? preferred.width : static_cast<uint32_t>(fVideo.v_width);
-    const uint32_t height = isExternal() ? preferred.height : static_cast<uint32_t>(fVideo.v_height);
+    const uint32_t width = isExternal() ? preferred.width : modeSize().width;
+    const uint32_t height = isExternal() ? preferred.height : modeSize().height;
     const gopexternal::Size source = isExternal() ? gopexternal::largest(fExternal)
                                                   : gopexternal::Size{sm8750dpu::kRenderMaxWidth, sm8750dpu::kRenderMaxHeight};
     bool done = false;
@@ -4001,10 +3970,13 @@ bool NativeGopDisplay::createDisplayAttributes()
                 break;
         } else {
             const uint64_t productID = fBuiltin ? sm8750dpu::kBuiltinProductId : sm8750dpu::kProductId;
+            OSSharedPtr<IORegistryEntry> tablet(IORegistryEntry::fromPath("/product", gIODTPlane), OSNoRetain);
+            OSSharedPtr<OSObject> named(tablet ? tablet->copyProperty("product-name") : nullptr, OSNoRetain);
+            const OSData *name = OSDynamicCast(OSData, named.get());   // a string with its NUL
             if (!(appendString(product, "ManufacturerID", "OPL") && appendNumber(product, "LegacyManufacturerID", 0x3e0c) &&
                   appendNumber(product, "ProductID", productID, fBuiltin ? 64 : 32) &&
                   appendNumber(product, "SerialNumber", width << 16 | height) &&
-                  appendString(product, "ProductName", sm8750dpu::kProductName) &&
+                  appendString(product, "ProductName", name && name->getLength() ? static_cast<const char *>(name->getBytesNoCopy()) : "") &&
                   appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
                 break;
         }
@@ -4093,8 +4065,8 @@ bool NativeGopDisplay::createDisplayAttributes()
     OSSafeReleaseNULL(timings);
     OSSafeReleaseNULL(timingColors);
     OSSafeReleaseNULL(color);
-    if (!done || set_digital_out_mode(kColorID, isExternal() ? fExternal.modes[fExternal.current].id : fTimingID) != kIOReturnSuccess) {
-        GOPLOG("createDisplayAttributes failed (%s)\n", done ? "set_digital_out_mode" : "an element or a property");
+    if (!done || publishMode(isExternal() ? fExternal.modes[fExternal.current].id : fTimingID) != kIOReturnSuccess) {
+        GOPLOG("createDisplayAttributes failed (%s)\n", done ? "its mode" : "an element or a property");
         return false;
     }
     GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); %s; yuv=0\n",
@@ -4123,7 +4095,9 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
 {
     if (colorID != kColorID)
         return kIOReturnBadArgument;
-    if (!isExternal() && timingID != fTimingID) {
+    if (isExternal())
+        return selectExternal(timingID);
+    if (timingID != fTimingID) {
         const uintptr_t mode = timingID - kTimingID;
         if (mode >= kPanelModes)
             return kIOReturnBadArgument;
@@ -4142,32 +4116,39 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
     }, this, reinterpret_cast<void *>(uintptr_t(timingID)));
 }
 
-// The panel runs in the mode by now. An external display is black until the stream runs in it, and plug_gated() brings the first frame then.
+// The panel runs in the mode by now, or takes it as it wakes.
 IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
 {
-    if (isExternal()) {
-        const Sm8750DpDisplay::Mode *mode = gopexternal::findMode(fExternal, timingID);
-        if (!mode)
-            return kIOReturnBadArgument;
-        if (mode == &fExternal.modes[fExternal.current])
-            return publishMode(timingID);
-        setExternalMode_gated(*mode);
-        askDisplayPort(kSm8750DpSelect);
-    } else {
-        if (timingID == fTimingID)
-            return publishMode(timingID);
-        setRefresh_gated(sm8750dpu::kModes[timingID - kTimingID].hz);
-    }
+    if (timingID == fTimingID)
+        return publishMode(timingID);
+    setRefresh_gated(sm8750dpu::kModes[timingID - kTimingID].hz);
     const IOReturn result = publishMode(timingID);
     return iomfbSetDisplayRefreshProperties(this) ? result : kIOReturnNoResources;
 }
 
+// Outside the gate too: Sm8750Dp answers once the display runs in the mode, and plug_gated() took it over before that, or once the one
+// before runs on.
+IOReturn NativeGopDisplay::selectExternal(unsigned int timingID)
+{
+    Sm8750DpuTiming timing;
+    const IOReturn asked = getWorkLoop()->runAction([](OSObject *owner, void *id, void *wanted, void *, void *) -> IOReturn {
+        const Sm8750DpDisplay &display = static_cast<NativeGopDisplay *>(owner)->fExternal;
+        const Sm8750DpDisplay::Mode *mode = gopexternal::findMode(display, unsigned(reinterpret_cast<uintptr_t>(id)));
+        if (!mode)
+            return kIOReturnBadArgument;
+        *static_cast<Sm8750DpuTiming *>(wanted) = mode->timing;
+        return mode == &display.modes[display.current] ? kIOReturnSuccess : kIOReturnNotReady;
+    }, this, reinterpret_cast<void *>(uintptr_t(timingID)), &timing);
+    return asked == kIOReturnNotReady ? askDisplayPort(kSm8750DpSelect, false, &timing) : asked;
+}
+
 IOReturn NativeGopDisplay::publishMode(unsigned int timingID)
 {
-    at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
-    at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
-    setProperty("DisplayWidth", fVideo.v_width, 32);
-    setProperty("DisplayHeight", fVideo.v_height, 32);
+    const gopexternal::Size mode = modeSize();
+    at<uint32_t>(this, kDisplayWidth) = mode.width;
+    at<uint32_t>(this, kDisplayHeight) = mode.height;
+    setProperty("DisplayWidth", mode.width, 32);
+    setProperty("DisplayHeight", mode.height, 32);
     __atomic_store_n(&fTimingID, timingID, __ATOMIC_RELEASE);
     if (!setProperty("DPTimingModeId", timingID, 32))
         return kIOReturnNoResources;
@@ -4200,7 +4181,7 @@ IOReturn NativeGopDisplay::get_block(task *, unsigned int block, unsigned int of
 // which this provider is not), in integer arithmetic.
 IOReturn NativeGopDisplay::get_dot_pitch(unsigned int *pitch)
 {
-    *pitch = gopdisplay::dotsPerInch(static_cast<uint32_t>(fVideo.v_width), fWidthMM);
+    *pitch = gopdisplay::dotsPerInch(modeSize().width, fWidthMM);
     return *pitch ? kIOReturnSuccess : kIOReturnUnsupported;   // 0: an external display that names no size
 }
 
@@ -4382,14 +4363,18 @@ IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInf
         return kIOReturnUnsupported;
     }
 #if NATIVE_GOP_IOMFB_ABI == 2
+    const uint64_t presentation = fDisplayOn && (!isExternal() || fPlugged)
+        ? __atomic_load_n(&fFrameVblCont, __ATOMIC_ACQUIRE) : 0;
     if (swapID) {
         const uint64_t shownAbs = fPendingRelbufAbs ? fPendingRelbufAbs : mach_absolute_time();
         (void)iomfbRelbufInfoDispatch(this, swapID, shownAbs, shownAbs);
     }
+#else
+    const uint64_t presentation = at<uint64_t>(this, kSwapInfoTime);
 #endif
     fPendingRelbufAbs = 0;
     SwapInfo *info = &fSwapInfo[fSwapInfoWrite];
-    *info = {swapID, {at<uint64_t>(this, kSwapInfoTime), 0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
+    *info = {swapID, {presentation, 0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
     if (swapInfoHeld(this)) {
         fSwapInfoWrite = (fSwapInfoWrite + 1) % kSwapInfoRing;
         return kIOReturnSuccess;

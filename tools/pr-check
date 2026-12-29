@@ -122,7 +122,7 @@ tests_run = 0
 def git(*args, check=True):
     result = subprocess.run(['git', '-C', ROOT, *args], capture_output=True, text=True, errors='replace')
     if check and result.returncode:
-        sys.exit(f'pr-check: git {" ".join(args)}: {result.stderr.strip()}')
+        sys.exit(f'pr-check: git {" ".join(map(str, args))}: {result.stderr.strip()}')
     return result.stdout if result.returncode == 0 else None
 
 
@@ -628,9 +628,9 @@ def check_lines(rev, short, files, pins, imported=False):
                     and (not inner_target or not is_test(inner_target))
                     and Path(inner_target or path).suffix in C_FAMILY
                     and UNTIMED_ASSERT_W.search(body)):
-                report('FAIL', 'arch', where,
-                       'untimed assert_wait() in driver code; '
-                       'use assert_wait_deadline() or assert_wait_timeout() with a cited hardware timeout')
+                report('CHECK', 'arch', where,
+                       'untimed assert_wait() in driver code: right only for a thread that waits for work; '
+                       'a wait on hardware takes assert_wait_deadline() or assert_wait_timeout() with a cited timeout')
             if not body.strip() and CODE_COMMENT.match(comment.rstrip('*/ ')):
                 report('CHECK', 'dead', where, f'comment "{comment}" reads like commented-out code')
             hits = [m[0].rstrip('( ') for m in SLEEP_CALL.finditer(body) if nonzero(arguments(body, m.end()))]

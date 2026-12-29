@@ -709,7 +709,9 @@ Native peripheral and display integration:
   (drivers/common/crypto/ORIGIN.toml):
   drivers/common/crypto holds NativeAES.cpp, OriginalAESABI.h and LICENSE of
   that revision, replacing the older copy from UniXNU-xiaomipad8pro, and its
-  local changes add UID1-derived FairPlay selectors 0x89c and 0x89d.
+  local changes add UID1-derived FairPlay selectors 0x89c and 0x89d. The
+  per-device wrapping key of selector 0x899 there is by huanmeng (zus12873),
+  https://github.com/UniXNU/SoftwareAES/pull/3.
 
 Measuring tools
   userland/bench/snapdragon-hackintosh holds, at their upstream paths,

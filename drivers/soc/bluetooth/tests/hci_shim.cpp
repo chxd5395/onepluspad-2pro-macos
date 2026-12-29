@@ -840,6 +840,95 @@ static void testPlacementNewAndPassiveBle50()
   shim->~ErhaiBtHciShim();
 }
 
+static void testDirectScanCompletion()
+{
+  ErhaiBtHciShim shim;
+  Fifo in;
+  std::vector<std::vector<uint8_t>> tx;
+  std::vector<uint8_t> rx;
+  auto send = [&] {
+    tx.clear();
+    drainAllTx(shim, in, tx, rx);
+  };
+  auto reply = [&](std::vector<uint8_t> event) {
+    rx.clear();
+    for (auto b : event)
+      assert(shim.forwardRealRx(&b, 1, [&](const uint8_t *p, size_t n) {
+        rx.insert(rx.end(), p, p + n);
+        return n;
+      }) == 1);
+    assert(rx == event);
+  };
+  const std::initializer_list<uint8_t> start = {1, 0x42, 0x20, 6, 1, 0, 0, 0, 0, 0};
+  const std::initializer_list<uint8_t> stop = {1, 0x42, 0x20, 6, 0, 0, 0, 0, 0, 0};
+  const std::vector<uint8_t> ok = {4, 0x0e, 4, 1, 0x42, 0x20, 0};
+  for (bool extended : {false, true}) {
+    shim.resetController();
+    const uint8_t op = extended ? 0x42 : 0x0c;
+    for (bool on : {true, false}) {
+      for (uint8_t status : {0x0c, 0}) {
+        if (extended) in.push(on ? start : stop);
+        else in.push({1, op, 0x20, 2, uint8_t(on), 0});
+        send();
+        assert(tx.size() == 1 && shim.leScanActive != on);
+        reply({4, 0x0e, 4, 1, 0x01, 0x0c, 0});
+        assert(shim.leScanActive != on);
+        reply({4, 0x0e, 4, 1, op, 0x20, status});
+        assert(shim.leScanActive == (status ? !on : on));
+      }
+    }
+  }
+
+  // An unrelated frame can pass. The second scan and then SRS must use the preceding result.
+  in.push(start);
+  in.push({1, 1, 0x10, 0});
+  in.push(stop);
+  in.push({1, 0xd0, 0xfd, 11, 4, 1, 1, 0, 1, 1, 0, 0x60, 0, 0x30, 0});
+  send();
+  assert(tx.size() == 2 && tx[1][1] == 1 && !shim.hasTxWork(true));  // sleeps until the answer
+  reply(ok);
+  assert(shim.hasTxWork(true));
+  send();
+  assert(tx.size() == 1 && tx[0] == std::vector<uint8_t>(stop));
+  reply({4, 0x0e, 4, 1, 0x42, 0x20, 0x0c});
+  send();
+  assert(tx.size() == 1 && tx[0] == std::vector<uint8_t>(stop));
+
+  // A sent command survives close; an unsent one does not.
+  shim.resetController();
+  in.push(start);
+  send();
+  shim.resetSession();
+  reply(ok);
+  assert(shim.leScanActive);
+  in.push(stop);
+  assert(shim.pullFrame([&](uint8_t *dst, uint32_t n) { return in.take(dst, n); }) == 1);
+  shim.resetSession();
+  reply(ok);
+  assert(shim.leScanActive);
+
+  // A rejected scan can be held behind the advertising reply filter as the client closes.
+  in.push(stop);
+  std::vector<uint8_t> adv = {1, 0x36, 0x20, 25};
+  adv.resize(4 + 25);
+  in.push(adv.data(), adv.size());
+  send();
+  assert(tx.size() == 2);
+  const uint8_t reject[] = {4, 0x0f, 4, 0x0c, 1, 0x42, 0x20};
+  assert(shim.forwardRealRx(reject, sizeof(reject), [](const uint8_t *, size_t) { return 1; }) == sizeof(reject));
+  shim.resetSession();
+  in.push(stop);
+  send();
+  assert(tx.size() == 1 && shim.leScanActive);
+  reply(ok);
+  in.push(start);
+  send();
+  assert(tx.size() == 1);
+  shim.resetController();
+  reply(ok);
+  assert(!shim.leScanActive);
+}
+
 static void testSrsAtomicScanTranslation()
 {
   ErhaiBtHciShim shim;
@@ -873,6 +962,7 @@ static void testSrsAtomicScanTranslation()
   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0xe0, 0x01, 0x30, 0x00}));
   assert(shim.txPending());
   toCtrl.clear();
+  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
 
   // Feed an interleaved unrelated Command Complete (0x0c01), an Extended Adv Report (0x3e/0x0d),
   // an ACL packet, AND the 0x2041 Command Complete — split 1 byte at a time with 1-byte deliver backpressure!
@@ -903,12 +993,14 @@ static void testSrsAtomicScanTranslation()
   assert(rxOut.size() == 7u + 8u + 7u);  // all 3 unrelated packets intact, 0x2041 CC suppressed
   assert(std::memcmp(rxOut.data(), rxBurst.data(), rxOut.size()) == 0);
   assert(shim.rxAvailable() == 0u);  // not done yet; 0x2042 staged
+  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork());
 
   // Step 2: pullFrame emits staged 0x2042 (enable=1, fdup=1 -> periodic 0x02, 2.40 s / 2.56 s), STILL holding queued 0x1001!
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u);
   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0xf0, 0x00, 0x02, 0x00}));
   toCtrl.clear();
+  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
 
   // Feed 0x2042 Command Complete followed back-to-back by another ExtAdvReport
   const uint8_t cc2042AndAdv[] = {
@@ -929,6 +1021,7 @@ static void testSrsAtomicScanTranslation()
     return n;
   });
   assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x01}));
+  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork(true));
   // Trailing ExtAdvReport passes cleanly afterward
   rxOut.clear();
   assert(shim.forwardRealRx(cc2042AndAdv + c1, sizeof(cc2042AndAdv) - c1, [&](const uint8_t *p, size_t n) {
@@ -1146,15 +1239,22 @@ static void testSrsAtomicScanTranslation()
     return n;
   });
   assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x29, 0xfe, 0x00}));
-  // Direct 0x2042 with fdup=0 or explicit non-zero Duration/Period passes through untouched.
-  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
-  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x64, 0x00, 0x00, 0x00});
-  txIn.push({0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
-  drainAllTx(shim, txIn, toCtrl, toHost);
-  assert(toCtrl.size() == 3u);
-  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}));
-  assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x64, 0x00, 0x00, 0x00}));
-  assert((toCtrl[2] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  // Direct 0x2042 with fdup=0 or explicit non-zero Duration/Period passes through untouched,
+  // serialized one-at-a-time via pendingScanOpcode until each Command Complete resolves.
+  const std::vector<std::vector<uint8_t>> directPass = {
+      {0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00},
+      {0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x64, 0x00, 0x00, 0x00},
+      {0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+  };
+  for (const auto &cmd : directPass) {
+    txIn.push(cmd.data(), cmd.size());
+    drainAllTx(shim, txIn, toCtrl, toHost);
+    assert(toCtrl.size() == 1u && toCtrl[0] == cmd);
+    assert(shim.pendingScanOpcode == 0x2042u);
+    toCtrl.clear();
+    assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+    assert(shim.pendingScanOpcode == 0u);
+  }
   assert(!shim.leScanActive && !shim.txPending());
 }
 
@@ -1185,6 +1285,7 @@ static void testExtAdvSetRandDeferredReplay()
   assert(shim.txPending());
   toHost.clear();
   toCtrl.clear();
+  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
 
   // Interleaved ExtAdvReport + 0x207f Command Complete (Selected_Tx_Power=0x04), 1 byte at a time
   // with 1-byte backpressure.
@@ -1217,6 +1318,7 @@ static void testExtAdvSetRandDeferredReplay()
   assert(toCtrl.size() == 1u);
   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x35, 0x20, 0x07, 0x02, 0xc2, 0x11, 0x22, 0x33, 0x44, 0x02}));
   toCtrl.clear();
+  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
 
   // Controller completes 0x2035 (ncmd=3) -> shim releases original 0x207f reply with ncmd=3 and tx_power=0x04.
   const uint8_t cc2035[7] = {0x04, 0x0e, 0x04, 0x03, 0x35, 0x20, 0x00};
@@ -1235,6 +1337,7 @@ static void testExtAdvSetRandDeferredReplay()
   }
   assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x03, 0x7f, 0x20, 0x00, 0x04}));
   toHost.clear();
+  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork(true));
 
   // Queued 0x2039 now flows cleanly, and subsequent 0x2035 rotation on created handle 2 forwards directly!
   txIn.push({0x01, 0x35, 0x20, 0x07, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x5f});
@@ -1483,6 +1586,7 @@ int main()
   testConnectionSubratingIsNotOffered();
   testLeEventMaskAndLinkReadySynthesis();
   testPlacementNewAndPassiveBle50();
+  testDirectScanCompletion();
   testSrsAtomicScanTranslation();
   testExtAdvSetRandDeferredReplay();
   std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");

@@ -72,59 +72,89 @@ static inline bool erhai_osk_is_external_keyboard(bool builtIn,
     return !erhai_osk_streq(transport, "Virtual");
 }
 
-// ErhaiTouchKeyboard's application, as far as it has been heard of.
-enum ErhaiTouchKeyboard {
-    ERHAI_TOUCH_ABSENT,    // the system starts it only when a text first has the focus, so the daemon does
-    ERHAI_TOUCH_STARTING,
-    ERHAI_TOUCH_THERE,     // its HID device is
-    ERHAI_TOUCH_FAILED,    // until its device is there after all
-};
+enum ErhaiOskState { ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF };
 
-static inline bool erhai_osk_starts_touch(enum ErhaiTouchKeyboard *touch, bool wanted) {
-    if (!wanted || *touch != ERHAI_TOUCH_ABSENT) return false;
-    *touch = ERHAI_TOUCH_STARTING;
-    return true;
-}
+// What raises ErhaiTouchKeyboard: its menu bar icon alone, a finger in a text too, or nothing has to, where there is no focus to
+// follow. Two bits.
+enum ErhaiOskMode { ERHAI_OSK_MANUAL, ERHAI_OSK_AUTO, ERHAI_OSK_ALWAYS };
+enum { ERHAI_OSK_MODE_BITS = 3 };
+
+// The two notifications between erhai-osk and ErhaiTouchKeyboard, of one login session. The state of the first is the mode in the
+// low bits of the time it was set at. ErhaiTouchKeyboard makes the same number the state of the second once its window shows in
+// that mode.
+#define ERHAI_OSK_MODE_FORMAT "user.uid.%u.org.erhai.osk.mode"
+#define ERHAI_OSK_SEEN_FORMAT "user.uid.%u.org.erhai.osk.seen"
 
 typedef struct {
     bool switchControl;  // it draws a keyboard of its own
     bool keyboard;       // the cover's or an external one
     bool coverUnknown;   // ErhaiKeyboard has not said yet whether the cover is there
-    bool loginOrLocked;  // no input method runs there, the system's keyboard does
-    enum ErhaiTouchKeyboard touchKeyboard;
+    bool loginOrLocked;  // no input method runs there
+    bool touchDevice;    // ErhaiTouchKeyboard's HID device is there
+    bool touchSeen;      // it answered the present mode
+    bool waiting;        // it still has time to
+    bool systemAsked;    // the screenshot keys were pressed where there is nothing to take a picture of, at the login or lock screen
 } ErhaiOskFacts;
 
-// The menu bar icon still raises or hides ErhaiTouchKeyboard while a physical keyboard is present.
-static inline bool erhai_osk_wants_touch_app(ErhaiOskFacts now) {
-    return !now.switchControl && !now.loginOrLocked;
-}
-
-enum ErhaiOskState { ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF };
-
 typedef struct {
-    enum ErhaiOskState touch;   // ErhaiTouchKeyboard
+    enum ErhaiOskMode touch;    // ErhaiTouchKeyboard
     enum ErhaiOskState system;  // the Accessibility Keyboard
 } ErhaiOskTarget;
 
 static inline ErhaiOskTarget erhai_osk_target(ErhaiOskFacts now) {
-    ErhaiOskTarget target = {ERHAI_OSK_LEAVE, ERHAI_OSK_LEAVE};
-    if (now.switchControl || (now.coverUnknown && !now.keyboard)) return target;
+    ErhaiOskTarget target = {ERHAI_OSK_MANUAL, ERHAI_OSK_LEAVE};
+    if (now.switchControl) return target;
+    if (now.systemAsked && now.loginOrLocked) {
+        target.system = ERHAI_OSK_ON;
+        return target;
+    }
     if (now.keyboard) {
-        target.touch = target.system = ERHAI_OSK_OFF;
-    } else {
-        if (!now.loginOrLocked) target.touch = ERHAI_OSK_ON;
-        // Not while ours is starting: the system's would stand on the desktop after every login.
-        target.system = now.loginOrLocked || now.touchKeyboard == ERHAI_TOUCH_FAILED ? ERHAI_OSK_ON : ERHAI_OSK_OFF;
+        target.system = ERHAI_OSK_OFF;
+    } else if (!now.coverUnknown) {
+        target.touch = now.loginOrLocked ? ERHAI_OSK_ALWAYS : ERHAI_OSK_AUTO;
+        // Without a keyboard a locked tablet stays locked: there only a window that shows will do.
+        const bool works = now.touchDevice && (now.touchSeen || !now.loginOrLocked);
+        target.system = works || now.waiting ? ERHAI_OSK_OFF : ERHAI_OSK_ON;
     }
     return target;
 }
 
-// Whether the system's keyboard has to be switched. Where it is the only way to type it comes back whenever it is closed;
-// otherwise it is closed once and is then the user's to open. LAST is what was wanted before.
-static inline bool erhai_osk_switches(enum ErhaiOskState *last, enum ErhaiOskState wanted, bool enabled) {
+// When ErhaiTouchKeyboard is up: a finger raises it, the focus only says where the text goes.
+typedef struct {
+    enum ErhaiOskMode mode;
+    bool up;
+    bool text;     // the focus is where text can go
+    bool pointer;  // the last press was a mouse's, not a finger's or the pen's
+} ErhaiOskRise;
+
+static inline void erhai_osk_set_mode(ErhaiOskRise *k, enum ErhaiOskMode mode) {
+    if (mode != k->mode) k->up = mode == ERHAI_OSK_ALWAYS || (mode == ERHAI_OSK_AUTO && k->text);
+    k->mode = mode;
+}
+
+static inline void erhai_osk_pressed(ErhaiOskRise *k, bool pointer) {
+    k->pointer = pointer;
+    if (!pointer && k->mode == ERHAI_OSK_ALWAYS) k->up = true;
+}
+
+static inline void erhai_osk_focused(ErhaiOskRise *k, bool text) {
+    k->text = text;
+    if (k->mode == ERHAI_OSK_AUTO) k->up = text && (k->up || !k->pointer);
+}
+
+// The focus is where it was before a finger came down: a tap in the text puts the caret somewhere or finds an empty field, a
+// scroll does neither, and a selection is made to be copied.
+static inline void erhai_osk_looked(ErhaiOskRise *k, bool selection, bool moved, bool blank) {
+    if (k->mode == ERHAI_OSK_AUTO && k->text && !selection && (moved || blank)) k->up = true;
+}
+
+// Whether the system's keyboard has to be switched. ENABLED is the setting, RUNNING its process: one can be there without the
+// other. Where it is the only way to type it comes back whenever it is closed; otherwise it is closed once and is then the
+// user's to open. LAST is what was wanted before.
+static inline bool erhai_osk_switches(enum ErhaiOskState *last, enum ErhaiOskState wanted, bool enabled, bool running) {
     const bool changed = wanted != *last;
     *last = wanted;
-    return wanted == ERHAI_OSK_ON ? !enabled : wanted == ERHAI_OSK_OFF && enabled && changed;
+    return wanted == ERHAI_OSK_ON ? !(enabled && running) : wanted == ERHAI_OSK_OFF && (enabled || running) && changed;
 }
 
 #ifdef __cplusplus

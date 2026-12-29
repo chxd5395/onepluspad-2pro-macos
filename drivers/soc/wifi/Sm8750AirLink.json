@@ -28,13 +28,21 @@
       "IOProviderClass": "Sm8750Wifi"
     }
   },
-  "vtable": {
-    "class": "Sm8750AirLinkController",
-    "base": "IO80211Controller",
-    "base_kext": "com.apple.iokit.IO80211Family",
-    "slots": 471,
-    "ignore_slots": [
-      16
-    ]
-  }
+  "vtable": [
+    {
+      "class": "Sm8750AirLinkController",
+      "base": "IO80211Controller",
+      "base_kext": "com.apple.iokit.IO80211Family",
+      "slots": 471,
+      "ignore_slots": [
+        16
+      ]
+    },
+    {
+      "class": "Sm8750SkywalkPacketPool",
+      "base": "IOSkywalkPacketBufferPool",
+      "base_kext": "com.apple.iokit.IOSkywalkFamily",
+      "slots": 55
+    }
+  ]
 }

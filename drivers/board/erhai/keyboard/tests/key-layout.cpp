@@ -186,6 +186,38 @@ int main() {
         s.reports(o.keys,o.usage);
         assert(keys(o,0x08,{0x04}));
     }
+    // A failed release must not suppress the next identical report or
+    // force an already accepted report to be delivered again.
+    for (unsigned fail : {1u, 2u, 3u}) {
+        KeyState s{};
+        boot(s,0,{0x39});
+        Out down=media(s,0xe9);
+        s.release();
+        Out up; s.reports(up.keys,up.usage);
+        erhaiwire::KeyDelivery child{};
+        unsigned received=0;
+        auto publish=[&](const Out &now, unsigned reject=0) {
+            unsigned attempts=0;
+            child.publish(now.keys,now.usage,[&](const uint8_t *data, unsigned n) {
+                assert((data[0]==5 && n==9) || (data[0]==6 && n==5));
+                unsigned bit=1u<<(data[0]-5);
+                assert(!(attempts&bit));
+                attempts|=bit;
+                if (reject&bit) return false;
+                if (data[data[0]==5 ? 3 : 1]) received|=bit;
+                else received&=~bit;
+                return true;
+            });
+            return attempts;
+        };
+        assert(publish(down)==3 && received==3);
+        assert(publish(up,fail)==3 && received==fail);
+        assert(publish(up)==fail && !received);
+        assert(!publish(up));
+        // A rejected press which is no longer held must not be replayed.
+        assert(publish(down,fail)==3 && received==(3u^fail));
+        assert(publish(up)==(3u^fail) && !received);
+    }
     // Detached BLE cover: reports 1 and 2 take the attached path's layout.
     // The magnifier and magnifier + microphone reports are captures from 22d9:3869;
     // the others follow the same report 1 and report 2 layouts of the BLE map.

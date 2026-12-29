@@ -58,9 +58,9 @@ inline bool displayEvents(bool marked, uint32_t messagesSeen) { return marked ||
 // Thresholds of the power key (ErhaiButtons measures the press).
 constexpr uint32_t kLongPressMs = 1500;
 
-// Power Saver's GPU ceiling: the same tablet's Ubuntu power-saver profile caps the GPU devfreq at 342 MHz (erhai-power-saver
-// tuned.conf). Sm8750Gpu applies the lowest of its ceiling slots.
-constexpr uint32_t kPowerSaverGpuKhz = 342000;
+// Power Saver's GPU ceiling: the lowest level that draws the whole desktop, about 4 million cycles, within a 120 Hz refresh.
+// Sm8750Gpu applies the lowest of its ceiling slots.
+constexpr uint32_t kPowerSaverGpuKhz = 607000;
 
 struct Config {
   bool act = false;              // sm8750-policy=2 (1: decisions logged, nothing sent)
@@ -96,7 +96,7 @@ struct View {
   const char *profileWhy = "";
   uint32_t gpuKhz = 0;           // the ceiling wanted (0: none)
   bool keyboardWake = false;     // gpio95 may wake the display now
-  bool keyboardLatch = false;    // ErhaiKeyboard may arm the gpio95 latch for a system sleep (0062 bit 16)
+  bool keyboardLatch = false;    // a key of the cover may end a system sleep (0062 bit 16): ErhaiKeyboard keeps its supply on
 };
 
 inline View view(const Config &c, const Inputs &in, bool seenOpen)

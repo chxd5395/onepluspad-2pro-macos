@@ -40,6 +40,7 @@
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
+#include <libkern/crc.h>
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -59,6 +60,8 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 void sm8750_rpmh_adsp_handover(void);
 uint32_t sm8750_soccp_dstate(void);
+int sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
+int sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
 kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level);
 #include "QcomGlink.h"
 #include "QcomMdt.h"
@@ -1249,6 +1252,8 @@ bool startGlink() {
 constexpr uint32_t kPasSoccp = 51, kSoccpPid = 19, kSoccpItemIn = 617, kSoccpItemOut = 616, kClientSoccp = 46;
 constexpr uint32_t kSoccpD3 = 1u << 3, kSoccpStartMs = 5000, kSoccpPollMs = 10;
 constexpr uint64_t kSoccpBase = ERHAI_ADSP_SOCCP_BASE, kSoccpSize = ERHAI_ADSP_SOCCP_SIZE;
+constexpr uint16_t kSdamPpid = ERHAI_ADSP_SDAM_PPID;
+constexpr uint8_t kSoccpMark = ERHAI_ADSP_SOCCP_SDAM_OFFSET;   // 0: the board names no byte
 Image gSoccpImage;
 QcomSmp2p gSoccpP2p;
 QcomSmemPartition gSoccpPart;
@@ -1308,7 +1313,21 @@ void watchSoccp() {
     gSoccpBits = bits;
 }
 
-// Every outcome ends in one line that starts "soccp: result:", with the load's result and how long D3 took.
+// Names the image in the one byte that lives across a reset while it starts: its metadata carries every segment's hash. 0: none.
+uint8_t soccpDigest(const Image &image) {
+    if (!kSoccpMark) return 0;
+    const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
+    uint8_t *meta = static_cast<uint8_t *>(IOMallocData(bytes));
+    if (!meta) return 0;
+    uint32_t crc = 0;
+    if (!qcom_mdt_metadata(&image.mdt, fileRead, image.file, meta, bytes)) crc = crc32(0, meta, bytes);
+    IOFreeData(meta, bytes);
+    return uint8_t(crc ^ crc >> 8 ^ crc >> 16 ^ crc >> 24);
+}
+void soccpMark(uint8_t digest) {if (kSoccpMark) (void)sm8750_sdam_write8(kSdamPpid, kSoccpMark, digest);}
+
+// Every outcome ends in one line that starts "soccp: result:", with the load's result and how long D3 took. The start only saves power
+// asleep, and some firmware versions stop the whole tablet in it: the boot after one that never got past it leaves that image alone.
 void startSoccp(bool serviceDsp) {
     const uint32_t before = sm8750_soccp_dstate();
     if (before != 0xffffffffu && (before & kSoccpD3)) {
@@ -1325,6 +1344,13 @@ void startSoccp(bool serviceDsp) {
     }
     say("soccp: image/soccp.mbn, %llu bytes, %u segments (%s); the early image is in %s (D-state %#x)", (unsigned long long)image.size,
         image.mdt.count, image.mdt.relocatable ? "relocatable" : "fixed", soccpDstateName(before), before);
+    const uint8_t digest = soccpDigest(image);
+    uint8_t mark = 0;
+    if (digest && !sm8750_sdam_read8(kSdamPpid, kSoccpMark, &mark) && mark == digest) {
+        release(image);
+        say("soccp: result: an earlier boot stopped while this image (%#x) started, nothing loaded; the kernel keeps its votes asleep", mark);
+        return;
+    }
     QcomSmemPartition &part = gSoccpPart;
     const bool smp2p = !qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kSoccpPid, &part) &&
         !allocItemIn(part, kSoccpItemOut, QCOM_SMP2P_ITEM_BYTES);
@@ -1337,9 +1363,11 @@ void startSoccp(bool serviceDsp) {
         say("soccp: no SMEM partition or item for SMP2P with pid %u: the image starts without it", kSoccpPid);
     }
     (void)soccpProxy(true);
+    soccpMark(digest);
     rc = startImage(image, "SoCCP", kPasSoccp, kSoccpBase, kSoccpSize, -1);
     release(image);
     if (rc) {
+        soccpMark(0);
         (void)soccpProxy(false);
         const uint32_t now = sm8750_soccp_dstate();
         say("soccp: result: PAS %u start FAILED (%d); the SoCCP is in %s (D-state %#x) and the kernel keeps its votes asleep",
@@ -1358,6 +1386,7 @@ void startSoccp(bool serviceDsp) {
     const uint64_t took = nowMs() - started;
     gSoccpBits = bits;   // watchSoccp from here on
     gSoccpWatch = true;
+    soccpMark(0);
     (void)soccpProxy(false);
     if (now & kSoccpD3)
         say("soccp: result: started through PAS %u, in D3 %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x); the "

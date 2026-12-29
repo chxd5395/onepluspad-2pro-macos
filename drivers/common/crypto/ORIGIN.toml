@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # The upstream of this tree: the import commit holds these upstream paths unchanged at this commit,
-# each here without its leading package/; tools/upstream-diff compares and merges later commits.
+# each here without its leading package/; tools/upstream-diff compares and merges later commits. Selector 0x899's per-device
+# wrapping key is by huanmeng (zus12873), SoftwareAES#3.
 url = "https://github.com/UniXNU/SoftwareAES"
 commit = "e060206f9128b40569edf12b46991828fa4633d3"
 license = "BSD-2-Clause-Patent"

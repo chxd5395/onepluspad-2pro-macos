@@ -190,6 +190,15 @@ def gpt_pages(logical, start):
     return pages
 
 
+def write_metadata(fd, blocks):
+    """Write one stage of an in-place assembly, on the disk before the next. BLOCKS maps each first page to whole pages."""
+    for page, data in blocks.items():
+        written = os.pwrite(fd, data, page * PAGE)
+        if written != len(data):
+            raise OSError(f'short write at page {page}: {written} of {len(data)} bytes')
+    os.fsync(fd)
+
+
 def finish(disk, mkapfs):
     """Grow the main container of a disk assemble() laid out smaller to its whole partition and write the end of the partition
     table. Returns the pages it wrote, each written whole."""
@@ -203,9 +212,7 @@ def finish(disk, mkapfs):
     written = {main[0] // PAGE + block for block in image.changed}
     pages = gpt_pages(logical, main[0] + main[1])
     with open(disk, 'r+b') as handle:
-        for page, data in pages.items():
-            os.pwrite(handle.fileno(), data, page * PAGE)
-        os.fsync(handle.fileno())
+        write_metadata(handle.fileno(), pages)
     return written | set(pages)
 
 

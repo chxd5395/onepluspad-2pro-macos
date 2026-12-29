@@ -246,14 +246,16 @@ void A830Dcvs::noteKeyInput()
 
 void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
 {
+    governor_.shown(done);
+    if(!due)return;
     /* The frame before this one was the GPU's work until then. */
     if(since<frameDone_)since=frameDone_;
     if(done>frameDone_)frameDone_=done;
-    if(since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE))return;   /* worked on at two clocks */
-    const uint32_t ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
+    const bool two=since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE);
+    const uint32_t ran=two?0:khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
     governor_.frame(ran,khz(ceiling()),since,done,due,period);
 #if !defined(GPU_HOST_TEST)
-    if(done>since && due>since)
+    if(ran && done>since && due>since)
         erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFrame,ran/1000,uint32_t((done-since)/1000),uint32_t((due-since)/1000));
 #endif
 }

@@ -120,8 +120,10 @@ def connect(wpa, ssid, psk):
     network = wpa.request('ADD_NETWORK')
     settings = [('ssid', ssid.encode().hex()), ('scan_ssid', '1')]
     if psk:
-        settings += [('key_mgmt', 'WPA-PSK WPA-PSK-SHA256 SAE'), ('ieee80211w', '1'), ('psk', json.dumps(psk)),
-                     ('sae_password', json.dumps(psk))]
+        # SET_NETWORK takes the bytes between the outer quotes literally, without JSON escapes.
+        quoted = f'"{psk}"'
+        settings += [('key_mgmt', 'WPA-PSK WPA-PSK-SHA256 SAE'), ('ieee80211w', '1'), ('psk', quoted),
+                     ('sae_password', quoted)]
     else:
         settings += [('key_mgmt', 'NONE')]
     for key, value in settings:

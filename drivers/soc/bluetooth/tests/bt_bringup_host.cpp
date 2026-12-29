@@ -612,7 +612,7 @@ static void testUartSuspendResume()
 
   // Wi-Fi drops its rail owner bit for sleep; Bluetooth parks only the UART and keeps rails + BT_EN alive.
   CHECK(sm8750_wcn_rails_put(&b.wifi, SM8750_WCN_WLAN) == SM8750_WCN_BT);
-  CHECK(uartSuspend(gB, hw) == kBtOk);
+  CHECK(uartSuspend(gB, hw, 0) == kBtOk);
   CHECK(b.rails.allOn() && b.powered && b.pmicWrites.size() == pmicBefore && b.rails.txs == railsTxsBefore);
 
   // Wake: Wi-Fi verifies rails, Bluetooth restores UART at 3.2 Mbps with 0 rail txs and 0 PMIC writes.
@@ -720,20 +720,97 @@ static void testRawBackpressure()
   const uint8_t acl[] = {2, 1, 0x20, 3, 0, 0xaa, 0xbb, 0xcc};
   for (uint8_t byte : acl) b.rxFifo.push_back(byte);
   const uint64_t received = gB.port.rxBytes;
+  CHECK(!portRxReady(gB.port));
   CHECK(portPoll(gB.port) == 0 && b.rxFifo.size() == sizeof acl);
   CHECK(gB.port.rawHave == sizeof capture - 4 && gB.port.backpressurePolls == 1);
   gB.port.rawHave = sizeof capture - sizeof acl;
+  CHECK(portRxReady(gB.port));
   CHECK(portPoll(gB.port) == sizeof acl && b.rxFifo.empty());
   CHECK(gB.port.rawHave == sizeof capture && !memcmp(capture + sizeof capture - sizeof acl, acl, sizeof acl));
   CHECK(gB.port.rxBytes == received + sizeof acl && gB.port.droppedPackets == 0);
   // Include a last partial word in the reservation calculation.
   b.rxFifo.push_back(0x04); b.rxFifo.push_back(0x10); b.rxFifo.push_back(0x01);
+  CHECK(!portRxReady(gB.port));
   CHECK(portPoll(gB.port) == 0 && b.rxFifo.size() == 3);
+  gB.port.rawHave = sizeof capture - 2;
+  CHECK(!portRxReady(gB.port));
   gB.port.rawHave = sizeof capture - 3;
+  CHECK(portRxReady(gB.port));
   CHECK(portPoll(gB.port) == 3 && b.rxFifo.empty());
   CHECK(capture[61] == 4 && capture[62] == 0x10 && capture[63] == 1);
   gB.port.raw = nullptr;
   gB.port.rawHave = 0;
+  safeOff(gB, hw, options(3));
+}
+
+static void testRuntimeTxWait()
+{
+  Board b;
+  const Hw hw = hwFor(b);
+  CHECK(bringUp(gB, hw, options(3), fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  Port &p = gB.port;
+  uint8_t capture[64] = {};
+  p.raw = capture;
+  p.rawCap = sizeof capture;
+  p.txDepth = 1;
+  const uint8_t frame[] = {2, 1, 0x20, 3, 0, 0xaa, 0xbb, 0xcc};
+  const uint8_t rx[] = {4, 0x10, 1};
+  const uint64_t sent = p.txBytes, firstDeadline = b.us + 1000000;
+  const unsigned onWire = b.toChip;
+  unsigned waits = 0;
+  auto send = [&](const uint8_t *bytes, size_t count, unsigned timeout, auto wait, bool attached = true) {
+    struct Irq {
+      bool attached;
+      decltype(wait) callback;
+      void waitTx(Port &, bool done, uint64_t deadline) { callback(done, deadline); }
+    } irq{attached, wait};
+    return portSendRuntime(p, bytes, count, timeout, irq);
+  };
+  b.rtsStuck = true;
+  b.cancelAtToChip = onWire + 1;
+  CHECK(send(frame, sizeof frame, 1000, [&](bool done, uint64_t deadline) {
+    CHECK(!done && deadline == firstDeadline);
+    if (++waits == 1) {
+      // RX alone wakes the blocked sender; CTS remains deasserted.
+      for (uint8_t byte : rx) b.rxFifo.push_back(byte);
+      return;
+    }
+    CHECK(p.rawHave == sizeof rx && !memcmp(capture, rx, sizeof rx));
+    b.rtsStuck = false;
+    b.tick();
+  }) == kBtOk);
+  CHECK(waits == 2 && p.txBytes == sent + sizeof frame && b.toChip == onWire + sizeof frame);
+  // Cancellation during the first frame must not truncate it; the next frame is refused.
+  CHECK(send(frame, sizeof frame, 1000, [&](bool, uint64_t) { ++waits; }) == kBtCancelled && waits == 2);
+  b.cancelAtToChip = 0;
+
+  const uint8_t cmd[] = {1, 3, 12, 0};
+  b.rtsStuck = true;
+  const uint64_t doneDeadline = b.us + 1000000;
+  waits = 0;
+  CHECK(send(cmd, sizeof cmd, 1000, [&](bool done, uint64_t deadline) {
+    CHECK(done && deadline == doneDeadline);
+    ++waits;
+    b.rtsStuck = false;
+    b.tick();
+  }) == kBtOk && waits == 1);
+
+  b.rtsStuck = true;
+  const uint64_t before = p.txBytes;
+  const unsigned timeouts = p.txTimeouts, cancels = p.cancels;
+  waits = 0;
+  CHECK(send(cmd, sizeof cmd, 1000, [&](bool done, uint64_t deadline) {
+    CHECK(done);
+    ++waits;
+    b.us = deadline;
+  }) == kBtTx);
+  CHECK(waits == 1 && p.txBytes == before && p.txTimeouts == timeouts + 1 && p.cancels == cancels + 1);
+  // No registered IRQ: the same runtime entry uses the pre-existing polled timeout, without calling a waiter.
+  waits = 0;
+  CHECK(send(cmd, sizeof cmd, 1, [&](bool, uint64_t) { ++waits; }, false) == kBtTx);
+  CHECK(waits == 0 && p.txTimeouts == timeouts + 2 && p.cancels == cancels + 2);
+  p.raw = nullptr;
+  p.rawHave = 0;
   safeOff(gB, hw, options(3));
 }
 
@@ -839,6 +916,7 @@ int main()
   testFaults();
   testRsc();
   testRawBackpressure();
+  testRuntimeTxWait();
   testAddress();
   if (failures) {
     std::printf("bt_bringup_host: %d failure(s)\n", failures);

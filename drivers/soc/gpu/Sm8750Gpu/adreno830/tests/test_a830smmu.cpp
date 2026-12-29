@@ -153,7 +153,7 @@ static void faultAndReleaseCases()
 {
     Adreno830Status status{};
     A830SmmuHostPlatform host;
-    host.fenced=true;host.completed=7;host.issued=9;
+    host.fenced=true;host.ring=2;host.completed=7;host.issued=9;
     model.boot(31);
     A830Smmu smmu;
     CHECK(smmu.init(A830SmmuBoardConfig(model,host,&status))==0 && smmu.survey(nullptr)==0);
@@ -173,12 +173,33 @@ static void faultAndReleaseCases()
 
     model.fault(0,0x2,0x123456000,1);
     CHECK(host.fire(710)==1 && status.smmu_faults==1 && host.notifies==1);
+    host.ring=0;host.completed=host.issued=0;   /* another ring by the time the worker drains */
     std::vector<A830SmmuFault> seen;
     CHECK(smmu.drainFaults(fault,&seen)==1 && seen.size()==1 && smmu.drainFaults(fault,&seen)==0);
     CHECK(seen[0].far==0x123456000 && (seen[0].fsr&2) && seen[0].cb==0 && seen[0].sid==1 && !seen[0].polled);
     CHECK(seen[0].sampled && seen[0].completed==7 && seen[0].issued==9);
     char line[A830SmmuFaultLineBytes];
-    A830SmmuFaultLine(line,{0x123456000,0x40000402,0x11,0,1,0,0,0,0,0});
+    A830SmmuFaultLine(line,seen[0]);
+    CHECK(std::strstr(line," ring 0x2 completed 0x7 issued 0x9"));
+
+    model.fault(0,0x2,0x1000,0);
+    CHECK(host.fire(710)==1 && smmu.drainFaults(fault,&seen)==1);
+    A830SmmuFaultLine(line,seen.back());
+    CHECK(std::strstr(line," ring 0x0 completed 0x0 issued 0x0"));
+    host.attached=false;
+    model.fault(0,0x2,0x1000,0);
+    CHECK(host.fire(710)==1 && smmu.drainFaults(fault,&seen)==1);
+    A830SmmuFaultLine(line,seen.back());
+    CHECK(!seen.back().sampled && !std::strstr(line," ring"));
+    host.attached=true;
+    model.fault(2,0x2,0x1000,5);
+    CHECK(host.fire(712)==1 && smmu.drainFaults(fault,&seen)==1 && host.fence_reads==3);
+    CHECK(!seen.back().sampled);
+
+    A830SmmuFaultLine(line,{UINT64_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT16_MAX,255,0,1,255,UINT32_MAX,UINT32_MAX});
+    CHECK(!std::strcmp(line,"gpu fault cb255 far 0xffffffffffffffff fsr 0xffffffff syn 0xffffffff 0xffffffff sid 0xffff"
+        " ring 0xff completed 0xffffffff issued 0xffffffff"));
+    A830SmmuFaultLine(line,{0x123456000,0x40000402,0x11,0,1,0,0,0,0,0,0});
     CHECK(!std::strcmp(line,"gpu fault cb0 far 0x123456000 fsr 0x40000402 syn 0x11 0x0 sid 0x1"));
 
     /* The VM's transactions clear EPD1: still the same context. */
@@ -211,6 +232,10 @@ static void stormAndPollCases()
     A830SmmuReadback rb;
     CHECK(smmu.programContext(0,image,0x303,0,&rb)==kIOReturnSuccess && !rb.mismatch && rb.sctlr==kSctlrRead && rb.tcr2==0x38071);
     CHECK(smmu.routeStream({0,0,0})==kIOReturnSuccess);
+    model.fault(0,0x2,0x1000,0);
+    CHECK(host.fire(710)==1);
+    std::vector<A830SmmuFault> seen;
+    CHECK(smmu.drainFaults(fault,&seen)==1 && !seen.back().sampled);
     /* A level line nobody clears (the status stays the same fault): 64 times and it is off. */
     CHECK(host.fire(710,63)==63 && !(status.irq_off&A830SmmuIrqOffGpu));
     for(unsigned i=0;i<63;++i)model.fault(0,0x2,0x1000,0);
@@ -223,9 +248,7 @@ static void stormAndPollCases()
     const uint32_t before=status.smmu_faults;
     smmu.poll();
     CHECK(status.smmu_faults==before+1 && !(model.at(A830SmmuModel::cb(0)+0x58)&0xC00001FE));
-    std::vector<A830SmmuFault> seen;
-    smmu.drainFaults(fault,&seen);
-    CHECK(!seen.empty() && seen.back().polled && seen.back().far==0x2000);
+    CHECK(smmu.drainFaults(fault,&seen)==1 && seen.back().polled && seen.back().far==0x2000 && !seen.back().sampled);
     CHECK(smmu.restoreIrqs()==1 && host.lines[0].enabled && !(status.irq_off&A830SmmuIrqOffGpu) && host.enables==1);
     CHECK(model.at(A830SmmuModel::cb(0))&A830_SMMU_SCTLR_CFIE);
     /* No SPI interface: nothing wired, both banks polled. */

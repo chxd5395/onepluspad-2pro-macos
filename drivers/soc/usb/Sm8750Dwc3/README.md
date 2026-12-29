@@ -37,7 +37,9 @@ Host mode: with `sm8750-usb-handoff=1` Sm8750UsbHost may ask this driver to rele
 the controller (the device controller stopped, its event interrupt masked, the USB thread parked) and to reclaim it (the clocks
 re-read, the whole takeover again); without it the controller is this driver's for the whole boot. The VBUS/session override store
 re-reads the core's clocks right before it.
-Normal boot path: the takeover no longer relies on what ABL fastboot leaves. `sm8750-usb-cold=auto` (default) reads the inherited state
-and runs a cold start when it is not a running device controller, plus a link watch (no host within 15 s: a cold start; at most 3 a
-boot). It takes Sm8750Gpu's GCC vote and DRV-2 lock words, so Sm8750Gpu is a library of `Sm8750Dwc3.json`. `sm8750-usb-cold=0` is the
-takeover of before.
+Port state: the VBUS/session override is on for a computer or a charger, as UCSI reports the partner (`power/UsbcWake.h`), and off for
+an empty port or a peripheral; with no UCSI status within 15 s of the takeover it is on.
+Normal boot path: the takeover no longer relies on what ABL fastboot leaves. `sm8750-usb-cold=auto` (default) reads the
+inherited state and runs a cold start when it is not a running device controller, plus a link watch (no bus reset within 15 s of
+a computer or a charger on the port: a cold start; at most 3 a boot). It takes Sm8750Gpu's GCC vote and DRV-2 lock words, so
+Sm8750Gpu is a library of `Sm8750Dwc3.json`. `sm8750-usb-cold=0` is the takeover of before.

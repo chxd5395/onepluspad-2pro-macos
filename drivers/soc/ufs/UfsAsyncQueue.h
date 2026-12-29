@@ -153,7 +153,8 @@ struct UfsAsyncCompletion {
 // Port:
 //   void lockIrq(); void unlockIrq(); uint64_t now(); uint32_t readOcs(unsigned slot);
 //   void wakeDirect(unsigned slot, int status, uint32_t ocs, bool live);
-//   void scheduleDelivery(unsigned count);
+//   void scheduleDelivery(unsigned count);   wakes up to `count` threads in deliveryWait
+//   void prepareDeliveryWait(); void deliveryWait();   registers this thread for that wake (under lockIrq); sleeps until it
 //   void armTimeout(uint64_t deadline); void cancelTimeout(); void lockTimeout(); void unlockTimeout();
 //   void scheduleRecovery();            run the error handler (thread context); it ends with finishRecovery
 //   void prepareRequeue(unsigned slot); a taken-back command's OCS and response reset for its second ring (no lock held)
@@ -514,6 +515,16 @@ public:
       ++delivered;
     }
     return delivered;
+  }
+
+  // Sleeps until completions are ready. The thread registers under the lock they are queued under, so none comes unseen between.
+  void waitForCompletions ()
+  {
+    port.lockIrq ();
+    const bool empty = readyHead == readyTail;
+    if (empty) port.prepareDeliveryWait ();
+    port.unlockIrq ();
+    if (empty) port.deliveryWait ();
   }
 
   // Timeout watchdog callback (lazy one-shot; never periodic polling). A command past its deadline starts a recovery (Linux: the

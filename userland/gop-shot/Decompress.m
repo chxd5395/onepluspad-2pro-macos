@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Only the GPU reads its compression. A private texture of the display's size is laid out as the display's surfaces are
-// (SurfacePixels.h), so the bytes of the scanout, copied to where such a texture lies in a heap, are its contents.
+// (SurfacePixels.h), so the bytes of the scanout, copied to where such a texture lies in a heap, are its contents. In the memory of either
+// red comes first; read as BGR10A2 the texture gives rows with blue first, which is ARGB2101010.
 #import <Metal/Metal.h>
 
 #include <stdlib.h>
@@ -18,7 +19,7 @@ int gop_shot_decompress(const GopShotHeader *raw, size_t bytes, GopShotHeader **
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device)
             return ENODEV;
-        MTLTextureDescriptor *image = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        MTLTextureDescriptor *image = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10A2Unorm
                                                                                          width:width height:height mipmapped:NO];
         image.storageMode = MTLStorageModePrivate;
         image.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
@@ -55,7 +56,7 @@ int gop_shot_decompress(const GopShotHeader *raw, size_t bytes, GopShotHeader **
         if (!frame)
             return ENOMEM;
         *frame = *raw;
-        frame->format = GOP_SHOT_BGRA8;
+        frame->format = GOP_SHOT_ARGB2101010;
         memcpy(frame + 1, out.contents, out.length);
         *plain = frame;
     }

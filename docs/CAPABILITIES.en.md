@@ -54,7 +54,7 @@ About 99% of the time asleep is spent in deep sleep.
 | Picture output | The GPU writes the picture compressed and the display controller reads it as it is, without a copy | |
 | Video | The codec unit takes the lowest of its seven frequencies that is enough and powers down between frames | 0.4–0.5 A less battery current than software decoding while playing 1080p60 |
 | Devices | Touch, USB, keys, cameras and radios wake the system by hardware interrupt; the storage link sleeps after 150 ms without work; cameras and amplifiers are off when unused | 73% (front) and 84% (rear) fewer wake-ups during a camera preview |
-| Low Power Mode | CPU up to about 2.4 GHz, GPU up to 342 MHz | Hottest core at full load 104 → 56 °C, with about a third less performance |
+| Low Power Mode | CPU up to about 2.4 GHz, GPU up to 607 MHz | Hottest core at full load 104 → 56 °C, with about a third less performance |
 
 ## Processor, memory and storage
 
@@ -70,7 +70,7 @@ About 99% of the time asleep is spent in deep sleep.
 
 ## Graphics and compute
 
-The GPU driver is [TurnipMetal](https://github.com/yzddmr6/TurnipMetal); its [architecture](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/ARCHITECTURE.md) describes the design, the features and the limits.
+The GPU driver is [TurnipMetal](https://github.com/yzddmr6/TurnipMetal); its [architecture](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/ARCHITECTURE.en.md) describes the design, the features and the limits.
 
 | Item | Supported |
 | --- | --- |
@@ -143,7 +143,7 @@ Video is 4:2:0 and progressive in both directions. The chip has no VP9 or AV1 en
 | --- | --- |
 | Touchscreen | Up to 8 fingers; scrolling, zooming and gestures |
 | Stylus | 16,384 steps of pressure, tilt up to 60°, hover, eraser and side button |
-| Keyboard cover | Attached or over Bluetooth; Mac layout, media keys, Caps Lock light |
+| Keyboard cover | Attached or over Bluetooth; Mac layout, media keys, Caps Lock light; battery level while attached |
 | Trackpad | Up to 5 fingers; gestures with two, three and four fingers, inertial scrolling and zoom |
 
 ## Connections
@@ -168,5 +168,5 @@ Video is 4:2:0 and progressive in both directions. The chip has no VP9 or AV1 en
 
 - **Charge limit**: 55%–100%. At the limit an original charger powers the tablet directly and the battery rests.
 - **Battery protection**: voltage and current follow the cell's temperature in seven steps, with no charging when it is too cold or too hot, and the final voltage falls with the number of cycles.
-- **What wakes the tablet**: the power key, opening the keyboard cover, plugging in a charger, and a scheduled time.
+- **What wakes the tablet**: the power key, opening the keyboard cover, pressing a key on it, plugging in a charger, and a scheduled time.
 - **Asleep**: Wi‑Fi is off and reconnects by itself afterwards; Bluetooth pairings and connections are kept.

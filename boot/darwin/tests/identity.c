@@ -534,10 +534,27 @@ static void test_adt_upsert(void)
     assert(!darwin_adt_set_root_property(tree, &trunc, cap, "k", (const UINT8 *)"v", 2U));
 }
 
+static void test_boot_video_depth(void)
+{
+    // Mirror XNU PE_init_platform() unpack (pexpert/arm/pe_init.c).
+    const UINT32 cases[][2] = {
+        {0U, 1U}, {1U, 1U}, {2U, 2U}, {3U, 2U}, {99U, 2U},
+    };
+    for (UINTN i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        UINT64 v = darwin_boot_video_depth(32U, cases[i][0]);
+        assert((v & 0xFFU) == 32U);
+        assert(((v >> 16) & 0xFFU) + 1U == cases[i][1]);
+        assert(((v >> 8) & 0xFFU) == 0U);
+        assert(((v >> 24) & 0xFFU) == 0U);
+    }
+    assert(darwin_boot_video_depth(0x120U, 2U) == ((1ULL << 16) | 0x20ULL));
+}
+
 int main(int argc, char **argv)
 {
     test_identity_v2();
     test_v3_nvram(argc > 1 ? argv[1] : NULL);
     test_adt_upsert();
+    test_boot_video_depth();
     return 0;
 }

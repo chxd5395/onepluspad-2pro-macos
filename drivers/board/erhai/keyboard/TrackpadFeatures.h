@@ -147,6 +147,15 @@ struct Trackpad {
     bool resync;
     bool palmBlocked;
 
+    // A palm can outlive its HID contacts, and a failed lift can leave only the HID contacts down.
+    bool occupied() const { return raw.occupied() || delivered.occupied(); }
+
+    // Linux oneplus-pogo-keyboard.c, pogo_kb_rx_sync: only after a malformed frame and a quiet touchpad.
+    bool shouldReleaseOnHeartbeat(bool tpRxErr, uint64_t lastTouchMs, uint64_t nowMs) const {
+        constexpr uint64_t kHeartbeatReleaseIdleMs = 250;
+        return tpRxErr && occupied() && nowMs >= lastTouchMs && nowMs - lastTouchMs >= kHeartbeatReleaseIdleMs;
+    }
+
     template<class Send>
     bool deliver(const erhaiwire::Contacts &next, Send send) {
         resync = !send(delivered, next);

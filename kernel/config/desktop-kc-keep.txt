@@ -2,6 +2,7 @@ com.apple.security.AppleImage4
 com.apple.driver.AppleMobileFileIntegrity
 com.apple.security.sandbox
 com.apple.security.quarantine
+com.apple.iokit.EndpointSecurity
 com.apple.AppleSystemPolicy
 com.apple.kec.pthread
 com.apple.filesystems.apfs

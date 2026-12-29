@@ -24,6 +24,7 @@ import unittest.mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tools/installer'))
+from layout import names
 import transport
 from transport import Fastboot, Serial
 
@@ -231,31 +232,38 @@ class TransportTest(unittest.TestCase):
             (root / 'dev/disk/by-partlabel').mkdir(parents=True)
             (root / 'udc/a600000.usb').mkdir(parents=True)
 
-            def disk(name, *partitions):
-                (root / 'block' / name).mkdir(parents=True)
-                (root / 'block' / name / 'uevent').write_text(f'DEVNAME={name}\nDEVTYPE=disk\n')
-                for number, label in partitions:
-                    node = root / 'block' / f'{name}{number}'
-                    node.mkdir()
-                    (node / 'uevent').write_text(f'DEVNAME={name}{number}\nPARTN={number}\nPARTNAME={label}\n')
-            # A small unit of the UFS and a USB disk answered first; the one with the boot partitions is still being probed.
-            disk('sda', (1, 'ALIGN_TO_128K_1'))
-            disk('sdb', (1, 'Ventoy'))
-            disk('sdc', (2, 'persist'), (14, 'super'), (15, 'userdata'), (16, 'macos_esp'))
-            disk('late', (12, 'boot_a'), (20, 'init_boot_a'), (30, 'vendor_boot_a'))
-            block, late = root / 'block', root / 'late'
-            late.mkdir()
-            for node in block.glob('late*'):
-                node.rename(late / node.name)
-            script = (f'sleep() {{ mv {shlex.quote(str(late))}/* {shlex.quote(str(block))}/; }}\n'
-                      f'DISK={root}{board["disk"]}\n' +
-                      init.replace('/sys/class/block', str(block)).replace('/sys/class/udc', f'{root}/udc')
+            def disk(unit, name, *partitions, at='', size=8):
+                """The SCSI disk UNIT as its probe leaves it, NAME, there from the start or after the AT-th wait."""
+                (root / 'scsi' / unit).mkdir(parents=True)
+                (root / 'scsi' / unit / 'type').write_text('0\n')
+                (root / at / 'scsi' / unit / 'block' / name).mkdir(parents=True)
+                (root / at / 'scsi' / unit / 'block' / name / 'size').write_text(f'{size}\n')
+                for number, label in ((None, None), *partitions):
+                    node = root / at / 'block' / f'{name}{number or ""}'
+                    node.mkdir(parents=True)
+                    (node / 'uevent').write_text(f'DEVNAME={node.name}\n' + (
+                        f'PARTN={number}\nPARTNAME={label}\n' if number else 'DEVTYPE=disk\n'))
+            # A small unit of the UFS and a USB disk answered first; the one with the boot partitions is still being probed, and
+            # after it another with a partition that no model has to have.
+            disk('0:0:0:1', 'sda', (1, 'ALIGN_TO_128K_1'))
+            disk('1:0:0:0', 'sdb', (1, 'Ventoy'))
+            disk('1:0:0:1', 'card', size=0)
+            disk('0:0:0:0', 'sdc', (2, 'persist'), (14, 'super'), (15, 'userdata'), (16, 'macos_esp'))
+            disk('0:0:0:4', 'late', (12, 'boot_a'), (20, 'init_boot_a'), (30, 'vendor_boot_a'), at='1')
+            disk('0:0:0:3', 'later', (4, 'engineering_cdt_a'), at='2')
+            (root / 'scsi/0:0:0:49488').mkdir()   # a well-known unit: no disk
+            (root / 'scsi/0:0:0:49488/type').write_text('30\n')
+            script = (f'n=0; sleep() {{ n=$((n + 1)); cp -r {shlex.quote(directory)}/$n/. {shlex.quote(directory)}/; }}\n'
+                      'blockdev() { [ "$2" != /dev/card ]; }\n' + names() + f'DISK={root}{board["disk"]}\n' +
+                      init.replace('/sys/class/block', f'{root}/block').replace('/sys/class/udc', f'{root}/udc')
+                      .replace('/sys/bus/scsi/devices', f'{root}/scsi')
                       .replace(' /dev/disk', f' {root}/dev/disk').replace('"/dev/disk', f'"{root}/dev/disk'))
             subprocess.run(['sh', '-c', script], check=True)
             self.assertEqual(os.readlink(f'{root}{board["disk"]}'), '/dev/sdc')
             self.assertEqual(os.readlink(f'{root}{board["disk"]}16'), '/dev/sdc16')
-            self.assertEqual({p.name: os.readlink(p) for p in (root / 'dev/disk/by-partlabel').glob('*boot_a')},
-                             {'boot_a': '/dev/late12', 'init_boot_a': '/dev/late20', 'vendor_boot_a': '/dev/late30'})
+            self.assertEqual({p.name: os.readlink(p) for p in (root / 'dev/disk/by-partlabel').glob('*_a')},
+                             {'boot_a': '/dev/late12', 'init_boot_a': '/dev/late20', 'vendor_boot_a': '/dev/late30',
+                              'engineering_cdt_a': '/dev/later4'})
 
     def test_init_keeps_pid1_alive_across_tty_hangup(self):
         init_src = (REPO / 'boot/installer/init').read_text()

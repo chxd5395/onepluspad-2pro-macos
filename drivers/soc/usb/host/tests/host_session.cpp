@@ -33,7 +33,7 @@ struct Power {
   uint32_t word = 0;
   uint64_t now = 1000;
   Power() { sm8750_contract_init(&c); }
-  void sample() { word = UsbcPresence::next(word, c.status_valid, c.connected); }
+  void sample() { word = UsbcPresence::next(word, c.status_valid, c.connected, c.status_raw[3] >> 5); }
   Sm8750UsbcObservation observation() const { return sm8750_usbc_observe(&c, 1, 1, now); }
   void link(bool up)
   {
@@ -270,14 +270,14 @@ void testEveryRun()
       bool ends = false;
       if (known) {
         const uint32_t was = UsbcPresence::detaches(word);
-        if (event == kUnplugReplug) word = UsbcPresence::next(word, true, false);
-        word = UsbcPresence::next(word, true, event != kEmpty);
+        if (event == kUnplugReplug) word = UsbcPresence::next(word, true, false, 0);
+        word = UsbcPresence::next(word, true, event != kEmpty, flags >> 29);
         ends = event == kEmpty || (i && UsbcPresence::detaches(word) != was);
         if (ends) failed = false;
         if (flags != kUfp) since = 0;
         else if (!since || ends) since = now;
       } else if (event == kAway) {
-        word = UsbcPresence::next(word, false, false);
+        word = UsbcPresence::next(word, false, false, 0);
       } else if (event == kSecond) {
         now += PortSession::kDebounceMs;
       } else {

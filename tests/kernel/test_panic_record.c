@@ -89,6 +89,37 @@ main(void)
 	}
 	assert(erhai_panic_vote(copies, 16, 16, 16, voted) == 0 && !memcmp(voted, "UFS stopped\npanic", 16));
 
+	/* The console ring: nothing before the first line, then what was written, and past a full ring its last bytes, oldest first,
+	 * also through a reset that loses 40 % of the 1 bits. */
+	static uint8_t log[3 * ERHAI_PANIC_CONSOLE_RING], out[ERHAI_PANIC_CONSOLE_RING];
+	const struct erhai_panic_record none = {0};
+	for (unsigned i = 0; i < sizeof(log); i++) {
+		log[i] = (uint8_t)(' ' + rand() % 95);
+	}
+	for (unsigned c = 0; c < ERHAI_PANIC_CONSOLE_COPIES; c++) {
+		memset(area + ERHAI_PANIC_CONSOLE_AT + c * ERHAI_PANIC_CONSOLE_BYTES, erhai_panic_encode(c, 0), ERHAI_PANIC_CONSOLE_BYTES);
+	}
+	erhai_panic_record_store(area, &none);
+	assert(erhai_panic_console_vote(area, out, &undecided) == 0);
+	uint32_t total = 0;
+	for (uint32_t at = 0, n; at < sizeof(log); at += n) {
+		n = (uint32_t)rand() % 300;
+		n = at + n < sizeof(log) ? n : (uint32_t)sizeof(log) - at;
+		total = erhai_panic_console_put(area, total, log + at, n);
+		const uint32_t want = at + n < sizeof(out) ? at + n : (uint32_t)sizeof(out);
+		assert(erhai_panic_console_vote(area, out, &undecided) == want && undecided == 0 && !memcmp(out, log + at + n - want, want));
+	}
+	total = erhai_panic_console_put(area, total, log, 2 * ERHAI_PANIC_CONSOLE_RING + 5);
+	assert(erhai_panic_console_vote(area, out, &undecided) == sizeof(out) &&
+	    !memcmp(out, log + ERHAI_PANIC_CONSOLE_RING + 5, sizeof(out)));
+	decay(ERHAI_PANIC_AREA, 40, 1);
+	assert(erhai_panic_console_vote(area, out, &undecided) == sizeof(out));
+	unsigned wrong = 0;
+	for (unsigned i = 0; i < sizeof(out); i++) {
+		wrong += out[i] != log[ERHAI_PANIC_CONSOLE_RING + 5 + i];
+	}
+	assert(wrong < sizeof(out) / 20);
+
 	/* The layout: records, canary, console copies, inside Linux's ramoops zone 1 past its header. */
 	assert(ERHAI_PANIC_CANARY_AT == ERHAI_PANIC_COPIES * sizeof(struct erhai_panic_record));
 	assert(ERHAI_PANIC_CONSOLE_AT == ERHAI_PANIC_CANARY_AT + ERHAI_PANIC_CANARY_BYTES && ERHAI_PANIC_AREA == 0x1f800);

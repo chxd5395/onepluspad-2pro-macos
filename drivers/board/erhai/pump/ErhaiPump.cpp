@@ -178,6 +178,7 @@ class ErhaiPump : public IOService {
     bool powerJoined = false;
     bool powerSeenOn = false;      // first setPowerState(kOn) arrived (pre-kOn kOff is not a sleep)
     bool sleepPending = false;     // setPowerState(kOff) waiting for acknowledgeSetPowerState()
+    IOOptionBits downPending = 0;  // systemWillShutdown(this) waiting for its answer
     bool resumed = false;          // setPowerState(kOn) woke the driver from s2idle
 
     static void entry(void *self, wait_result_t) { static_cast<ErhaiPump *>(self)->run(); }
@@ -188,6 +189,7 @@ class ErhaiPump : public IOService {
     void tearDown();
     void probeBus(Bus &b, const unsigned pins[2], const I2cTiming &t, Props &p);
     bool frame(uint64_t wokeAt);
+    void answerPending();
     void sleepRequest(uint64_t now, uint64_t &retryAt, uint64_t &wait5VSince, PumpFeed &feed);
     void telemetry(uint64_t now);
     void publishTelemetry(const Telemetry &t);
@@ -202,6 +204,7 @@ public:
     void stop(IOService *provider) override;
     void free() override;
     IOReturn setPowerState(unsigned long state, IOService *device) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
 };
 OSDefineMetaClassAndStructors(ErhaiPump, IOService)
 
@@ -370,14 +373,26 @@ bool ErhaiPump::frame(uint64_t wokeAt)
     return stepNow;
 }
 
-// Power-tree sleep (setPowerState(kOff), only on real s2idle — never on Full->DarkWake where
-// ErhaiPower holds kPMCPUAssertion so charging keeps running with the display off): stop any open
-// pump session, let ErhaiPower release the buck input and see VBUS back at 5 V, so that the tablet does
-// not sleep on a suspended input, then park the worker and acknowledge.
+void ErhaiPump::answerPending()
+{
+    IOLockLock(lock);
+    const bool sleep = sleepPending;
+    const IOOptionBits down = downPending;
+    sleepPending = false;
+    downPending = 0;
+    IOLockUnlock(lock);
+    if (sleep) acknowledgeSetPowerState();
+    if (down) IOService::systemWillShutdown(down);
+}
+
+// Before a shutdown or restart (systemWillShutdown), and before a power-tree sleep (setPowerState(kOff), only on
+// real s2idle — never on Full->DarkWake where ErhaiPower holds kPMCPUAssertion so charging keeps running with the
+// display off): stop any open pump session, let ErhaiPower release the buck input and see VBUS back at 5 V, so that
+// the tablet does not sleep on a suspended input, then park the worker and acknowledge.
 void ErhaiPump::sleepRequest(uint64_t now, uint64_t &retryAt, uint64_t &wait5VSince, PumpFeed &feed)
 {
     IOLockLock(lock);
-    const bool pending = sleepPending;
+    const bool pending = sleepPending || downPending;
     IOLockUnlock(lock);
     if (!pending) {
         retryAt = 0;
@@ -414,21 +429,18 @@ void ErhaiPump::sleepRequest(uint64_t now, uint64_t &retryAt, uint64_t &wait5VSi
         erhai_power_pump_sync(&status, false, &feed);
         if (!feed.inputAt5V) {
             if (now < wait5VSince + kSleepWait5VMs) return;
-            IOLog("ErhaiPump: the input is not back at 5 V before the sleep\n");
+            IOLog("ErhaiPump: the input is not back at 5 V before the sleep or shutdown\n");
         }
         wait5VSince = 0;
     }
     IOLockLock(lock);
-    const bool ack = sleepPending;
-    if (ack) {
-        held = true;
-        sleepPending = false;
-    }
+    const bool answer = sleepPending || downPending;
+    if (answer) held = true;
     IOLockUnlock(lock);
-    if (!ack) return;
+    if (!answer) return;
     cpuHold.release(cpuPort);
     if (irqAttached) irqPin.mask();
-    acknowledgeSetPowerState();
+    answerPending();
 }
 
 IOReturn ErhaiPump::setPowerState(unsigned long state, IOService *)
@@ -452,6 +464,22 @@ IOReturn ErhaiPump::setPowerState(unsigned long state, IOService *)
     IOLockUnlock(lock);
     kick();
     return kSleepAckUs;
+}
+
+// The adapter outlives the reset: left in a SUPERVOOC session or at a raised voltage it is found as a plain USB port
+// after it. The stock driver ends both here too (oplus_vooc_shutdown, oplus_wired_shutdown).
+void ErhaiPump::systemWillShutdown(IOOptionBits specifier)
+{
+    erhai_power_stop();
+    bool live = false;
+    if (lock) {
+        IOLockLock(lock);
+        live = threadStarted && !quit && !finished;
+        if (live) downPending = specifier;
+        IOLockUnlock(lock);
+    }
+    if (live) kick();
+    else IOService::systemWillShutdown(specifier);
 }
 
 // ErhaiPower's worker, when the model's want changed.
@@ -744,10 +772,8 @@ void ErhaiPump::stop(IOService *provider)
         kick();
         IOLockLock(lock);
         while (!finished) IOLockSleep(lock, &finished, THREAD_UNINT);
-        const bool ack = sleepPending;
-        sleepPending = false;
         IOLockUnlock(lock);
-        if (ack) acknowledgeSetPowerState();
+        answerPending();
         threadStarted = false;
     }
     if (powerJoined) {

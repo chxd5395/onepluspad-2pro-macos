@@ -16,7 +16,7 @@ using namespace sm8750policy;
 static int failures, checks;
 #define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
-// The actions as one string: "root:kIOPMEnableClamshell user gpu:342000 profile:1", in order.
+// The actions as one string: "root:kIOPMEnableClamshell user gpu:607000 profile:1", in order.
 static std::string str(const Actions &a)
 {
   std::string s;
@@ -98,7 +98,7 @@ static void table()
                     // The profile: Power Saver with Low Power Mode (the user's choice) whatever the power source; its GPU ceiling
                     // whenever it is in force (Sm8750Gpu applies the lower of it and its own maximum).
                     CHECK(v.profile == (lpm ? Profile::saver : Profile::balanced));
-                    CHECK(v.gpuKhz == (lpm ? 342000u : 0u));
+                    CHECK(v.gpuKhz == (lpm ? 607000u : 0u));
                     // gpio95: only with the display off, the cover open and attached; the latch for a suspend only with the cover
                     // open and attached, system sleep on and its bit 16.
                     CHECK(v.keyboardWake == (screen == Screen::off && lid == Lid::open && attached));
@@ -387,9 +387,9 @@ static void profile()
   in.power = Power::battery;
   std::string s = run(e, in);
   CHECK(s.find("profile:") == std::string::npos && s.find("gpu:") == std::string::npos);
-  // Low Power Mode on: Power Saver and its 342 MHz ceiling (Ubuntu's power-saver), whatever Sm8750Gpu's own maximum.
+  // Low Power Mode on: Power Saver and its 607 MHz ceiling, whatever Sm8750Gpu's own maximum.
   in.lpm = true;
-  CHECK(run(e, in) == "profile:1 gpu:342000");
+  CHECK(run(e, in) == "profile:1 gpu:607000");
   in.power = Power::external;
   s = run(e, in);
   CHECK(s.find("profile:") == std::string::npos && s.find("gpu:") == std::string::npos);
@@ -404,7 +404,7 @@ static void profile()
   CHECK(view(actLid(), bat, true).profile == Profile::balanced);
   // Power Saver's ceiling is the constant, with every configuration.
   bat.lpm = true;
-  CHECK(view(actLid(), bat, true).gpuKhz == kPowerSaverGpuKhz && kPowerSaverGpuKhz == 342000u);
+  CHECK(view(actLid(), bat, true).gpuKhz == kPowerSaverGpuKhz && kPowerSaverGpuKhz == 607000u);
 }
 
 static void profileUnsupported()
@@ -432,8 +432,8 @@ static void thermalSharedSlot()
   Engine e(c);
   Inputs in = base();
   in.lpm = true;
-  CHECK(run(e, in).find("gpu:342000") != std::string::npos);
-  CHECK(e.gpuWritten() == 342000);
+  CHECK(run(e, in).find("gpu:607000") != std::string::npos);
+  CHECK(e.gpuWritten() == 607000);
   CHECK(e.tickMs(in) == Engine::kTickMs);
   // Sm8750Thermal goes passive (its 160 MHz in the slot): not written over, and Low Power Mode off does not clear it.
   in.thermal = Thermal::passive;
@@ -444,29 +444,29 @@ static void thermalSharedSlot()
   in.lpm = true;
   // Back below passive (Sm8750Thermal cleared the slot): ours again.
   in.thermal = Thermal::warm;
-  CHECK(run(e, in).find("gpu:342000") != std::string::npos);
+  CHECK(run(e, in).find("gpu:607000") != std::string::npos);
   // The race: passive came between the read and the write: Sm8750Thermal's ceiling put back.
   Engine r(c);
   Inputs ri = base();
   ri.lpm = true;
   Actions a = r.step(ri, 0);
-  CHECK(str(a).find("gpu:342000") != std::string::npos);
-  const Actions back = r.gpuDone(342000, Result::taken, Thermal::passive);
+  CHECK(str(a).find("gpu:607000") != std::string::npos);
+  const Actions back = r.gpuDone(607000, Result::taken, Thermal::passive);
   CHECK(str(back) == "gpu:160000");
   r.gpuRestored(160000, Result::taken);
   CHECK(r.gpuHeld() && r.gpuWritten() == 160000);
   ri.thermal = Thermal::passive;
   CHECK(str(r.step(ri, 0)).find("gpu:") == std::string::npos);
   ri.thermal = Thermal::normal;
-  CHECK(str(r.step(ri, 0)).find("gpu:342000") != std::string::npos);
+  CHECK(str(r.step(ri, 0)).find("gpu:607000") != std::string::npos);
   // Sm8750Gpu not there yet: asked again at the next step.
   Engine m(c);
   Inputs mi = base();
   mi.lpm = true;
   Actions first = m.step(mi, 0);
-  CHECK(str(first).find("gpu:342000") != std::string::npos);
-  m.gpuDone(342000, Result::absent, Thermal::normal);
-  CHECK(str(m.step(mi, 0)).find("gpu:342000") != std::string::npos);
+  CHECK(str(first).find("gpu:607000") != std::string::npos);
+  m.gpuDone(607000, Result::absent, Thermal::normal);
+  CHECK(str(m.step(mi, 0)).find("gpu:607000") != std::string::npos);
   // Thermal tick without the keyboard: 5 s while our ceiling is in the slot.
   Config nk = c;
   nk.keyboard = false;
@@ -492,8 +492,8 @@ static void ownGpuSlot()
   Inputs in = base();
   in.lpm = true;
   in.gpuClients = 4;
-  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (none) root:kIOPMEnableClamshell root:kIOPMClamshellOpened profile:1 gpu:342000@1");
-  CHECK(e.gpuOwnSlot() && e.gpuWritten() == 342000 && !e.gpuHeld());
+  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (none) root:kIOPMEnableClamshell root:kIOPMClamshellOpened profile:1 gpu:607000@1");
+  CHECK(e.gpuOwnSlot() && e.gpuWritten() == 607000 && !e.gpuHeld());
   CHECK(e.tickMs(in) == 0);   // no 5 s tick for the GPU
   // Sm8750Thermal passive (the shell no longer reads the breadcrumb; even a stale one is ignored): Low Power Mode off clears our slot, on
   // writes it again, never held.
@@ -501,7 +501,7 @@ static void ownGpuSlot()
   in.lpm = false;
   CHECK(run(e, in).find("gpu:0@1") != std::string::npos && !e.gpuHeld());
   in.lpm = true;
-  CHECK(run(e, in).find("gpu:342000@1") != std::string::npos && !e.gpuHeld());
+  CHECK(run(e, in).find("gpu:607000@1") != std::string::npos && !e.gpuHeld());
   CHECK(e.tickMs(in) == 0);
   // No put-back after a write, whatever the breadcrumb says.
   Engine r(c);
@@ -509,16 +509,16 @@ static void ownGpuSlot()
   ri.lpm = true;
   ri.gpuClients = 4;
   Actions a = r.step(ri, 0);
-  CHECK(str(a).find("gpu:342000@1") != std::string::npos);
-  CHECK(r.gpuDone(342000, Result::taken, Thermal::passive, kGpuClientPolicy).n == 0);
-  CHECK(r.gpuWritten() == 342000 && !r.gpuHeld());
+  CHECK(str(a).find("gpu:607000@1") != std::string::npos);
+  CHECK(r.gpuDone(607000, Result::taken, Thermal::passive, kGpuClientPolicy).n == 0);
+  CHECK(r.gpuWritten() == 607000 && !r.gpuHeld());
   // A Sm8750Gpu with no slots property (or one slot): the shared slot and the old arbitration, param2 null.
   for (uint32_t clients : {0u, 1u}) {
     Engine o(c);
     Inputs oi = base();
     oi.lpm = true;
     oi.gpuClients = clients;
-    CHECK(run(o, oi).find("gpu:342000") != std::string::npos);
+    CHECK(run(o, oi).find("gpu:607000") != std::string::npos);
     CHECK(run(o, oi).find("@") == std::string::npos);
     CHECK(!o.gpuOwnSlot() && o.tickMs(oi) == Engine::kTickMs);
     oi.thermal = Thermal::passive;
@@ -530,9 +530,9 @@ static void ownGpuSlot()
   Inputs mi = base();
   mi.lpm = true;
   Actions first = m.step(mi, 0);
-  CHECK(str(first).find("gpu:342000") != std::string::npos && str(first).find("@") == std::string::npos);
-  CHECK(m.gpuDone(342000, Result::taken, Thermal::passive, kGpuClientPolicy).n == 0);
-  CHECK(m.gpuOwnSlot() && m.gpuWritten() == 342000 && !m.gpuHeld() && m.tickMs(mi) == 0);
+  CHECK(str(first).find("gpu:607000") != std::string::npos && str(first).find("@") == std::string::npos);
+  CHECK(m.gpuDone(607000, Result::taken, Thermal::passive, kGpuClientPolicy).n == 0);
+  CHECK(m.gpuOwnSlot() && m.gpuWritten() == 607000 && !m.gpuHeld() && m.tickMs(mi) == 0);
   mi.lpm = false;
   CHECK(str(m.step(mi, 0)).find("gpu:0@1") != std::string::npos);
   // Seen once, for the boot: an input without the property later does not bring the shared path back.
@@ -551,7 +551,7 @@ static void ownGpuSlot()
   hi.thermal = Thermal::passive;
   CHECK(run(h, hi).find("gpu:") == std::string::npos && h.gpuHeld());
   hi.gpuClients = 4;
-  CHECK(run(h, hi).find("gpu:342000@1") != std::string::npos && !h.gpuHeld());
+  CHECK(run(h, hi).find("gpu:607000@1") != std::string::npos && !h.gpuHeld());
   // Not acting (level 1): the same decisions, the client named.
   Config obs = c;
   obs.act = false;
@@ -559,7 +559,7 @@ static void ownGpuSlot()
   Inputs oi = base();
   oi.lpm = true;
   oi.gpuClients = 4;
-  CHECK(run(ob, oi).find("gpu:342000@1") != std::string::npos);
+  CHECK(run(ob, oi).find("gpu:607000@1") != std::string::npos);
 }
 
 // The profile Sm8750Thermal is left with after each turn: its Low Power Mode CPU ceiling (mode 1) exactly when Sm8750Policy decided

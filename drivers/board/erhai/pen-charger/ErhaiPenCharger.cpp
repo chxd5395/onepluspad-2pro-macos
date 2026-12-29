@@ -19,6 +19,7 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#include <Sm8750DisplayFollow.h>
 #include <Sm8750TlmmIrq.h>
 #include <Sm8750TlmmPins.h>
 #include "PenLink.h"
@@ -119,6 +120,7 @@ class ErhaiPenCharger : public IOService {
     sm8750irq::Waiter own{};
     volatile uint32_t *word = nullptr;
     Session *session = nullptr;
+    sm8750display::Follow display;
     bool hardwareOk = false;
     bool irqAttached = false;
     Telemetry published{};
@@ -283,6 +285,7 @@ void ErhaiPenCharger::publishTelemetry(const Telemetry &t)
     p.flag("Charging", s.charging);
     p.flag("Full", s.full);
     p.flag("Mislocated", s.mislocated);
+    p.flag("Scan", s.scan);
     p.text("StopReason", stopReasonName(s.stopReason));
     p.num("FirmwareVersion", s.fwVersion);
     p.num("CalibrationTimes", s.caliTimes);
@@ -378,6 +381,7 @@ void ErhaiPenCharger::run()
 
     erhai_power_pen_attach(wakeEntry, this);
     sleepNotifier = registerSleepWakeInterest(sleepEntry, this);
+    display.start([](void *ctx, int) { wakeEntry(ctx); }, this);
 
     for (;;) {
         volatile uint32_t *w = __atomic_load_n(&word, __ATOMIC_ACQUIRE);
@@ -397,6 +401,7 @@ void ErhaiPenCharger::run()
 
         if (doSleep) session->beginSuspend(uptimeMs(), hb);
         else if (doResume) session->resume();
+        session->setDisplay(!display.dark());
 
         bool irqPending = false;
         if (session->status().phase == Phase::Running && irqPin.latched()) {
@@ -426,6 +431,7 @@ void ErhaiPenCharger::run()
         sleepUntil(seen, deadline);
     }
 
+    display.stop();
     if (sleepNotifier) {
         sleepNotifier->remove();
         sleepNotifier = nullptr;

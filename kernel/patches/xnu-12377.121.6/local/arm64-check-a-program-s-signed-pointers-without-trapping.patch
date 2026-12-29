@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:59:25 +0800
+Subject: [PATCH] arm64: check a program's signed pointers without trapping
+
+The CPU has FPAC: a failed AUT instruction traps instead of poisoning its
+result. The kernel authenticates pointers a program hands it, such as the
+program counter of thread_set_state(), with ml_auth_ptr_unchecked(), which must
+not trap. XNU has a strip, sign and compare form for CPUs with FPAC but builds
+it only for Armv8.6 targets and virtual machines, so a bad pointer from any
+program ended in a kernel panic. Build that form here too: the program fails,
+the system goes on.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
+index d4bb03e..2f6ee27 100644
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -1350,7 +1350,7 @@ void ml_thread_set_jop_pid(thread_t thread, task_t task);
+ void *
+ ml_poison_ptr(void *ptr, ptrauth_key key);
+ 
+-#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM
++#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(BCM2837)
+ /*
+  * ptrauth_sign_unauthenticated() reimplemented using asm volatile, forcing the
+  * compiler to assume this operation has side-effects and cannot be reordered
+@@ -1382,7 +1382,7 @@ ml_poison_ptr(void *ptr, ptrauth_key key);
+ #else
+ #define _ml_auth_ptr_unchecked(_ptr, _suffix, _modifier) \
+ 	asm volatile ("aut" #_suffix " %[ptr], %[modifier]" : [ptr] "+r"(_ptr) : [modifier] "r"(_modifier));
+-#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM */
++#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(BCM2837) */
+ 
+ /**
+  * Authenticates a signed pointer without trapping on failure.

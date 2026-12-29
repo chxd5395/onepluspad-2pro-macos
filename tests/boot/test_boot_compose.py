@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import struct
 import tempfile
+import tomllib
 import unittest
 import zlib
 
@@ -225,6 +226,15 @@ class Compose(unittest.TestCase):
         self.assertEqual(H['list_socs'](out), out)
         with self.assertRaisesRegex(ValueError, 'names no SoC'):
             H['list_socs'](fdt())
+
+    def test_the_crash_log_of_the_board(self):
+        """A tablet with 8 GB has no memory where the Linux release keeps its crash log (#975)."""
+        base, size = tomllib.loads(H['DEFAULT_BOARD'].read_text())['boot']['firmware']['ramoops_base'], 0x200000
+        tree = lambda at: fdt(('other@81000000', {'reg': struct.pack('>QQ', 0x81000000, size)}),
+                              ('ramoops@afff00000', {'reg': struct.pack('>QQ', at, size), 'record-size': b'\0\2\0\0'}))
+        self.assertEqual(H['place_ramoops'](tree(0xafff00000), base), tree(base))
+        with self.assertRaisesRegex(ValueError, 'reserves no ramoops'):
+            H['place_ramoops'](fdt(), base)
 
     def test_unused_reservations(self):
         """The board's list is disabled in the bootloader's tree, which then grants that memory (#642)."""

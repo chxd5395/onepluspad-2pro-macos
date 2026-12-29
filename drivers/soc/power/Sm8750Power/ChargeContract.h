@@ -297,7 +297,8 @@ static inline void sm8750_contract_publish(Sm8750ChargeContract *c, uint64_t now
     c->pdo_origin = valid ? origin : (uint8_t)SM8750_CONTRACT_PDO_NONE;
     c->protocol = valid ? d.protocol : 0; c->object = valid ? d.object : 0;
     c->mv = valid ? d.mv : 0; c->ma = valid ? d.ma : 0; c->source_ma = valid ? d.source_ma : 0;
-    c->last_error = valid || !c->stage_pd ? SM8750_CONTRACT_OK : SM8750_CONTRACT_RDO;
+    /* Only a sink asks with an RDO. */
+    c->last_error = valid || !c->stage_pd || !c->stage_sink ? SM8750_CONTRACT_OK : SM8750_CONTRACT_RDO;
     c->updated_ms = now_ms; ++c->seq; c->stage = Sm8750ContractIdle; c->wire = 0;
 }
 /* Return 0 not this owner/unexpected late transport ACK; 1 consumed; 2 new

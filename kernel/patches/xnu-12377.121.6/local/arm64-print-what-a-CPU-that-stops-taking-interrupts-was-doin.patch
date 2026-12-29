@@ -19,49 +19,13 @@ the processor state, the running thread (tid, name, process, state, priority, pr
 the phase it reached. sm8750_stuck_policy.h turns these into the verdict the first line carries: answers, in-idle, in-irq
 or in-thread.
 
-The guard's resets also keep the console from before their last tick in the panic area, as a panic's reset does, since
-the boot chain rewrites the pstore ring and machdep.sm8750_last_console was empty after them.
-
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 44d6dcf..106977c 100644
+index 95c134f..62ea7a1 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1478,6 +1478,18 @@ erhai_panic_console_save(void)
- 	__builtin_arm_dsb(0xf);
- }
- 
-+/* A reset of the boot guard's own: the console from MARK on, as a panic's reset keeps it, for the next boot's
-+ * machdep.sm8750_last_console (the boot chain rewrites the pstore ring). */
-+static void
-+erhai_reset_console_keep(uint64_t mark)
-+{
-+	if (os_atomic_load(&erhai_panic_written, relaxed)) {
-+		return;   /* a panic's console is kept instead */
-+	}
-+	erhai_panic_console_mark = mark;
-+	erhai_panic_console_save();
-+}
-+
- const char *
- erhai_panic_console(uint32_t *len)
- {
-@@ -1977,11 +1989,13 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
- 		sm8750_guard_max_gap_ns = now - sm8750_guard_last_ns;
- 	}
- 	sm8750_guard_last_ns = now;
-+	const uint64_t mark = console_pstore_mark();
- 	if (sm8750_reboot_ns != 0 && !sm8750_guard_silent && now - sm8750_reboot_ns > (uint64_t)sm8750_reboot_grace_s * NSEC_PER_SEC) {
- 		sm8750_guard_silent = true;
- 		printf("erhai-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
- 		    (now - sm8750_reboot_ns) / NSEC_PER_SEC, sm8750_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
- 		erhai_reset_cause_set(ERHAI_RESET_GUARD_HALT);
-+		erhai_reset_console_keep(mark);
- 		delay(200000);
- 		(void)sm8750_psci_call(sm8750_reboot_halt ? SM8750_PSCI_SYSTEM_OFF : SM8750_PSCI_SYSTEM_RESET);
- 		return;   /* still here: the watchdog bites within 32 s */
-@@ -1993,7 +2007,13 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
+@@ -1981,6 +1981,11 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
  			sm8750_guard_silent = true;
  			printf("erhai-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
  			    "into %s\n", stuck, SM8750_GUARD_QUIET_TICKS, into);
@@ -71,18 +35,8 @@ index 44d6dcf..106977c 100644
 +			}
 +			sm8750_stuck_dump("erhai-boot-guard", quiet, false);
  			erhai_reset_cause_set(ERHAI_RESET_GUARD_CPU);
-+			erhai_reset_console_keep(mark);
  			delay(200000);
  			sm8750_psci_reset();
- 			return;   /* still here: no more pings, the watchdog bites within 32 s */
-@@ -2012,6 +2032,7 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
- 		    sm8750_guard_exec_name, into);
- 		sm8750_guard_log();
- 		erhai_reset_cause_set(ERHAI_RESET_GUARD);
-+		erhai_reset_console_keep(mark);
- 		delay(200000);
- 		sm8750_psci_reset();
- 		return;   /* still here: no more pings, the watchdog bites within 32 s */
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index e6d92fd..e92cb6c 100644
 --- a/osfmk/arm64/sleh.c
@@ -112,7 +66,7 @@ index e6d92fd..e92cb6c 100644
  	entropy_collect();
  
 diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
-index 528d2d7..8e9d4be 100644
+index e50114e..6b6c606 100644
 --- a/osfmk/arm64/sm8750_pm.c
 +++ b/osfmk/arm64/sm8750_pm.c
 @@ -78,6 +78,8 @@ _Static_assert(SM8750_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,

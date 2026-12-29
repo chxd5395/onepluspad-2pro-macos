@@ -172,13 +172,15 @@ static void testBilinearScaler()
 static void testCursor()
 {
     const uint32_t kWhite = 0xffffffffu, kHalf = 0x80808080u;
-    std::vector<uint32_t> image(64 * 48);
+    std::vector<uint32_t> image(64 * 48), previous(image.size(), kBlack);
     const Rect box{12, 8, 21, 30};
     for (int32_t y = box.y; y < box.bottom(); ++y)
         for (int32_t x = box.x; x < box.right(); ++x)
-            image[size_t(y) * 64 + size_t(x)] = y == box.y ? kHalf : kWhite;
+            previous[size_t(y) * 64 + size_t(x)] = image[size_t(y) * 64 + size_t(x)] = y == box.y ? kHalf : kWhite;
     const RowSource source{reinterpret_cast<const uint8_t *>(image.data()), 64 * 4, 64, 48, kFormatBGRA};
 
+    // The same glyph on a surface whose other pixels were not cleared.
+    const RowSource reused{reinterpret_cast<const uint8_t *>(previous.data()), 64 * 4, 64, 48, kFormatBGRA};
     const BaseGeometry place = gopscale::cursorGeometry({{}, {300, -20, 0, 0}}, 64, 48);
     CHECK(gopscale::sameSize(place) && place.source == panelRect(64, 48) && place.destination.x == 300 && place.destination.y == -20);
     CHECK(gopscale::scaledGlyph({}, place).empty());
@@ -188,8 +190,8 @@ static void testCursor()
         CHECK(!gopscale::sameSize(g));
         const Rect part = gopscale::scaledGlyph(box, g);
         std::vector<uint32_t> rows(64 * 2), out(size_t(size.w) * size_t(size.h)), whole(out.size());
-        gopscale::scaleGlyph(out.data(), uint32_t(size.w), part, source, g, rows.data());
-        gopscale::scaleGlyph(whole.data(), uint32_t(size.w), panelRect(uint32_t(size.w), uint32_t(size.h)), source, g, rows.data());
+        gopscale::scaleGlyph(out.data(), uint32_t(size.w), part, box, reused, g, rows.data());
+        gopscale::scaleGlyph(whole.data(), uint32_t(size.w), size, g.source, source, g, rows.data());
         double sum = 0;
         for (int32_t y = 0; y < size.h; ++y)
             for (int32_t x = 0; x < size.w; ++x) {

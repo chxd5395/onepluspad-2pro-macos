@@ -451,9 +451,11 @@ def native(work):
     (root / 'etc/installer-board').write_text(
         f'DISK={config["disk"]}\nUSB_VENDOR={config["usb_vendor"]}\nUSB_PRODUCT={config["usb_product"]}\n'
         f'SDAM_OF_SUFFIX={stage0["sdam_of_suffix"]}\nSDAM_HEADER_OFFSET={stage0["sdam_header_offset"]}\n'
-        f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={stage0["sdam_offset"]}\nSESSION_SECONDS={seconds}\n')
+        f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={stage0["sdam_offset"]}\nSESSION_SECONDS={seconds}\n'
+        + LAYOUT['names']())
     kernel = (work / 'Image').read_bytes()
-    dtb = hook['list_socs']((work / 'linux.dtb').read_bytes())
+    dtb = hook['place_ramoops'](hook['list_socs']((work / 'linux.dtb').read_bytes()),
+                                BOARD['CONFIG']['boot']['firmware']['ramoops_base'])
     # Deterministic gzip: ABL inflates a gzip kernel, and the 66 MB Image would leave no room in boot_a.
     kernel_gz = gzip.compress(kernel, 9, mtime=0)
     version = (REPO / 'VERSION').read_text().strip()
@@ -523,6 +525,7 @@ def installer_version(session_seconds, prebuilt_sums=None, release_base=None):
         'installer': board['installer'],
         'stage0': board['boot']['stage0'],
         'socs': board['boot']['socs'],
+        'ramoops_base': board['boot']['firmware']['ramoops_base'],
         'prebuilt': hashlib.sha256(Path(prebuilt_sums).read_bytes()).hexdigest() if prebuilt_sums else None,
         'apfsprogs': tools['apfsprogs'],
         'release_base': release_base,

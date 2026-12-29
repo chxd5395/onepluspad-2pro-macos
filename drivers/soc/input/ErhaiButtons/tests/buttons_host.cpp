@@ -7,6 +7,7 @@
 #include "Sm8750SpmiObserver.h"
 #include "Buttons.h"
 #include "HidReports.h"
+#include "KeyCombo.h"
 #include "PowerKey.h"
 #include <cstdio>
 #include <map>
@@ -135,7 +136,7 @@ static void testDebounce()
     for (unsigned i = 0; i < 6; ++i, t += kPollMs) got = d.update(true, kKeyPower, t);
     CHECK(got == kKeyPower);
   }
-  {   // read errors: shorter than the debounce keep the key, longer release it
+  {   // read errors: the key stays as it was, however long they last
     Debounce d;
     uint64_t t = 0;
     for (unsigned i = 0; i < 10; ++i, t += kPollMs) d.update(true, 0, t);
@@ -145,9 +146,12 @@ static void testDebounce()
     CHECK(d.update(false, 0, t) == kKeyVolumeDown);
     t += kPollMs;
     CHECK(d.update(true, kKeyVolumeDown, t) == kKeyVolumeDown);
+    for (unsigned i = 0; i < 100; ++i) CHECK(d.update(false, 0, t += kPollMs) == kKeyVolumeDown);
     uint8_t got = kKeyVolumeDown;
-    for (unsigned i = 0; i < 6; ++i) got = d.update(false, kKeyVolumeDown, t += kPollMs);
+    for (unsigned i = 0; i < 6; ++i) got = d.update(true, 0, t += kPollMs);
     CHECK(got == 0);
+    // Nor does an error count for a debounce that has begun.
+    for (unsigned i = 0; i < 6; ++i) CHECK(d.update(i % 2, kKeyVolumeDown, t += kPollMs) == (i == 5 ? kKeyVolumeDown : 0));
   }
 }
 
@@ -212,19 +216,33 @@ struct KeyRun {
   struct Ask { uint64_t at; uint32_t heldMs; };
   std::vector<std::pair<uint64_t, uint8_t>> reports;   // (ms, report) at each change, a pulse as two entries
   std::vector<Ask> asks;
+  std::vector<uint64_t> screenshots;
   Debounce d;
+  KeyCombo c;
   PowerKey k;
   uint8_t sent = 0;
-  bool policyThere = true, policyTakes = true;
+  bool policyThere = true, policyTakes = true, lit = true;
   uint8_t mask = kKeysAll;
+  VolumeKeys volume;
+  uint32_t angle = UINT32_MAX;
+  uint8_t previous = 0;
+  unsigned reads = 0;
   void sample(uint8_t raw, uint64_t t)
   {
     const uint8_t down = d.update(true, raw, t);
-    const bool power = down & kKeyPower;
+    volume.latch(down, previous, [&] { ++reads; return angle; });
+    previous = down;
+    const ComboStep combo = c.update(down, lit && policyThere, t);
+    if (combo.screenshot) {
+      k.reset();
+      screenshots.push_back(t);
+    }
+    const bool power = combo.keys & kKeyPower;
     const bool hold = k.starts(power) && (mask & kKeyPower) && policyThere;
     uint32_t held = 0;
     const PowerStep step = k.update(power, hold, t, &held);
-    const uint8_t report = k.report(down, mask);
+    const uint8_t report = k.report(volume.map(combo.keys), mask);
+    if (combo.pulseNear) reports.push_back({t, sent = uint8_t(report | volume.map(kKeyNearVolume))});
     if (step == PowerStep::ask) {
       asks.push_back({t, held});
       if (!policyTakes) {
@@ -244,6 +262,138 @@ struct KeyRun {
     for (uint64_t t = start; t < until; t += kPollMs) sample(uint8_t(other | (t >= from && t < from + length ? kKeyPower : 0)), t);
   }
 };
+
+static void testVolumeRotation()
+{
+  const uint8_t near = decodeKeys(0x40, 0x01), far = decodeKeys(0, 0);
+  struct Position { uint32_t angle; uint8_t nearUsage, farUsage; };
+  const Position positions[] = {
+    {0, kKeyVolumeDown, kKeyVolumeUp}, {90, kKeyVolumeUp, kKeyVolumeDown},
+    {180, kKeyVolumeUp, kKeyVolumeDown}, {270, kKeyVolumeDown, kKeyVolumeUp},
+  };
+  for (const auto &pos : positions) {
+    for (uint8_t key : {near, far}) {
+      KeyRun r;
+      r.angle = pos.angle;
+      const uint8_t expected = key == near ? pos.nearUsage : pos.farUsage;
+      for (uint64_t t = 0; t < 500; t += kPollMs) r.sample(t >= 100 && t < 300 ? key : 0, t);
+      CHECK(r.asks.empty() && r.reads == 1);
+      CHECK(r.reports.size() == 2 && r.reports[0].second == expected && r.reports[1].second == 0);
+    }
+  }
+  KeyRun r;
+  r.lit = false;   // no chord to wait for
+  uint64_t now = 0;
+  auto hold = [&](uint8_t keys, uint32_t angle) {
+    r.angle = angle;
+    const uint64_t end = now + 100;
+    for (; now < end; now += kPollMs) r.sample(keys, now);
+    return r.sent;
+  };
+  CHECK(hold(0, UINT32_MAX) == 0 && r.reads == 0);
+  CHECK(hold(near, UINT32_MAX) == kKeyVolumeUp);
+  CHECK(hold(near, 0) == kKeyVolumeUp && r.reads == 1);
+  CHECK(hold(0, 0) == 0);
+  CHECK(hold(near, 0) == kKeyVolumeDown);
+  CHECK(hold(near, 180) == kKeyVolumeDown && r.reports.size() == 3);
+  CHECK(hold(near | far, 180) == (kKeyVolumeUp | kKeyVolumeDown));
+  CHECK(hold(far, 180) == kKeyVolumeUp && r.reads == 2);
+  CHECK(hold(0, 180) == 0);
+  CHECK(hold(near, 0) == kKeyVolumeDown);
+  const auto before = r.reports.size();
+  CHECK(hold(far, 90) == kKeyVolumeDown && r.reads == 4);
+  CHECK(r.reports.size() == before);  // same HID usage, no intermediate release
+  CHECK(hold(0, 90) == 0);
+  CHECK(hold(far, 90) == kKeyVolumeDown && r.reports.size() == before + 2);
+  CHECK(hold(near, 90) == kKeyVolumeUp);
+  CHECK(hold(0, 90) == 0);
+  CHECK(hold(kKeyPower, 180) == 0 && r.reads == 6);
+  CHECK(hold(kKeyPower | near, 0) == kKeyVolumeDown);
+  CHECK(hold(near, 180) == kKeyVolumeDown && r.asks.size() == 1);
+  CHECK(hold(0, 180) == 0);
+  r.policyThere = false;
+  CHECK(hold(near | kKeyPower, 270) == (kKeyVolumeDown | kKeyPower));
+  r.d = Debounce();
+  r.k.reset();
+  CHECK(hold(near | kKeyPower, 180) == 0);
+  CHECK(hold(0, 180) == 0);
+  CHECK(hold(near, 180) == kKeyVolumeUp);
+}
+
+static void testKeyCombo()
+{
+  using Reports = std::vector<std::pair<uint64_t, uint8_t>>;
+  constexpr uint8_t kFar = uint8_t(kKeysAll & ~kScreenshotKeys);
+  constexpr uint64_t kLate = kDebounceMs + kPollMs - kDebounceMs % kPollMs;   // from an edge to its debounced sample
+  struct Span { uint64_t from, to; };
+  auto run = [](Span power, Span near, Span far = {0, 0}, void (*set)(KeyRun &) = nullptr) {
+    KeyRun r;
+    if (set) set(r);
+    for (uint64_t t = 0; t < 4000; t += kPollMs)
+      r.sample(uint8_t((t >= power.from && t < power.to ? kKeyPower : 0) | (t >= near.from && t < near.to ? kKeyNearVolume : 0) |
+                       (t >= far.from && t < far.to ? kFar : 0)), t);
+    return r;
+  };
+  // Either key first, up to the delay apart: one screenshot at the first release, and neither key's own work.
+  for (int delta : {-150, -60, 0, 60, 150}) {
+    const uint64_t near = uint64_t(1000 + delta);
+    for (uint64_t release : {1240, 1300, 1360}) {
+      const KeyRun r = run({1000, 1300}, {near, release});
+      CHECK(r.screenshots == std::vector<uint64_t>{(release < 1300 ? release : 1300) + kLate} && r.reports.empty() && r.asks.empty());
+    }
+  }
+  // Further apart each key does its own work. The near one is late by the delay only when it is the first.
+  KeyRun r = run({1160, 1360}, {1000, 1360});
+  CHECK(r.screenshots.empty() && r.asks.size() == 1);
+  CHECK((r.reports == Reports{{1000 + kLate + kCombineKeyDelayMs, kKeyNearVolume}, {1360 + kLate, 0}}));
+  r = run({1000, 1360}, {1160, 1360});
+  CHECK(r.screenshots.empty() && r.asks.size() == 1 && (r.reports == Reports{{1160 + kLate, kKeyNearVolume}, {1360 + kLate, 0}}));
+  // The near key alone, short and long, in the mapping of the screen's angle; and short before a press of power.
+  for (uint32_t angle : {0u, 90u}) {
+    const uint8_t usage = angle ? kKeyVolumeUp : kKeyVolumeDown;
+    auto turn = angle ? +[](KeyRun &k) { k.angle = 90; } : +[](KeyRun &k) { k.angle = 0; };
+    r = run({0, 0}, {1000, 1090}, {0, 0}, turn);
+    CHECK((r.reports == Reports{{1090 + kLate, usage}, {1090 + kLate, 0}}));
+    r = run({0, 0}, {1000, 1800}, {0, 0}, turn);
+    CHECK((r.reports == Reports{{1000 + kLate + kCombineKeyDelayMs, usage}, {1800 + kLate, 0}}));
+  }
+  r = run({1140, 1320}, {1000, 1080});
+  CHECK(r.screenshots.empty() && r.asks.size() == 1 && (r.reports == Reports{{1080 + kLate, kKeyNearVolume}, {1080 + kLate, 0}}));
+  // The far key is never late, is no part of a chord, and ends one.
+  r = run({0, 0}, {0, 0}, {1000, 1090});
+  CHECK((r.reports == Reports{{1000 + kLate, kFar}, {1090 + kLate, 0}}));
+  r = run({1000, 1220}, {0, 0}, {1020, 1220});
+  CHECK(r.screenshots.empty() && r.asks.size() == 1 && r.reports.front() == (std::pair<uint64_t, uint8_t>{1020 + kLate, kFar}));
+  for (Span near : {Span{1000, 1400}, Span{1030, 1400}, Span{1060, 1400}})
+    for (Span far : {Span{1000, 1400}, Span{1040, 1400}, Span{1200, 1400}}) CHECK(run({1030, 1400}, near, far).screenshots.empty());
+  // Held on, the chord is the power key's long press.
+  r = run({1000, 3200}, {1060, 3200});
+  CHECK(r.screenshots.empty() && r.asks.empty() && r.k.longPresses() == 1);
+  CHECK((r.reports == Reports{{1000 + kLate + kLongPressMs, kKeyPower}, {3200 + kLate, 0}}));
+  // One for each time both were up.
+  r = KeyRun();
+  for (uint64_t t = 0; t < 4000; t += kPollMs) {
+    const bool power = (t >= 500 && t < 1500) || (t >= 2000 && t < 2250);
+    const bool near = (t >= 520 && t < 750) || (t >= 950 && t < 1200) || (t >= 2020 && t < 2250);
+    r.sample(uint8_t((power ? kKeyPower : 0) | (near ? kKeyNearVolume : 0)), t);
+  }
+  CHECK(r.screenshots.size() == 2 && r.reports.empty() && r.asks.empty());
+  // In the dark the power key is the power key.
+  r = run({1060, 1260}, {1000, 1260}, {0, 0}, [](KeyRun &k) { k.lit = false; });
+  CHECK(r.screenshots.empty() && r.asks.size() == 1 && (r.reports == Reports{{1000 + kLate, kKeyNearVolume}, {1260 + kLate, 0}}));
+  // Without Sm8750Policy both go to macOS as they are.
+  r = run({1060, 1260}, {1000, 1260}, {0, 0}, [](KeyRun &k) { k.policyThere = false; });
+  CHECK(r.screenshots.empty() && (r.reports == Reports{{1000 + kLate, kKeyNearVolume}, {1060 + kLate, kScreenshotKeys}, {1260 + kLate, 0}}));
+  // A system sleep forgets a chord, and a key that waits for one.
+  for (uint8_t keys : {kScreenshotKeys, kKeyNearVolume}) {
+    r = KeyRun();
+    for (uint64_t t = 0; t < 2000; t += kPollMs) {
+      if (t == 1100) r.d = Debounce(), r.c.reset(), r.k.reset();
+      r.sample(t >= 1000 && t < 1100 ? keys : 0, t);
+    }
+    CHECK(r.screenshots.empty() && r.reports.empty() && r.asks.empty());
+  }
+}
 
 static void testPowerKey()
 {
@@ -388,6 +538,8 @@ int main()
   testDecode();
   testDebounce();
   testWaits();
+  testVolumeRotation();
+  testKeyCombo();
   testPowerKey();
   testDescriptor();
   if (failures) {

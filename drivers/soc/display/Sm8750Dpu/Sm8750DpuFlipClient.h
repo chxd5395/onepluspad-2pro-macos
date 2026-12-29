@@ -61,7 +61,7 @@ struct Sm8750DpuVsyncRequest {
 };
 
 // The panel's refresh rate: p1 is the mode's place in the board's kModes, a video-mode panel's. Returns kIOReturnSuccess once the panel is
-// scanned out in it, else it runs as before; kIOReturnNotReady while it is asleep. Blocks for a few frames, as a flip does.
+// scanned out in it, else it runs as before. A panel that is asleep takes the mode as it wakes. Blocks for a few frames, as a flip does.
 #define kSm8750DpuModeFunction "Sm8750DpuMode"
 
 // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's
@@ -97,6 +97,13 @@ enum Sm8750DpuFlipResult : uint32_t {
   kSm8750DpuFlipPaused,        // panel asleep or unsafe, no external display: keep the request and retry after wake
   kSm8750DpuFlipResults
 };
+
+// Whether a refused frame can be shown later as it is. A sleeping panel's waits for the wake, as nobody sends it again; the external
+// display is brought the frame of the moment when it starts.
+constexpr bool sm8750DpuFlipPasses(uint32_t output, uint32_t result)
+{
+  return result == kSm8750DpuFlipSlots || result == kSm8750DpuFlipLatch || (result == kSm8750DpuFlipPaused && output == kSm8750DpuPanel);
+}
 
 enum Sm8750DpuCursorOp : uint32_t {
   kSm8750DpuCursorKeep = 0,    // leave hardware cursor unchanged

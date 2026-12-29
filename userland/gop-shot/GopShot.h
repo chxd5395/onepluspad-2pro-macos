@@ -16,7 +16,7 @@
 #define GOP_SHOT_MAX_DIM 16383u           // 4-byte stride fits UINT16_MAX
 #define GOP_SHOT_BGRA8 0x42475241u        // 'BGRA', 8 bits per channel
 #define GOP_SHOT_BGA 0x26424741u          // '&BGA', plain BGRA8 rows
-#define GOP_SHOT_UBWC 0x55425743u         // 'UBWC', a compressed '&BGA' surface as it lies in memory (SurfacePixels.h)
+#define GOP_SHOT_UBWC 0x55425743u         // 'UBWC', a compressed '&BGA' surface as it lies in memory: ten bits a color (SurfacePixels.h)
 #define GOP_SHOT_ARGB2101010 0x6c313072u  // 'l10r', full-range little-endian ARGB2101010
 #define GOP_SHOT_FLAG_FLIPPED 1u          // boot framebuffer only: drawn into during the copy (may mix two frames)
 

@@ -26,7 +26,7 @@ Additional cross-platform subcommands (same source and compiler on both OSes):
 
 Keep resolution, refresh rate, power, initial temperature, thread count, tool version and interaction script identical. Run each configuration at least three times, retain individual results and report the median. Compare mode=0, mode=2 and Ubuntu with the same compiled workload; record temperatures and frequency readback. Measure frames separately over identical interaction windows, without concurrent CPU stress.
 
-The conformance program `metal-conformance`, the timer `metal-bench` and the ray traced scene `metal-rays` come with [TurnipMetal](https://github.com/yzddmr6/TurnipMetal); its [docs/TESTING.md](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.md) says how to build and use them.
+The conformance program `metal-conformance`, the timer `metal-bench` and the ray traced scene `metal-rays` come with [TurnipMetal](https://github.com/yzddmr6/TurnipMetal); its [docs/TESTING.md](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.en.md) says how to build and use them.
 
 `build.py` also makes the measuring tools of [Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh), kept unchanged under `snapdragon-hackintosh/` (its `ORIGIN.toml`), so that results compare with those it publishes for the Snapdragon X Elite:
 

@@ -4,21 +4,13 @@
 # replaces as a whole; keep them to the image's list (OLD<tab>NEW, paths without the leading slash). On the running system, the
 # jobs that do harm on this tablet (the image's disabled-jobs) stay disabled in launchd's overrides, which only a new install
 # seeds: a job that is loaded but cannot start keeps its clients waiting on its services instead of failing their lookups. The
-# list as last applied is kept on the Data volume, so that a job a later image no longer lists is enabled again. bluetoothd's
-# GATT MTU is 512: the detached keyboard cover's HID report map is 567 bytes, over ATT's 512-byte attribute limit, and at an
-# MTU of 517 bluetoothd hands HID only the first 516 bytes, while at 512 it reads the whole map. Screen Sharing's High
-# Performance mode needs an HEVC 4:4:4 encoder and the video encoder does Main and Main 10 only; with
-# preventHighPerformanceConnections set, screensharingd leaves High Performance out of what it offers viewers, which then
-# connect in Standard mode. AirPlay's screen mirroring over AVConference always picks 4:4:4, so AVConferenceBasedScreenMirroring
-# is 0; the path that is left sends 4:4:4 to receivers that take it unless senderSupports4k60444 is 0, and asks for Apple's own
-# HEVC encoder by name unless wirelessdisplay_encoder_codec_type names a codec: avc1, which every receiver takes.
-# AirDrop's pairing codes are off unless the user turned them on: with them on, macOS 27 lists a device of the same Apple
-# Account only through Apple's device registration, which this tablet cannot have, and drops the way that recognizes it by the
-# account's certificate.
+# list as last applied is kept on the Data volume, so that a job a later image no longer lists is enabled again. The
+# preferences of the system in the image's system-settings are kept as well.
 set -u
 list=${1:-/opt/erhai/share/relocated}
 root=${2:-}
 jobs=/opt/erhai/share/disabled-jobs
+settings=/opt/erhai/share/system-settings
 applied=/private/var/db/erhai-disabled-jobs
 tab=$(printf '\t')
 while IFS="$tab" read -r old new; do
@@ -29,7 +21,7 @@ while IFS="$tab" read -r old new; do
     fi
 done < "$list"
 # A link to a program that a newer image no longer has.
-for entry in "$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/*; do
+for entry in "$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/* "$root/Library/Audio/Plug-Ins/HAL"/*; do
     [ -L "$entry" ] || continue
     target=$(/usr/bin/readlink "$entry")
     case $target in
@@ -141,40 +133,27 @@ done
 for job in $listed; do
     for target in $(targets "$job"); do
         override "$target" disabled && printf 'project-links: disabled %s\n' "$target"
-        # A running one goes at the next boot: stopping watchdogd panics the kernel.
+        # launchd starts some jobs, mobileactivationd for one, whatever its overrides say. Stopping a running watchdogd panics
+        # the kernel: that one goes at the next boot.
         state=$(/bin/launchctl print "$target" 2>/dev/null) || continue
-        case $state in
-        *"state = running"*) ;;
-        *) /bin/launchctl bootout "$target" && printf 'project-links: removed %s\n' "$target" ;;
-        esac
+        case $job:$state in com.apple.watchdogd:*"state = running"*) continue ;; esac
+        /bin/launchctl bootout "$target" && printf 'project-links: removed %s\n' "$target"
     done
 done
 echo $listed > "$applied.new" && /bin/mv -f "$applied.new" "$applied"
-# Installers up to 0.14.1 kept the account they created (UID 501) out of SecureToken. Without one, a password dialog that checks
-# through LocalAuthentication (Open Anyway, Find My Mac) refuses the right password. Once the mark is gone, opendirectoryd gives
-# an administrator the system's first token at its next authentication; when another account has one, that account has to.
-mark=';DisabledTags;SecureToken'
-user=$(/usr/bin/dscl . -search /Users UniqueID 501 2>/dev/null | /usr/bin/sed -n '1s/[[:space:]].*//p')
-[ -n "$user" ] && /usr/bin/dscl . -read "/Users/$user" AuthenticationAuthority 2>/dev/null | /usr/bin/grep -qF "$mark" &&
-    /usr/bin/dscl . -delete "/Users/$user" AuthenticationAuthority "$mark" &&
-    echo 'project-links: the account from the installation can have a SecureToken'
-bt=/Library/Preferences/com.apple.MobileBluetooth.debug
-/usr/bin/defaults read "$bt" GATT 2>/dev/null | /usr/bin/grep -q 'MTU = 512;' ||
-    { /usr/bin/defaults write "$bt" GATT -dict-add MTU -int 512 && printf 'project-links: %s GATT MTU 512\n' "$bt"; }
-ss=/Library/Preferences/com.apple.ScreenSharingServer
-/usr/bin/defaults read "$ss" hostSettings 2>/dev/null | /usr/bin/grep -q 'preventHighPerformanceConnections = 1;' ||
-    { /usr/bin/defaults write "$ss" hostSettings -dict-add preventHighPerformanceConnections -bool true &&
-        printf 'project-links: %s preventHighPerformanceConnections\n' "$ss"; }
-airplay=/Library/Preferences/com.apple.airplay
-[ "$(/usr/bin/defaults read "$airplay" senderSupports4k60444 2>/dev/null)" = 0 ] ||
-    { /usr/bin/defaults write "$airplay" senderSupports4k60444 -int 0 && printf 'project-links: %s senderSupports4k60444\n' "$airplay"; }
-[ "$(/usr/bin/defaults read "$airplay" AVConferenceBasedScreenMirroring 2>/dev/null)" = 0 ] ||
-    { /usr/bin/defaults write "$airplay" AVConferenceBasedScreenMirroring -int 0 &&
-        printf 'project-links: %s AVConferenceBasedScreenMirroring\n' "$airplay"; }
-coremedia=/Library/Preferences/com.apple.coremedia
-[ "$(/usr/bin/defaults read "$coremedia" wirelessdisplay_encoder_codec_type 2>/dev/null)" = avc1 ] ||
-    { /usr/bin/defaults write "$coremedia" wirelessdisplay_encoder_codec_type -string avc1 &&
-        printf 'project-links: %s wirelessdisplay_encoder_codec_type\n' "$coremedia"; }
+while read -r domain key type value when _; do
+    case $domain in '' | '#'*) continue ;; esac
+    plist=/Library/Preferences/$domain entry=${key#*/} key=${key%%/*}
+    case $type:$value in bool:true) shown=1 ;; bool:false) shown=0 ;; *) shown=$value ;; esac
+    now=$(/usr/bin/defaults read "$plist" "$key" 2>/dev/null)
+    set -- "-$type"
+    [ "$entry" = "$key" ] || {
+        now=$(printf '%s\n' "$now" | /usr/bin/sed -n "s/^ *\"*$entry\"* = \(.*\);\$/\1/p")
+        set -- -dict-add "$entry" "-$type"
+    }
+    [ "$now" = "$shown" ] || { [ "$when" = once ] && [ -n "$now" ]; } ||
+        { /usr/bin/defaults write "$plist" "$key" "$@" "$value" && printf 'project-links: %s %s %s\n' "$domain" "$entry" "$value"; }
+done < "$settings"
 # BlueTool takes a UART controller for one with a serial flash to update: it does not know this one, fails, and bluetoothd starts
 # over. This is Apple's own switch for that step; the controller's firmware is the driver's to load.
 skip=/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
@@ -186,6 +165,3 @@ pages='/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist'
 [ ! -e /private/var/db/.AppleSetupDone ] || [ -e "$pages" ] ||
     { /bin/mkdir -p "${pages%/*}" && printf '%s\n' '<plist version="1.0"><dict><key>SkipSetupItems</key><array><string>All</string></array></dict></plist>' > "$pages" &&
         /usr/bin/chflags uchg "$pages" && printf 'project-links: %s\n' "$pages"; }
-airdrop=/Library/Preferences/com.apple.Sharing
-/usr/bin/defaults read "$airdrop" PINPairingAirDrop >/dev/null 2>&1 ||
-    { /usr/bin/defaults write "$airdrop" PINPairingAirDrop -bool false && printf 'project-links: %s PINPairingAirDrop\n' "$airdrop"; }

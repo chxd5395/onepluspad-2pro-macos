@@ -7,8 +7,9 @@
     "HID, mass-storage (+ the SCSI block-commands device: IOSCSIPeripheralDeviceType00, without which a stick stops at its",
     "IOSCSIPeripheralDeviceNub and no IOMedia appears) and USB-Ethernet drivers. The kernel's IOUSBHostHIDDevice has only a",
     "boot-keyboard personality (deferred until the IOKit daemon is up) and the generic IOHIDEventDriver personalities live in codeless",
-    "bundles this collection does not carry; stock macOS serves other HID interfaces with driver extensions, untested on this port.",
-    "So the kernel path here: IOUSBHostHIDDevice on any HID interface (class 3, subclass 0 or 1) and IOHIDFamily's IOHIDEventDriver",
+    "bundles this collection does not carry; stock macOS serves other HID interfaces with driver extensions, whose probe score is 1.",
+    "So the kernel path here: IOUSBHostHIDDevice on any HID interface (class 3, subclass 0 or 1) that no extension takes, hence its",
+    "score 0 (it sends a security key's reports to endpoint 0, which does not answer), and IOHIDFamily's IOHIDEventDriver",
     "(the class our own HID devices use) for a USB keyboard, mouse or consumer control (Transport USB). All three matches require",
     "an ancestor of class Sm8750UsbHostNub. That waits for the host handoff and excludes Sm8750Dwc3's USB-transport input devices."
   ],
@@ -35,7 +36,7 @@
       },
       "bInterfaceClass": 3,
       "bInterfaceSubClass": 0,
-      "IOProbeScore": 2000,
+      "IOProbeScore": 0,
       "HIDDefaultBehavior": ""
     },
     "USB HID interface, boot subclass (fallback)": {
@@ -47,7 +48,7 @@
       },
       "bInterfaceClass": 3,
       "bInterfaceSubClass": 1,
-      "IOProbeScore": 2000,
+      "IOProbeScore": 0,
       "HIDDefaultBehavior": ""
     },
     "USB keyboard, mouse and consumer events (fallback)": {

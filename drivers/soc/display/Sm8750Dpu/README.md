@@ -56,6 +56,7 @@ is described above and in `DpuCold.h`.
 | `DpuCommandPanel.h` | portable: such a panel's identity, refresh rate, brightness, off and on over DCS, between two frames |
 | `DpuBacklight.cpp` | the board's backlight service for a panel whose brightness is a DCS command |
 | `DpuPcc.h`, `DpuPanel.h` | portable: B1d's conversion and stores, B1e's DCS FIFO packets and sleep/wake |
+| `DpuUcsc.h`, `DpuNightShift.h` | portable: True Tone's and Night Shift's matrix in linear light in the UCSC of the panel's pipes, the brightness correction in the PCC |
 | `DpuSlices.cpp` | the slices in the kernel: arguments, the worker thread, page maps, the platform functions NativeGopDisplay calls; the sleep actions and the cold path's maps, RPMh votes and log lines |
 | `DpuCold.h` | portable: the cold path's capture, power-off and rebuild by depth, its store list (host tests: `../tests/cold-path.cpp`) |
 | `tests/dpu_command_host.cpp` | host tests of the command-mode panel against a model of its link (autorefresh, TE, START, transfer time, done interrupt) |

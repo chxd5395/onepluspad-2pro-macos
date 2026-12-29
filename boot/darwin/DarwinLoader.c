@@ -20,6 +20,7 @@
 #include <Library/PcdLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/BlockIo.h>
+#include <Protocol/GraphicsOutput.h>
 #include <Protocol/PartitionInfo.h>
 #include <Protocol/UniXNULoader.h>
 
@@ -47,6 +48,21 @@ VOID EFIAPI DarwinEnter(UINT64, UINT64, UINT64, UINT64);
 STATIC EFI_HANDLE       mLoaderImage;
 STATIC EFI_HANDLE       mLoaderHandle;
 STATIC struct handoff  *mHandoff;
+
+static VOID prepare_boot_screen(VOID)
+{
+    if (gST->ConOut) (VOID)gST->ConOut->EnableCursor(gST->ConOut, FALSE);
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
+    if (EFI_ERROR(gBS->LocateProtocol(&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&gop)) ||
+        !gop || !gop->Mode || !gop->Mode->Info) {
+        return;
+    }
+    UINT32 w = gop->Mode->Info->HorizontalResolution;
+    UINT32 h = gop->Mode->Info->VerticalResolution;
+    if (!w || !h) return;
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL black = {0, 0, 0, 0};
+    (VOID)gop->Blt(gop, &black, EfiBltVideoFill, 0, 0, 0, 0, w, h, 0);
+}
 
 static void post_exit_failure(struct mailbox *box, const char *message)
 {
@@ -136,6 +152,7 @@ DarwinLoaderBoot(
     struct mailbox *box = &mHandoff->console;
     checkpoint(box, "DarwinBoot enter\n");
     panel_reset_checkpoint(mHandoff);
+    prepare_boot_screen();
 
     const struct boot_bundle *input = NULL;
     const struct boot_bundle *allocated = NULL;
@@ -409,12 +426,13 @@ TryBundle:
     args->DeviceTreeLength = (UINT32)tree_bytes;
     CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
     append_boot_args(args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
+    UINT32 depth_bits = FixedPcdGet32(PcdFrameBufferColorDepth);
     args->Video[0] = display.Address;
     args->Video[1] = 1;
+    args->Video[2] = (UINT64)FixedPcdGet32(PcdFrameBufferWidth) * depth_bits / 8;
     args->Video[3] = FixedPcdGet32(PcdFrameBufferWidth);
     args->Video[4] = FixedPcdGet32(PcdFrameBufferHeight);
-    args->Video[5] = FixedPcdGet32(PcdFrameBufferColorDepth);
-    args->Video[2] = args->Video[3] * args->Video[5] / 8;
+    args->Video[5] = darwin_boot_video_depth(depth_bits, ERHAI_DISPLAY_SCALE);
     checkpoint(box, "DarwinBoot ADT ready\n");
 
     if (allocated != NULL) {

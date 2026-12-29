@@ -43,6 +43,7 @@ struct Model {
   std::map<uint64_t, uint32_t> reg;
   uint64_t now = 0;
   bool mmcx = true, vddioOn = true;
+  bool ucscWriteOnly = false;   // the UCSC's coefficients read as 0: nothing says that they read back
   bool failDsiPll = false, failVbif = false, failDcs = false;
   uint32_t slaveAtStart[4] = {};   // the slave's OUTDIV_RATE, CLK_CFG0, CLK_CFG1 DSICLK_SEL, PERF_OPTIMIZE as the master PLL starts
   std::vector<std::string> violations;
@@ -103,6 +104,9 @@ struct Model {
   uint32_t rd(uint64_t pa)
   {
     check(pa, "load");
+    if (ucscWriteOnly)
+      for (uint64_t block : ucsc::kBlocks)
+        if (pa > block && pa < block + 4 * kUcscWords) return 0;
     return get(pa);
   }
   bool wr(uint64_t pa, uint32_t v, int = -1)
@@ -521,6 +525,29 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   noViolations(m);
 }
 
+// True Tone's matrix on through a sleep: every pipe's UCSC comes back as the driver wrote it, also if only its control word reads back.
+static void ucscKept()
+{
+  Model m;
+  Boot b = boot(m);
+  slaveAsLinux(b);
+  m.ucscWriteOnly = true;
+  pcc::Matrix warm = pcc::identity();
+  warm.m[0][1] = pcc::kOne / 8;
+  warm.m[2][2] = pcc::kOne / 2;
+  const ucsc::Words words = ucsc::words(warm);
+  for (uint64_t block : ucsc::kBlocks)
+    for (unsigned k = 0; k < kUcscWords; ++k) b.set(m, block + 4 * k, words.w[k]);
+  Snapshot s;
+  const char *why = "";
+  CHECK(capture(m, kMdssDepth, s, &why));
+  s.setUcsc(words);
+  CHECK(powerOff(m, s).ok);
+  m.collapseMmcx();
+  CHECK(powerOn(m, s, kMdssDepth).ok && differences(m, b, true) == 0);
+  noViolations(m);
+}
+
 // dsi_pll_vco_prepare with a bonded slave: both biases, then dsi_pll_v7_2_program_slave (the slave's OUTDIV_RATE from the master's,
 // CLK_CFG0 the master's pixel divider with bit divider 1, CLK_CFG1's DSICLK_SEL from the master's, PERF_OPTIMIZE as the master's),
 // then the master PLL started. The slave's own words, kept or lost with the GDSC, are not what it gets back.
@@ -669,6 +696,7 @@ int main()
   guard();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
   cycle(kMdssDepth, kAhbOnPll1);
+  ucscKept();
   slavePll();
   pllFails();
   offFailsUndo();

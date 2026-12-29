@@ -1289,7 +1289,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   powerChanged = powerEventRequired(*fState, raw.power != 0, powerSetAccepted);
   old = observeAssociation(*fState, next, raw.power != 0, emit);
   LinkEvent link = {};
-  link.down = next.authorized ? 0 : 1;
+  link.down = associationUp(next) ? 0 : 1;
   link.rssi = next.rssi;
   link.noise = uint16_t(next.noise);
   link.involuntary = raw.user_stop ? 0 : 1;
@@ -1318,8 +1318,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   if (powerChanged) postEvent(kEvPowerChanged);
   syncDriverAvailable(false, nullptr);
   if (!changed) { IOLockUnlock(fSyncLock); return; }
-  // Emit the association notice before the public link-up sequence, which
-  // waits for AUTHORIZE so configd cannot start DHCP early.
+  // Emit the association notice before the public link-up sequence.
   const auto events = associationEvents(old, next, raw.user_stop);
   for (unsigned i = 0; i < events.count; ++i) postEvent(events.codes[i], link);
   note80211("%s: association state %s (channel %u, %u MHz, phy %u, mcs %u, nss %u, rssi %d, rate %u; events emitted)",

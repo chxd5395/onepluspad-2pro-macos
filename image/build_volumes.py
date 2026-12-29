@@ -8,8 +8,7 @@ and the App cryptex go to the Preboot volume, at Cryptexes/OS and Cryptexes/App,
 Preboot's Cryptexes/OS a link to it, as macOS-DroidVM does; it changes Apple's System volume and is off by default.
 
 Use a separate work directory for each concurrent invocation. An optional TOML recipe
-has a [settings] table (user, password, auto_login, accessibility_keyboard,
-skip_setup, language, locale), plus [[file]] entries with volume ("Data"
+has a [settings] table (user, password, auto_login, skip_setup, language, locale), plus [[file]] entries with volume ("Data"
 or "Project"), source (regular file, relative to the recipe), path (volume-relative), optional uid,
 gid and mode (integer). With Setup Assistant skipped, language (default "zh-Hans") and locale
 (default "zh_CN" for it, "en_US" for "en"; required for other languages) set the system's and the

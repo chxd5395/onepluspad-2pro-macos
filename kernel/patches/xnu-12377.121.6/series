@@ -180,3 +180,13 @@ local/vm-show-user-space-one-page-size.patch
 local/vm-end-what-programs-map-on-a-page-of-theirs.patch
 local/ubc-read-zeros-after-a-file-s-end-in-the-process-s-last-page.patch
 local/vm-keep-copies-between-maps-to-the-pages-of-each.patch
+local/arm64-check-a-program-s-signed-pointers-without-trapping.patch
+local/vm-write-the-cache-back-when-many-pages-stop-being-cacheable.patch
+local/pmrd-external-power-ends-the-low-battery-condition.patch
+local/arm64-invalidate-TLB-ranges-with-one-instruction.patch
+local/vm-log-a-compressed-page-that-does-not-decode.patch
+local/mac-the-Darwin-26-service-port-derive-check.patch
+local/arm64-say-who-reset-the-tablet-from-the-PMIC-s-own-log.patch
+local/sysctl-tell-text-recognition-that-this-is-a-virtual-machine.patch
+local/arm64-wake-when-a-key-of-the-keyboard-cover-is-pressed.patch
+local/arm64-start-the-CPUs-one-at-a-time.patch

@@ -395,6 +395,15 @@ BOOLEAN darwin_adt_set_root_property(UINT8 *t, UINTN *tlen, UINTN cap,
     return darwin_adt_set_node_property(t, tlen, cap, 0U, key, val, vlen);
 }
 
+// Packs framebuffer color depth and UI scale for XNU PE_init_platform() (pexpert/pexpert/arm64/boot.h).
+UINT64 darwin_boot_video_depth(UINT32 depth_bits, UINT32 display_scale)
+{
+    if (display_scale < 1U) display_scale = 1U;
+    if (display_scale > DARWIN_VIDEO_SCALE_MAX) display_scale = DARWIN_VIDEO_SCALE_MAX;
+    return ((UINT64)(depth_bits & DARWIN_VIDEO_DEPTH_MASK)) |
+           ((UINT64)(display_scale - 1U) << DARWIN_VIDEO_SCALE_SHIFT);
+}
+
 // Inserts or replaces a property on ADT /chosen (direct child of root whose name is "chosen").
 BOOLEAN darwin_adt_set_chosen_property(UINT8 *t, UINTN *tlen, UINTN cap,
                                        const CHAR8 *key, const UINT8 *val, UINTN vlen)

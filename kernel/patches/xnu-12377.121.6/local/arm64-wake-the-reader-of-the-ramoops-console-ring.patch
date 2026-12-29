@@ -11,19 +11,19 @@ waits for the next one or for the reader's own timer.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index f43c09f..2f286ba 100644
+index e40acc0..f7db922 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -537,6 +537,7 @@ static uint32_t console_pstore_early_len;
+@@ -536,6 +536,7 @@ static uint8_t console_pstore_early[PSTORE_EARLY_BYTES];
+ static uint32_t console_pstore_early_len;
  static bool console_pstore_wanted = true;
  static bool console_pstore_busy;
- static uint64_t console_pstore_total;         /* bytes appended since boot: console_pstore_mark */
 +static volatile uint32_t *console_pstore_reader;        /* the wake-up word of a thread that follows the ring */
  #if __arm64__
  static volatile const uint32_t *panel_reset_regs;
  #endif
-@@ -592,6 +593,21 @@ console_pstore_put(const char *str, int size)
- 	console_pstore_append(str, (uint32_t)size);
+@@ -593,6 +594,21 @@ console_pstore_put(const char *str, int size)
+ #endif
  	os_atomic_store(&console_pstore_busy, false, release);
  	ml_set_interrupts_enabled(irq);
 +

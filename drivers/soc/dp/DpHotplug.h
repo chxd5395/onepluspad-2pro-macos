@@ -15,8 +15,9 @@ constexpr uint32_t kDpDscSupport = 0x060, kDpFecCapability = 0x090, kDpSinkCount
 constexpr size_t kDpSinkStatusBytes = 8;   // DPCD 0x200-0x207
 constexpr size_t kDpEdidAuxChunk = 16;
 static_assert(kEdidBlockBytes % kDpEdidAuxChunk == 0);
-// A dock pulses and drops its lock while its own output changes mode, on an SM8550 for over 1.5 s with an HDMI one: what it says in that
-// time is neither an unplug nor another display. A sink that is there and stays unlocked is trained again sooner.
+// A dock pulses and drops its lock while its own output changes mode, on an SM8550 for over 1.5 s with an HDMI one (measured by
+// zus12873, UniXNU-sheng#288): what it says in that time is neither an unplug nor another display. A sink that is there and stays
+// unlocked is trained again sooner.
 constexpr unsigned kDpSettleStepMs = 100, kDpRelockMs = 200, kDpGoneMs = 1500;
 
 constexpr unsigned dpSinkCount(uint8_t byte, uint8_t revision)
@@ -47,17 +48,37 @@ class DpHotplug {
   {
     if (!high) {
       disconnect(io);
-      chosen_ = {};
+      chosen_ = wish_ = {};
+      refusals_ = 0;
       return status_;
     }
     const bool active = status_ == DpHotplugStatus::Active;
     const bool stands = pinLanes_ == pinLanes && (!irq || (active && settled(io)));
-    if (status_ != DpHotplugStatus::Disconnected && stands && (!active || pick(modes_) == mode_)) return status_;
-    return restart(io, pinLanes, active && stands);
+    if (status_ == DpHotplugStatus::Disconnected || !stands || (active && pick(modes_) != mode_)) {
+      restart(io, pinLanes, active && stands);
+      if (status_ != DpHotplugStatus::Active && wish_.width && io.wanted()) {
+        const Sm8750DpuTiming wish = wish_;
+        wish_ = {};
+        restart(io, pinLanes, true);
+        if (status_ == DpHotplugStatus::Active && refusals_ < DpExternalModes::kMaxModes) refused_[refusals_++] = wish;
+      }
+    }
+    if (status_ != DpHotplugStatus::Active && !io.wanted()) return status_;   // cut short: the wish is for the next hpd()
+    if (status_ == DpHotplugStatus::Active && dpuTiming(modes_.modes[mode_]) == wish_) chosen_ = wish_;
+    wish_ = {};
+    return status_;
   }
 
-  // The mode the next hpd() streams, and later ones for as long as the sink stays and offers it.
-  void choose(const Sm8750DpuTiming &timing) { chosen_ = timing; }
+  // The mode the next hpd() streams. When the sink comes up in it, later ones stream it too for as long as the sink stays and offers it;
+  // when it does not, the mode before runs on.
+  void choose(const Sm8750DpuTiming &timing) { wish_ = timing; }
+  // Whether the sink, still the same, did not come up in the mode and did in the one before.
+  bool refused(const Sm8750DpuTiming &timing) const
+  {
+    for (size_t i = 0; i < refusals_; ++i)
+      if (refused_[i] == timing) return true;
+    return false;
+  }
 
   // The stream ends with the sink still there: the next hpd() starts it again.
   template <typename Io>
@@ -72,8 +93,9 @@ class DpHotplug {
   DpLink link_{};
   DpExternalModes modes_{};
   size_t mode_ = 0;
-  Sm8750DpuTiming chosen_{};
-  EdidInfo edid_{};
+  Sm8750DpuTiming wish_{}, chosen_{}, refused_[DpExternalModes::kMaxModes]{};
+  size_t refusals_ = 0;
+  EdidInfo edid_{};   // of the sink last read
   DpReceiverCaps caps_{};
   uint8_t sinkStatus_[kDpSinkStatusBytes]{};
 
@@ -84,7 +106,6 @@ class DpHotplug {
     link_ = {};
     modes_ = {};
     mode_ = 0;
-    edid_ = {};
     caps_ = {};
     for (uint8_t &byte : sinkStatus_) byte = 0;
     status_ = DpHotplugStatus::Disconnected;
@@ -94,20 +115,21 @@ class DpHotplug {
 
   size_t pick(const DpExternalModes &modes) const
   {
-    for (size_t i = 0; i < modes.count; ++i)
-      if (dpuTiming(modes.modes[i]) == chosen_) return i;
+    const Sm8750DpuTiming *const wanted[] = {&wish_, &chosen_};
+    for (const Sm8750DpuTiming *timing : wanted)
+      for (size_t i = 0; i < modes.count; ++i)
+        if (dpuTiming(modes.modes[i]) == *timing) return i;
     return modes.preferred;
   }
 
   template <typename Io>
   DpHotplugStatus restart(Io &io, unsigned pinLanes, bool sameSink)
   {
-    EdidInfo edid;
-    if (sameSink) edid = edid_;   // only the mode changes: a dock that is busy with its output may not answer for it now
     disconnect(io);
+    if (!sameSink) edid_ = {};   // else only the mode changes: a dock that is busy with its output may not answer for it now
     pinLanes_ = pinLanes;
     if (!validDpLaneCount(pinLanes)) return status_ = DpHotplugStatus::InvalidPinLanes;
-    status_ = activate(io, edid);
+    status_ = activate(io);
     if (status_ != DpHotplugStatus::Active) io.teardown();
     return status_;
   }
@@ -143,13 +165,7 @@ class DpHotplug {
         length = (size_t(bytes[126]) + 1) * kEdidBlockBytes;
       }
     }
-    while (parseEdid(bytes, length, edid) != EdidStatus::Ok) {   // Linux drops what it cannot read (edid_filter_invalid_blocks)
-      if (length == kEdidBlockBytes) return DpHotplugStatus::BadEdid;
-      length -= kEdidBlockBytes;
-      --bytes[126];
-      ++bytes[127];
-    }
-    return DpHotplugStatus::Active;
+    return parseEdid(bytes, length, edid) == EdidStatus::Ok ? DpHotplugStatus::Active : DpHotplugStatus::BadEdid;
   }
 
   template <typename Io>
@@ -172,7 +188,7 @@ class DpHotplug {
   }
 
   template <typename Io>
-  DpHotplugStatus activate(Io &io, EdidInfo &edid, bool compressed = true)
+  DpHotplugStatus activate(Io &io, bool compressed = true)
   {
     DpReceiverCaps caps;
     DpAuxStatus aux;
@@ -183,20 +199,20 @@ class DpHotplug {
       if (!dpSinkCount(count, caps.revision)) return DpHotplugStatus::NoSink;   // with several, the branch shows the one stream
     }
 
-    if (!edid.modeCount) {
-      const DpHotplugStatus read = readDisplay(io, edid);
+    if (!edid_.modeCount) {
+      const DpHotplugStatus read = readDisplay(io, edid_);
       if (read != DpHotplugStatus::Active) return read;
     }
     // Offered is what the best link carries; the link runs as fast as the mode needs.
     const DpLink best = dp_train_detail::bestDpLink(pinLanes_, caps);
-    DpExternalModes modes = buildDpExternalModes(edid, best, DpPixelFormat::Rgb8);
+    DpExternalModes modes = buildDpExternalModes(edid_, best, DpPixelFormat::Rgb8);
     if (!modes.count) return DpHotplugStatus::NoMode;
     DpDscSinkCaps sink;
     DpExternalTiming beyond;
-    for (size_t i = 0; compressed && caps.revision >= 0x14 && i < edid.modeCount; ++i) {
-      if (!dpNeedsDsc(edid.modes[i], best, beyond)) continue;
+    for (size_t i = 0; compressed && caps.revision >= 0x14 && i < edid_.modeCount; ++i) {
+      if (!dpNeedsDsc(edid_.modes[i], best, beyond)) continue;
       sink = readDsc(io);
-      addCompressedModes(modes, edid, best, sink);
+      addCompressedModes(modes, edid_, best, sink);
       break;
     }
     size_t mode = pick(modes);
@@ -204,13 +220,13 @@ class DpHotplug {
     if (modes.modes[mode].dsc) {
       if (!startCompressed(io, caps, sink, modes.modes[mode], link)) {
         io.teardown();
-        return activate(io, edid, false);
+        return activate(io, false);
       }
     } else {
       const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, modes.modes[mode].pixelHz / 1000);
       if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
       if (!dpCarries(training.link, modes.modes[mode].pixelHz / 1000)) {
-        modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
+        modes = buildDpExternalModes(edid_, training.link, DpPixelFormat::Rgb8);
         if (!modes.count) return DpHotplugStatus::NoMode;
         mode = pick(modes);
       }
@@ -220,7 +236,6 @@ class DpHotplug {
     link_ = link;
     modes_ = modes;
     mode_ = mode;
-    edid_ = edid;
     caps_ = caps;
     return DpHotplugStatus::Active;
   }

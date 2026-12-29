@@ -169,7 +169,7 @@ static void invalidation() {
     Ppm badObject; badObject.rdo=fixedRdo(6,500); badObject.complete();
     assert(!badObject.c.valid && badObject.c.status_valid && badObject.c.last_error==SM8750_CONTRACT_RDO);
     Ppm source; source.status|=1u<<20; source.complete();
-    assert(source.c.status_valid && !source.c.valid && !source.c.sink);
+    assert(source.c.status_valid && !source.c.valid && !source.c.sink && !source.c.last_error); // we provide: no RDO of ours to decode
     Ppm timeout; assert(sm8750_contract_next(&timeout.c,10,request)==12);
     assert(!sm8750_contract_next(&timeout.c,1510,request));
     assert(timeout.c.quarantined && timeout.c.last_error==SM8750_CONTRACT_TIMEOUT);

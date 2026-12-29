@@ -647,11 +647,15 @@ inline uint32_t activePhyMode(const Association &a)
   return a.frequency >= 4900 ? kPhy11a : kPhy11g;
 }
 
-// Event ordering shared by the kernel front end and its host contract.  The
-// custom 802.1X path reports ASSOC_DONE as soon as 802.11 association is
-// complete, while SSID/BSSID/LINK-up wait for the private port's AUTHORIZE.
-// That lets airportd observe the 540-byte completion without advertising a
-// DHCP-capable link before the WPA2 keys are installed.
+// An enterprise network is up for the system at association: the 802.1X
+// client then talks to the user for as long as they take. A personal one is up
+// with its keys. IFF_RUNNING, and with it DHCP, waits for the keys in both.
+inline bool associationUp(const Association &a)
+{
+  return a.associated && (a.authorized || sm8750_wifi_auth_type_is_enterprise(a.authType));
+}
+
+// Event ordering shared by the kernel front end and its host contract.
 struct AssociationTransition {
   bool assocDone = false;
   bool connected = false;
@@ -665,8 +669,7 @@ inline AssociationTransition associationTransition(const Association &old, const
   for (unsigned i = 0; i < sizeof old.bssid; ++i) bssidChanged = bssidChanged || old.bssid[i] != next.bssid[i];
   for (unsigned i = 0; i < kSsidMax; ++i) ssidChanged = ssidChanged || old.ssid[i] != next.ssid[i];
   t.assocDone = next.associated && (!old.associated || bssidChanged || ssidChanged);
-  t.connected = next.associated && next.authorized &&
-                (!old.associated || !old.authorized || bssidChanged || ssidChanged);
+  t.connected = associationUp(next) && (!associationUp(old) || bssidChanged || ssidChanged);
   t.disconnected = !next.associated && (old.associated || old.authorized);
   return t;
 }

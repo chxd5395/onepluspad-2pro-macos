@@ -70,4 +70,25 @@ struct Desk {
             if(now>=tick)tick=dcvs.serviceTick(now);
         }
     }
+    /* Work that is not shown and that the CPU waits for: it takes cpuMs to begin the next piece. How many a second. */
+    double waited(double kcycles,double cpuMs,double ms)
+    {
+        unsigned pieces=0;
+        double left=0;
+        uint64_t next=gEnv.now;
+        const uint64_t end=gEnv.now+uint64_t(ms*1e6);
+        for(;gEnv.now<end;gEnv.now+=Step) {
+            const uint64_t now=gEnv.now;
+            if(left<=0 && now>=next) {left=kcycles;++gOps.lastSubmitted;dcvs.noteSubmit();tick=now;}
+            const double khz=dcvs.khz(dcvs.level());
+            khzNs+=khz*Step;ns+=Step;
+            if(left>0) {
+                busyTicks+=double(A830_XO_HZ)*Step/1e9;gHw.busyTicks=uint64_t(busyTicks);
+                left-=khz*Step/1e9;
+                if(left<=0) {++gOps.retired;++pieces;next=now+Step+uint64_t(cpuMs*1e6);}
+            }
+            if(now>=tick)tick=dcvs.serviceTick(now);
+        }
+        return pieces*1e3/ms;
+    }
 };

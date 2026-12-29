@@ -3,6 +3,103 @@
 
 [中文](CHANGELOG.md)
 
+## 1.1.0
+
+2026-12-30
+
+This release improves reliability and everyday use. The desktop, the lock screen and the login window share one on-screen keyboard, which splits in two in landscape; the power key with a volume key takes a screenshot; the touch screen no longer reacts to a closed keyboard cover while an external display is in use. XProtect runs again, and text recognition in Photos and Live Text works again. "Hey Siri" is a new option.
+
+**On-screen keyboard, keyboard cover and pen**
+
+- **The lock screen and the login window** use the desktop's on-screen keyboard, which is accurate in portrait (#1054, #1037). In landscape, holding the hide key splits it into two halves for two thumbs; holding it again joins them (#754).
+- **Screenshots**: press the power key and the volume key beside it together (#816).
+- **Keyboard cover**: attaching it or waking no longer dims the screen by a step (#941); the pointer no longer jumps ahead around a key press (#840); the menu bar shows the cover's battery (#1057); a key of the cover wakes the tablet, by @wuyi-levard.
+- **With the cover closed and an external display in use**, touch and pen are off, so the cover no longer touches the screen (#969).
+- **A first generation pen** is found when it is laid on the charger (#424).
+- **The volume keys** follow the orientation of the screen, by @SimonD0711.
+
+**Display and graphics**
+
+- **True Tone and Night Shift** are computed in linear light, so saturated colours keep their hue; translucent gradients have no bands; a touch ends the low refresh rate of a still picture at once. By @stmtc233.
+- **The GPU clock during video** is no longer raised by an interface that redraws now and then (#929); Low Power Mode lets the GPU go to 607 MHz, so the desktop no longer drops frames (#925).
+- **The progress bar at start-up** is drawn in full (#902). Thanks to @stmtc233 for the scale of the start-up screen.
+- **The graphics driver** is TurnipMetal 1.1.0; see its [changelog](https://github.com/yzddmr6/TurnipMetal/blob/main/CHANGELOG.en.md).
+
+**External displays and USB**
+
+- Unplugging a display, changing its mode and changing pictures in quick succession are more stable. Thanks to @Jack4A and @chinghoi.
+- **The USB-C port** detects a device again after it was empty or held an unpowered drive or dock (#986, #886).
+- Apple's USB keyboards, mice and other input devices are handled by the system's own driver.
+
+**Power**
+
+- **A charger connected after the battery ran out** turns the screen on; no forced restart is needed.
+- **Fast charging ends before a restart or shutdown**, so a tablet restarted with its charger connected is no longer left at 5 W (#979).
+
+**System**
+
+- **All eight CPU cores**: sometimes one core stopped working after a start, until the next restart. This no longer happens.
+- **XProtect and endpoint security** run again.
+- **Text recognition**: search in Photos and Live Text work again.
+- **"Hey Siri"** is in System Settings → Siri and is off by default. While it is on, the microphone listens all the time and the menu bar shows no recording indicator. By @wuyi-levard.
+- **A program whose signed pointer fails its check** is ended by itself; the system no longer restarts.
+- Each tablet shows its own model name. After an abnormal restart, the cause recorded by the power chip can be read.
+
+**Wireless**
+
+- **With AirDrop open to everyone**, Wi-Fi on 5 GHz no longer stops periodically (#906); a connected tablet no longer scans every two minutes.
+- **802.1X enterprise networks** leave enough time to confirm the certificate (#607).
+- **Bluetooth**: its thread sleeps while it waits for an answer during a search or a transfer, and no data is lost under heavy traffic; fixes by @John962-65, @percyHu1997 and @lester2pastm.
+- **The microphone gain** follows the system's setting, by @percyHu1997.
+
+**Installation and updates**
+
+- **Installations that keep Android**: when Android is in slot B, or a system update has not finished, the installer says so and stops before it writes anything (#970, #977).
+- When the check for a new version fails, another network can be chosen, and the Wi-Fi step can be reached again before the installation starts; an interrupted reinstall resumes with its own settings; a reinstall of the same macOS reuses the files already downloaded. By @bisucrose, @percyHu1997, @matyle and @John962-65.
+
+## 1.0.1
+
+2026-12-29
+
+This version repairs installation, updates and stability in 1.0.0. A tablet with 8 GB of memory can start the installer from a computer, and tablets whose update stopped at "Check the tablet" can go on. The tablet no longer restarts now and then with an Apple device nearby, and devices on the local network find each other. In the graphics driver, app crashes, wrong pictures and the compilation of large shaders are fixed.
+
+**Installation and updates**
+
+- **Tablets with 8 GB of memory** reach the installer with `fastboot boot installer.img` and no longer restart on the way there. Thanks to @tushi-c for the report and @tzy66666 for finding the cause (#975, #1003).
+- **Stopping at "Check the tablet"**: when the installer is started from the boot menu, the bootloader of some tablets gives no board ID, and the installer said `Wrong board project ID`. It now checks the serial number and takes the model from the partition table. Fixed by @shaklow (#994, #1027).
+- **Earlier checks**: when the stock `boot_a` does not match its own verification data, the installer stops before it changes the partitions; a Wi‑Fi password may contain double quotes and backslashes. Fixed by @percyHu1997 (#926, #934).
+- **Restoring Android**: when Android took a system update after the backup was made, the installer says why this backup cannot restore it, and writes nothing (#970).
+
+**Stability and network**
+
+- **No more restarts because of Apple devices nearby**: some broadcasts that reached AirDrop's network interface made the system crash and restart. Fixed by @tangyang666 (#1001).
+- **Devices on the local network find each other**: AirDrop's internal interface is no longer taken for a second Wi‑Fi, and apps that find devices through Bonjour, such as KDE Connect, work again. Thanks to @sendevia for finding the cause (#1044). A tablet updated from an earlier version may need the old network service removed once, see "Upgrading" below.
+- **Wi‑Fi**: the few frames that cannot be read just as the router changes its group key no longer turn off the automatic reconnection later. Fixed by @cyq1017 (#946).
+
+**Graphics**
+
+- **Texture buffers in heaps** can be used, and Xcode's device window with an iPhone simulator no longer crashes because of them. Fixed by @wuyi-levard (#991).
+- **Vertex attributes with an offset** over 4095 bytes are drawn correctly, for example in models that keep several submeshes in one buffer; a large shader with many branches no longer runs out of memory while it compiles. By @wuyi-levard.
+- Thanks to @John962-65 and @cyq1017 for repairs to the driver's tests and build checks.
+
+**Screen, keyboard and pen**
+
+- **On-screen keyboard**: without a keyboard attached, the system's on-screen keyboard on the lock screen and the login page is opened again when it did not start, by @matyle (#988). The system's keyboard misplaces touches in portrait: hold the tablet in landscape to type the password on the lock screen (#1054).
+- **Keyboard cover**: a rare transmission error no longer leaves a key stuck or lets go of a key that is held; when the cover is attached again soon after it was taken off, the new search is no longer cut short by the timer of the one before. Fixed by @percyHu1997 (#924, #933, #943).
+- **After the pen disconnects**, the screen goes back to adapting its refresh rate to the content; the pointer has no stray pixels at its edge at scaled sizes; changing the backlight and going to sleep no longer get in each other's way. Fixed by @percyHu1997 (#927, #931, #935).
+
+**External displays, video and power**
+
+- **4K at 120 Hz**: a display that supports DSC and lists this mode as a standard video format can use it too. By @percyHu1997 (#939, #995).
+- **Videos of sizes such as 852×480** are written by the hardware decoder straight into the picture that is shown and no longer copied frame by frame, fixed by @owmhbry5 (#1032); the hardware video encoder has one more check of its parameters, by @cyq1017 (#1013).
+- **At 2% of battery or below**, a tablet that went to sleep on a source too weak for it and was then given another charger checks again on waking whether the charger can carry it, and no longer goes straight back to sleep. Fixed by @cyq1017 (#1014).
+
+**Upgrading**: no reinstallation is needed; data, accounts, apps and settings are kept. From `1.0.0` and `0.17.0` the tablet is enough: choose "Install and update" in the boot menu, tap "Check for update" and update the installer; after the restart choose "Install and update" again, then "Update to 1.0.1". About 140 MiB are downloaded in all. On a tablet with macOS only, hold a volume key while powering on to open the boot menu.
+
+For earlier versions, for tablets whose boot menu has no "Install and update", and for tablets that say `Wrong board project ID` at "Check the tablet", run `fastboot boot installer.img` on a computer once to start this version's installer, and choose "Update to 1.0.1" on the welcome screen. Before `0.16.0` macOS is replaced too, which downloads about 13 GiB and needs free space, see [Changing the macOS version](docs/INSTALL.en.md#changing-the-macos-version).
+
+If devices on the local network still do not find each other after the update, run `networksetup -listnetworkserviceorder` in Terminal. When an entry says `Device: awdl0`, note the name on the line above it (for example "Wi‑Fi 2"), open System Settings → Network, Control-click that service and choose "Delete Service". The one with `Device: en0` is the real Wi‑Fi; keep it.
+
 ## 1.0.0
 
 2026-12-28

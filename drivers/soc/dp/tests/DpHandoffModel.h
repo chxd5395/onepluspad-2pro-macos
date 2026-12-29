@@ -98,6 +98,9 @@ inline std::vector<uint8_t> uhdMonitor(uint8_t serial = 7)
   return edid;
 }
 
+constexpr DpExternalTiming kRb2160p60{{4000, 3840, 32, 80, 48, true}, {2222, 2160, 5, 54, 3, false}, 533250000, 3931939};
+constexpr DpExternalTiming kRb1440p60{{2720, 2560, 32, 80, 48, true}, {1481, 1440, 5, 33, 3, false}, 241500000, 3928919};
+
 struct Model {
   // ---- the display
   std::vector<uint8_t> edid = uhdMonitor();
@@ -123,6 +126,10 @@ struct Model {
   bool held = false, powered = false, scanning = false, announced = false;
   Sm8750PortDisplay port{};   // what the port's owner made of the pins, AUX on the SBU pair with it
   bool holdFails = false, startFails = false;
+  uint32_t refused = 0;         // the width of a stream that does not start
+  unsigned passes = 0;          // that ended and told so, with
+  uint32_t answered = 0;        // the last ask they took, and
+  Sm8750DpuTiming running{};    // what the client's display runs in
   Sm8750DpuTiming scanned{};
   Sm8750DpuDscConfig scannedDsc{};
   Sm8750DpDisplay shown{};
@@ -440,7 +447,7 @@ struct Model {
       CHECK(!scanning && on(DpBlock::DispCc, kCcDpPixel0) && (reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo));
       scanned = *timing;
       scannedDsc = config;
-      return scanning = !startFails;
+      return scanning = !startFails && timing->width != refused;
     }
     if (op == kSm8750DpuOutputStop) {
       log.push_back("stop");
@@ -455,7 +462,7 @@ struct Model {
   }
   void plugged(const Sm8750DpDisplay &display)
   {
-    CHECK(scanning && display.count && display.modes[display.current].timing == scanned);
+    CHECK(display.count && (scanning ? display.modes[display.current].timing == scanned : announced && !held));   // or it sleeps
     shown.current = display.current;
     CHECK(!announced || display == shown);
     log.push_back("plugged");
@@ -467,6 +474,13 @@ struct Model {
     CHECK(announced);
     log.push_back("unplugged");
     announced = false;
+  }
+
+  void served(uint32_t asked, const Sm8750DpuTiming &timing)
+  {
+    ++passes;
+    answered = asked;
+    running = timing;
   }
 
   bool soundAsked() { return soundAskedFor; }
@@ -518,7 +532,14 @@ struct Rig {
   {
     m.stale = false;
     d.port = m.port = pins.display(awake);
-    out.reconcile(d);
+    const DpDemand taken = d;
+    d.mode = {};
+    out.reconcile(taken);
+  }
+  void ask(const Sm8750DpuTiming &timing)
+  {
+    d.mode = timing;
+    ++d.asked;
   }
   bool usb3() { return m.reg(DpBlock::Qmp, kComMode) & kModeUsb3; }
   Log run()
@@ -531,6 +552,6 @@ struct Rig {
   uint32_t link(uint32_t offset) { return m.reg(DpBlock::Dp, kLink + offset); }
 };
 
-inline const Log kUp{"hold", "power", "start 3840", "plugged"}, kDown{"unplugged", "stop", "power off", "release"};
+inline const Log kUp{"hold", "power", "start 3840", "plugged"}, kDown{"stop", "power off", "release", "unplugged"};
 
 } // namespace sm8750dp::test

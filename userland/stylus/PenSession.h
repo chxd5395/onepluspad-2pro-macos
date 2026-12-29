@@ -84,6 +84,13 @@ static inline void penLinked(PenSession *s, int remembered) {
     s->firmware[0] = '\0';
 }
 
+// A link going away changes the screen's in-use signal even if the pen never reports being put down.
+static inline bool penUnlink(PenSession *s) {
+    const bool linked = s->linked;
+    s->linked = false;
+    return linked;
+}
+
 static inline void penTakeFirmware(PenSession *s, const char *version) {
     const int type = penTypeForFirmware(version);
     if (!type) return;

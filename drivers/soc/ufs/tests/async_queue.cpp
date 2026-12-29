@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -132,6 +133,32 @@ struct FakePort {
     assert (irqOwner.load (std::memory_order_acquire) != std::this_thread::get_id ());
     ++deliveryScheduled;
     lastDeliveryCount = count;
+    std::lock_guard<std::mutex> hold (sleepMu);
+    for (DeliverySleeper *s : sleepers) {
+      if (!count) break;
+      if (s->registered) { s->registered = false; --count; }
+    }
+    sleepCv.notify_all ();
+  }
+  // assert_wait, thread_wakeup and thread_block: a wake between the first and the last is not lost, one before the first is.
+  struct DeliverySleeper { bool registered = false; };
+  std::vector<DeliverySleeper *> sleepers;
+  std::mutex sleepMu;
+  std::condition_variable sleepCv;
+  bool awake = false;               // ends the test's threads
+  static inline thread_local DeliverySleeper *self = nullptr;
+  void prepareDeliveryWait ()
+  {
+    assert (irqOwner.load (std::memory_order_acquire) == std::this_thread::get_id ());
+    std::lock_guard<std::mutex> hold (sleepMu);
+    self->registered = true;
+  }
+  void deliveryWait ()
+  {
+    assert (irqOwner.load (std::memory_order_acquire) != std::this_thread::get_id ());
+    std::this_thread::yield ();
+    std::unique_lock<std::mutex> hold (sleepMu);
+    sleepCv.wait (hold, [this] { return awake || !self->registered; });
   }
   void armTimeout (uint64_t deadline)
   {
@@ -765,6 +792,50 @@ static void testTimeoutStressConcurrency ()
   }
 }
 
+// Four delivery threads and an interrupt that queues a completion between a thread's last look and its sleep: every one is delivered.
+static void testDeliveryThreadsMissNoWake ()
+{
+  FakeMmio mmio;
+  FakePort port { mmio };
+  UfsSdbQueue<FakeMmio> queue { mmio };
+  UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+  engine.reset (32);
+  queue.enableInterrupts ();
+  std::atomic<unsigned> delivered { 0 };
+  std::atomic<bool> stop { false };
+  FakePort::DeliverySleeper sleeper[4];
+  for (auto &s : sleeper) port.sleepers.push_back (&s);
+  std::vector<std::thread> threads;
+  for (auto &s : sleeper)
+    threads.emplace_back ([&] {
+      FakePort::self = &s;
+      while (!stop) { engine.drainCompletions (); engine.waitForCompletions (); }
+    });
+  const auto count = [] (void *ctx, int status, uint32_t, bool) {
+    assert (status == kUfsAsyncOk);
+    static_cast<std::atomic<unsigned> *> (ctx)->fetch_add (1);
+  };
+  constexpr unsigned kRounds = 5000;
+  unsigned submitted = 0;
+  for (unsigned round = 0; round < kRounds; ++round) {
+    const unsigned n = 1 + round % 5;
+    for (unsigned s = 0; s < n; ++s) { port.ocs[s] = 0; assert (engine.submit (s, s, 1000000, count, &delivered)); }
+    submitted += n;
+    mmio.db.fetch_and (~((1U << n) - 1U));
+    mmio.is |= kUfsIrqUtrcs;
+    assert (engine.handleInterrupt () == n);
+    const auto limit = std::chrono::steady_clock::now () + std::chrono::seconds (10);
+    while (delivered != submitted) { assert (std::chrono::steady_clock::now () < limit); std::this_thread::yield (); }
+  }
+  stop = true;
+  {
+    std::lock_guard<std::mutex> hold (port.sleepMu);
+    port.awake = true;
+  }
+  port.sleepCv.notify_all ();
+  for (auto &t : threads) t.join ();
+}
+
 static void testCpuQosLifecycle ()
 {
   FakeQosPort port;
@@ -840,6 +911,7 @@ int main ()
   testMixedDeadlineNoLaterOverwrite ();
   testTimeoutStressConcurrency ();
   testRetryVerdict ();
+  testDeliveryThreadsMissNoWake ();
   // Timeout reap-before-recover: completed doorbells are reaped once without resetting the controller.
   {
     // 1) Single completed doorbell past deadline, plus delayed IRQ must deliver exactly once.

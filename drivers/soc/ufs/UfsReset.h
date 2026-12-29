@@ -46,6 +46,21 @@ constexpr uint16_t kPeer[] = { 0x15a8, 0x15a7 };
 constexpr unsigned kPeers = sizeof (kPeer) / sizeof (kPeer[0]);
 constexpr uint16_t kAttrTxGear = 0x1568, kAttrRxGear = 0x1583, kAttrAdapt = 0x15d4, kAttrPwrMode = 0x1571;
 
+// Linux ufshcd_configure_wb: fWriteBoosterEn, its flush during Hibern8 and the flush by itself. A device reset clears the flags. The
+// shared buffer's index is 0; a device without WriteBooster refuses the first flag. Returns how many of the three are set.
+template <class P> unsigned enableWriteBooster (P &p)
+{
+  constexpr uint8_t flags[] = { 0x0e, 0x10, 0x0f };
+  unsigned set = 0;
+  for (const uint8_t idn : flags) {
+    uint32_t value = 0;
+    if (!p.query (0x05, idn, &value)) break;
+    if (!(value & 1) && !p.query (0x06, idn, &value)) break;
+    ++set;
+  }
+  return set;
+}
+
 struct Snapshot {
   bool taken = false;
   uint32_t vendor[kVendors] = {};
@@ -156,6 +171,7 @@ template <class P> bool hostReset (P &p, const Snapshot &s, const char **step, c
     if (tur < 0) break;
   }
   if (tur) { *why = "LUN 0 not ready"; return false; }
+  enableWriteBooster (p);
   return true;
 }
 

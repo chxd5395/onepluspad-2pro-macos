@@ -178,15 +178,24 @@ inline Rect scaledGlyph(const Rect &glyph, const BaseGeometry &g)
 }
 
 // That part of the scaled picture, out's (0, 0) being its corner. s: premultiplied 'BGRA'; rows: 2 * s.width words.
-inline void scaleGlyph(uint32_t *out, uint32_t outWidth, const Rect &part, const RowSource &s, const BaseGeometry &g, uint32_t *rows)
+inline void scaleGlyph(uint32_t *out, uint32_t outWidth, const Rect &part, const Rect &glyph, const RowSource &s,
+                       const BaseGeometry &g, uint32_t *rows)
 {
+  const Rect in = gopcompose::intersect(glyph, g.source);
   Rows cache;
   cache.a = rows;
   cache.b = rows + s.width;
   for (int32_t y = part.y; y < part.bottom(); ++y, out += outWidth) {
     const Axis yy = axis(y, 0, g.destination.h, g.source.y, g.source.h);
     const uint32_t *second = cache.fetch(yy, [&](uint32_t *line, uint32_t at) {
-      memcpy(line, s.bytes + uint64_t(at) * s.rowBytes, size_t(s.width) * 4);
+      // The filter reaches past the glyph. Only the glyph belongs to this cursor.
+      if (int64_t(at) < in.y || int64_t(at) >= in.bottom()) {
+        memset(line, 0, size_t(s.width) * 4);
+        return;
+      }
+      memset(line, 0, size_t(in.x) * 4);
+      memcpy(line + in.x, s.bytes + uint64_t(at) * s.rowBytes + size_t(in.x) * 4, size_t(in.w) * 4);
+      memset(line + in.right(), 0, size_t(s.width - in.right()) * 4);
     });
     for (int32_t x = part.x; x < part.right(); ++x) {
       const Axis xx = axis(x, 0, g.destination.w, g.source.x, g.source.w);

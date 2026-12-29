@@ -22,6 +22,7 @@ class Machine : public GpuModel {
     Ring rings_[GpuRings::Count];
     unsigned loaded_=0;
     uint32_t cntl_=0,keepalive_=0,dropped_=0;
+    bool collapsed_=false;                             /* IFPC */
     uint64_t smmu_info_=0,restore_=0;
     ArmSmmu4KIo io_{};
     NativeAdrenoSmmuProgrammer programmer_{};
@@ -35,8 +36,10 @@ class Machine : public GpuModel {
     {
         Machine *r=self(c);
         if(reg==A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE) {r->keepalive_=value;return r->asleep;}
-        if(r->drops) {--r->drops;r->dropped_=reg==A8XX_CP_RB_WPTR?A830_AHB_FENCE_STATUS_WRITEDROPPED0:A830_AHB_FENCE_STATUS_WRITEDROPPED1;return 0;}
+        if(r->collapsed_ && !r->drops)r->drops=1;      /* what wakes GX is lost */
+        if(r->drops) {--r->drops;r->collapsed_=false;r->dropped_=reg==A8XX_CP_RB_WPTR?A830_AHB_FENCE_STATUS_WRITEDROPPED0:A830_AHB_FENCE_STATUS_WRITEDROPPED1;return 0;}
         r->dropped_=0;
+        r->collapsed_=false;
         const auto half=[&](uint64_t &to,bool high) {to=high?uint32_t(to)|uint64_t(value)<<32:to>>32<<32|value;};
         if(reg==A8XX_CP_RB_WPTR) {
             CHECK(!r->leaving() && !r->keepalive_ && value==r->rings[r->loaded_].writeIndex());
@@ -136,6 +139,8 @@ public:
                 return self(c)->asleep;
             }});
     }
+    /* The GMU takes GX between two jobs; the next write to the CP brings it back. */
+    void collapse() {collapsed_=true;}
     uint32_t onRing(unsigned ring) {return rings[ring].lastSubmitted()-rings[ring].completed();}
     /* The CP runs the next submission up to its fence; false when there is none, or it stopped before that. */
     bool step()
@@ -195,7 +200,7 @@ public:
     void restart()
     {
         for(Ring &r:rings_)r={};
-        loaded_=0;cntl_=0;
+        loaded_=0;cntl_=0;collapsed_=false;
         tlb_.clear();
         rings.restart();
         CHECK(!rings[A830Rings::Desktop].begin() && !step() && !keepalive_);

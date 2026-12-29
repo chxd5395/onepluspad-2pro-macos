@@ -142,14 +142,20 @@ def split_boot_args(text):
     return head, tail
 
 
-def write_identity_with_tail(src, dst, tail, persistent=False):
+def write_identity_with_tail(src, dst, tail, persistent=False, product=None):
     """Copy board identity and inject firmware versions, /chosen/erhai-boot, and optional boot arguments.
 
     persistent: the Data volume survives reboots (data-persist other than 0). Without payload.adt.persistent_data the
     device tree says /chosen/ephemeral-storage = 1, and usermanagerd then skips its persona manager and aborts.
+    product: the tablet's name where it is not the board's.
     """
     text = src.read_text()
     cfg = tomllib.loads(text)
+    if product:
+        named = f'product-name = {json.dumps(cfg["adt"]["product"]["string"]["product-name"])}\n'
+        if text.count(named) != 1:
+            raise ValueError(f'missing {named.strip()} in {src}')
+        text = text.replace(named, f'product-name = {json.dumps(product)}\n')
     if "erhai-boot" in cfg.get("adt", {}).get("chosen", {}):
         raise ValueError(f"{src}: /chosen/erhai-boot is derived from [boot.stage0]; do not duplicate it")
     if persistent:
@@ -207,6 +213,7 @@ def main():
     parser.add_argument("--trust-cache", type=Path)
     parser.add_argument("--root-image", type=Path)
     parser.add_argument("--trust-inventory", type=Path)
+    parser.add_argument("--product", help="the tablet's name, of [[variants]] in board.toml (default: the board's)")
     parser.add_argument("--unique-chip-id", default=PLACEHOLDER_ECID, metavar="HEX",
                         help="ECID in the device tree (default: a placeholder the loader replaces from the ESP)")
     args = parser.parse_args()
@@ -251,7 +258,7 @@ def main():
             parser.error(str(err))
         identity_path = work / "board-identity.toml"
         persistent = any(a.startswith("data-persist=") and a != "data-persist=0" for a in args.boot_args.split())
-        write_identity_with_tail(config_path, identity_path, boot_args_tail, persistent)
+        write_identity_with_tail(config_path, identity_path, boot_args_tail, persistent, args.product)
         (device / "board.toml").symlink_to(identity_path)
         (device / "configs/k27-gop-display.toml").symlink_to(BOARD["GOP"])
         stage_adt_sources(work)

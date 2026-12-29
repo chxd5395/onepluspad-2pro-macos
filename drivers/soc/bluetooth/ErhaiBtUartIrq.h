@@ -4,7 +4,10 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "../../common/geni/GeniSerial.h"
 #ifdef KERNEL
+#include <kern/clock.h>
+#include "BtBringup.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <kern/sched_prim.h>
@@ -78,6 +81,60 @@ struct ErhaiBtGeniIrqOps {
     hasSaved = false;
   }
 
+  struct TxState {
+    uint32_t mEn, sEn, watermark;
+    bool done, rx;
+  };
+
+  template <class Rd, class Wr>
+  static TxState armTx(Rd rd, Wr wr, bool done, bool rx)
+  {
+    using namespace geni;
+    const TxState saved{rd(kMIrqEn), rd(kSIrqEn), rd(kTxWatermark), done, rx};
+    if (!done) {
+      // qcom_geni_serial.c DEF_TX_WM and handle_tx_fifo: level-triggered, latched watermark.
+      wr(kTxWatermark, 2u);
+      wr(kMIrqClear, kMTxFifoWatermark);
+    }
+    wr(kMIrqEn, done ? kMCmdDone : kMTxFifoWatermark);
+    if (rx) {
+      wr(kSIrqEn, kBitRxIrqs);
+      if (!(rd(kRxFifoStatus) & kBitRxWords)) wr(kSIrqClear, kBitRxIrqs);
+    }
+    wr(kSeIrqEn, rx ? kSeIrqGeni : kSeIrqGeni & ~kBitSeSIrqOut);
+    (void)rd(kSeIrqEn);
+    return saved;
+  }
+
+  template <class Rd, class Wr>
+  static void disarmTx(Rd rd, Wr wr, const TxState &saved)
+  {
+    using namespace geni;
+    maskInIsr(rd, wr);
+    wr(kMIrqEn, saved.mEn);
+    if (saved.rx) wr(kSIrqEn, saved.sEn);
+    if (!saved.done) wr(kTxWatermark, saved.watermark);
+  }
+
+  template <class Rd, class Fits, class Arm, class Assert, class Block, class Clear, class Disarm>
+  static bool waitTx(ErhaiBtWakeGate &wake, bool done, uint32_t depth, bool rxOn, bool rxSpace,
+                     uint64_t deadlineUs, Rd rd, Fits fits, Arm arm, Assert assertWait, Block block,
+                     Clear clear, Disarm disarm)
+  {
+    using namespace geni;
+    const uint32_t obs = wake.load();
+    auto ready = [&] {
+      if (done ? (rd(kMIrqStatus) & kMCmdDone) != 0 : (rd(kTxFifoStatus) & kTxWordsMask) < depth) return true;
+      if (!rxOn) return false;
+      const RxStatus rs = decodeRxStatus(rd(kRxFifoStatus));
+      return rs.words && fits(rs);
+    };
+    // An already backpressured RX FIFO must not wake every TX wait.
+    const bool rx = rxOn && rxSpace && !(rd(kRxFifoStatus) & kRxWordsMask);
+    return wake.waitIfIdle(true, obs, ready(), [&] { return arm(done, rx); }, ready,
+                           [&] { return assertWait(deadlineUs); }, [] {}, block, [] {}, clear, disarm);
+  }
+
   template <class Rd, class Wr>
   static bool arm(Rd rd, Wr wr, uint32_t &savedEn, bool &hasSaved)
   {
@@ -114,8 +171,9 @@ struct ErhaiBtUartIrq {
   IOLock *wakeLock = nullptr;
   void *wakeEvent = nullptr;
   uintptr_t seVa = 0;
-  bool attached = false, hasSavedSIrqEn = false;
+  bool attached = false, hasSavedSIrqEn = false, hasSavedTx = false;
   uint32_t savedSIrqEn = 0;
+  ErhaiBtGeniIrqOps::TxState savedTx{};
   uint64_t irqCount = 0;
   ErhaiBtWakeGate wake;
 
@@ -171,13 +229,19 @@ struct ErhaiBtUartIrq {
     if (!lock) return;
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
     if (seVa) {
-      ErhaiBtGeniIrqOps::disarm([&](uint32_t r) { return mmioRd(seVa + r); },
-                                [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); },
-                                savedSIrqEn, hasSavedSIrqEn);
+      auto rd = [&](uint32_t r) { return mmioRd(seVa + r); };
+      auto wr = [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); };
+      if (hasSavedTx) {
+        ErhaiBtGeniIrqOps::disarmTx(rd, wr, savedTx);
+        hasSavedTx = false;
+      } else {
+        ErhaiBtGeniIrqOps::disarm(rd, wr, savedSIrqEn, hasSavedSIrqEn);
+      }
     }
     if (clearVa) {
       seVa = 0;
       hasSavedSIrqEn = false;
+      hasSavedTx = false;
     }
     IOSimpleLockUnlockEnableInterrupt(lock, s);
   }
@@ -188,6 +252,7 @@ struct ErhaiBtUartIrq {
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
     seVa = va;
     hasSavedSIrqEn = false;
+    hasSavedTx = false;
     IOSimpleLockUnlockEnableInterrupt(lock, s);
     if (attached) return kIOReturnSuccess;
     uint64_t router = 0;
@@ -215,6 +280,35 @@ struct ErhaiBtUartIrq {
         [&] { IOLockUnlock(wakeLock); },
         [&] { thread_block(THREAD_CONTINUE_NULL); },
         [&] { IOLockLock(wakeLock); },
+        [&] { clear_wait(current_thread(), THREAD_AWAKENED); },
+        [&] { mask(false); });
+  }
+
+  void waitTx(Port &p, bool done, uint64_t deadlineUs)
+  {
+    // Unlike idle sleep, retain fLock so suspend cannot truncate an in-flight H4 frame.
+    ErhaiBtGeniIrqOps::waitTx(
+        wake, done, p.txDepth, p.rxOn, !p.raw || p.rawHave < p.rawCap, deadlineUs,
+        [&](uint32_t r) { return detail::seRd(p, r); },
+        [&](const RxStatus &rs) { return portRxFits(p, rs); },
+        [&](bool finish, bool rx) {
+          if (!lock || !attached) return false;
+          const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
+          const bool ok = seVa != 0;
+          if (ok) {
+            savedTx = ErhaiBtGeniIrqOps::armTx([&](uint32_t r) { return mmioRd(seVa + r); },
+                                               [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); }, finish, rx);
+            hasSavedTx = true;
+          }
+          IOSimpleLockUnlockEnableInterrupt(lock, s);
+          return ok;
+        },
+        [&](uint64_t us) {
+          uint64_t deadline = 0;
+          nanoseconds_to_absolutetime(us * 1000, &deadline);
+          return assert_wait_deadline(static_cast<event_t>(wakeEvent), THREAD_UNINT, deadline) == THREAD_WAITING;
+        },
+        [&] { thread_block(THREAD_CONTINUE_NULL); },
         [&] { clear_wait(current_thread(), THREAD_AWAKENED); },
         [&] { mask(false); });
   }

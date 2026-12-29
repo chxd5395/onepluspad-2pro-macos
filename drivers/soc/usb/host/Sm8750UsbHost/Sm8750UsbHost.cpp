@@ -28,7 +28,6 @@
 #include "PortRole.h"
 #include "Sm8750Irq.h"
 #include "Sm8750RpmhVote.h"
-#include <Sm8750SpmiObserver.h>
 #include "Usbss.h"
 #include "UsbDomain.h"
 #include "UsbHandoff.h"           // Sm8750Dwc3's side of the hand-off
@@ -39,7 +38,6 @@
 #include <Sm8750AdspContract.h>   // and the DSP's port notifications
 
 using namespace sm8750usbhost;
-using sm8750spmi::Window;
 
 extern "C" {
 // The kernel's serialized PMIC SDAM access (the boot stages and the sleep forensics use it too).
@@ -116,39 +114,6 @@ void store(uint64_t pa, uint32_t v)
   dsb();
 }
 
-// ------------------------------------------------------------------------------------- SPMI (the PON log of the trace, read only)
-struct Region {
-  IOMemoryMap *map;
-  uintptr_t va;
-};
-Region gCore, gCnfg, gObsv;
-
-bool mapRegion(Region &r, uint64_t pa, uint64_t bytes)
-{
-  if (r.va) return true;
-  const uint64_t base = pa & ~0xfffull, length = ((pa + bytes + 0xfff) & ~0xfffull) - base;
-  IODeviceMemory *m = IODeviceMemory::withRange(base, length);
-  r.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-  if (m) m->release();
-  r.va = r.map ? uintptr_t(r.map->getVirtualAddress()) + uintptr_t(pa - base) : 0;
-  return r.va != 0;
-}
-void unmapRegion(Region &r)
-{
-  if (r.map) r.map->release();
-  r = {};
-}
-
-uintptr_t windowBase(Window w) { return w == Window::core ? gCore.va : w == Window::cnfg ? gCnfg.va : gObsv.va; }
-uint32_t ioRd(void *, Window w, uint32_t offset) { return rd32(windowBase(w) + offset); }
-// The observer channel's command word: the read request itself (SpmiObserver.h). No PMIC register is written.
-void ioWr(void *, Window w, uint32_t offset, uint32_t value)
-{
-  __asm__ volatile("str %w0, [%1]" ::"r"(value), "r"(windowBase(w) + offset) : "memory");
-}
-void ioDelay(void *, unsigned us) { IODelay(us); }
-const sm8750spmi::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-
 // XhciHost.h's Hal.
 struct KernelHal {
   uint32_t rd(uint64_t pa) { return load(pa); }
@@ -193,7 +158,7 @@ bool KernelHal::voteRail(const char *name, uint32_t mv)
 
 bool hostSwitchLogged(SwitchResult &sw, bool usb3)
 {
-  sw = hostSwitch(gHal, usb3);
+  sw = hostSwitch(gHal, usb3, erhaiusb::forceGen1);
   const CoreWords &f = sw.found, &n = sw.now;
   note("host switch: GSNPSID %08x GVERSION %08x; found GCTL %08x (PRTCAPDIR %u) DCTL %08x (run/stop %u, halted %u in %u us) GEVNTSIZ "
        "%08x, override %u of 3, PIPE clock from %s; DCTL.CSFTRST %s in %u us, GCTL soft reset %s",
@@ -208,6 +173,9 @@ bool hostSwitchLogged(SwitchResult &sw, bool usb3)
   note("host switch: as Linux's host: GCTL clock gating %s%s, GUCTL1 %08x (RESUME_OPMODE_HS_HOST %u), GUSB2PHYCFG SUSPHY %u ENBLSLPM %u",
        (n.gctl & kGctlDsblClkGtng) ? "off" : "ON", sw.clockGatingOff ? " (turned off here)" : "", n.guctl1,
        (n.guctl1 & kGuctl1ResumeOpmodeHsHost) != 0, (n.gusb2 & kGusb2PhySusphy) != 0, (n.gusb2 & kGusb2PhyEnblslpm) != 0);
+  if (needsForceGen1(sw.gsnpsid, erhaiusb::forceGen1))
+    note("host switch: LLUCTL %08x->%08x (FORCE_GEN1 %u, %s)", f.lluctl, n.lluctl, (n.lluctl & kLluCtlForceGen1) != 0,
+         sw.forceGen1 ? "set here" : "already set");
   return sw.ok;
 }
 
@@ -219,6 +187,7 @@ void deviceRole(const SwitchResult &sw)
        "override restored %u; %u stores: %s",
        b.now.gctl, b.now.gusb2, b.now.gusb3, b.now.guctl1, b.now.qsHs, b.now.qsSs, b.gctlReset, b.overrideRestored,
        b.stores, b.ok ? "device role (Sm8750Dwc3's takeover programs the rest)" : b.why);
+  if (sw.forceGen1) note("back: LLUCTL %08x (FORCE_GEN1 cleared)", b.now.lluctl);
 }
 
 }  // namespace
@@ -474,7 +443,7 @@ unsigned usbDevices(uint32_t *vidPid)
   return count;
 }
 
-// ---- the hand-off's trace across a reset (HostTrace.h): PMIC SDAM2, the PMIC's PON log, the next boot's report
+// ---- the hand-off's trace across a reset (HostTrace.h): PMIC SDAM2, the next boot's report
 constexpr const char *kPanicAction = "IOPlatformPanicAction", *kHaltRestartAction = "IOPlatformHaltRestartAction";
 struct TraceStore {
   bool panicking = false;   // set by the panic action: from then on a write never waits on the SPMI lock past 2 ms
@@ -487,7 +456,6 @@ struct TraceStore {
   }
 };
 trace::Writer<TraceStore> gTrace;
-uint8_t gPonPos = 0xff;   // the PON log's push position at this boot's start
 thread_call_t gTraceTick;
 uint64_t gTraceFastUntil;   // root ports sampled every 20 ms until a device enumerated or this time
 
@@ -506,7 +474,7 @@ void traceTick(thread_call_param_t, thread_call_param_t)
 }
 void traceBegin(int vbus)
 {
-  gTrace.begin(nowMs(), vbus, gPonPos);
+  gTrace.begin(nowMs(), vbus);
   gTraceFastUntil = 0;
   if (gTraceTick) traceArm();
 }
@@ -533,38 +501,6 @@ void traceSample(const Xhci &x)
   if ((gTrace.step & kStepMask) >= kPortEnabled && usbDevices(&vidPid)) gTrace.advance(kDevice, now);
 }
 
-// The PON log's push position now and the first bytes pushed after the previous boot's loan began, which begin with the reset that
-// ended it (read only, SPMI observer).
-void ponRead(trace::Previous &p, uint8_t *pushed, unsigned capacity)
-{
-  using namespace sm8750spmi;
-  using namespace trace;
-  if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
-      !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes))
-    return;
-  const Arbiter a = spmiArbiter(gIo);
-  int apid[kPonMaxBlocks] = {-1, -1};
-  unsigned mapped = 0;
-  while (a.v7 && mapped < kPonMaxBlocks && mapped < sizeof erhaiusb::ponLogPpids / sizeof erhaiusb::ponLogPpids[0] &&
-         (apid[mapped] = spmiFindApid(gIo, a, erhaiusb::ponLogPpids[mapped]).apid) >= 0)
-    ++mapped;
-  uint8_t header[3];
-  if (!mapped || spmiReadStable(gIo, apid[0], kPonCount, header, sizeof header) != ReadResult::ok) return;
-  p.ponNow = ponPosition(header, mapped);
-  p.ponBlocks = header[0] + 1u;
-  const unsigned size = p.ponBlocks * kPonBlockBytes;
-  if (p.ponNow < 0 || !p.outstanding() || p.bytes[2] >= size) return;
-  const unsigned all = ponPushed(p.bytes[2], unsigned(p.ponNow), p.ponBlocks), n = all < capacity ? all : capacity;
-  for (unsigned i = 0; i < n; ++i) {
-    unsigned block = 0;
-    uint8_t reg = 0;
-    ponAt((p.bytes[2] + i) % size, block, reg);
-    if (spmiRead(gIo, apid[block], reg, &pushed[i], 1) != ReadResult::ok) return;
-  }
-  p.ponRecords = pushed;
-  p.ponRecordBytes = n;
-}
-
 // At the start of the boot: the previous boot's trace reported (and published while it names a reset during a loan), then cleared.
 void traceBoot(IOService *self)
 {
@@ -573,9 +509,6 @@ void traceBoot(IOService *self)
   bool read = erhaiusb::traceSdamOffset != 0;
   for (unsigned i = 0; i < kBytes && read; ++i)
     read = !sm8750_sdam_read8(erhaiusb::traceSdamPpid, uint8_t(erhaiusb::traceSdamOffset + i), &p.bytes[i]);
-  uint8_t pushed[kPonReportBytes];
-  ponRead(p, pushed, sizeof pushed);
-  gPonPos = p.ponNow < 0 ? 0xff : uint8_t(p.ponNow);
   if (!read) {
     note("trace: SDAM2 %#x..%#x does not read: no trace this boot", erhaiusb::traceSdamOffset, erhaiusb::traceSdamOffset + kBytes - 1);
     return;
@@ -583,15 +516,9 @@ void traceBoot(IOService *self)
   char line[kLineMax + 1];
   reportLine(line, sizeof line, p);
   note("%s", line);
-  if (ponLine(line, sizeof line, p)) note("%s", line);
   if (p.outstanding()) {
-    char text[2 * kLineMax];
-    const size_t n = describe(text, sizeof text, p);
-    if (n + 2 < sizeof text) {
-      text[n] = ';';
-      text[n + 1] = ' ';
-      describePon(text + n + 2, sizeof text - n - 2, p);
-    }
+    char text[kLineMax];
+    describe(text, sizeof text, p);
     self->setProperty("sm8750-usbhost-last-reset", text);
     self->setProperty("sm8750-usbhost-last-step", p.bytes[0], 8);
   }
@@ -1141,8 +1068,5 @@ void Sm8750UsbHost::thread(void *self, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "sm8750-usbhost");
   traceBoot(static_cast<Sm8750UsbHost *>(self));
-  unmapRegion(gCore);
-  unmapRegion(gCnfg);
-  unmapRegion(gObsv);
   portThread(static_cast<Sm8750UsbHost *>(self));
 }

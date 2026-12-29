@@ -33,6 +33,7 @@
 #include <stdint.h>
 #include "DpuSurvey.h"
 #include "DpuPanel.h"
+#include "DpuUcsc.h"
 
 namespace sm8750dpu {
 namespace cold {
@@ -234,9 +235,12 @@ constexpr DpuList dpuList()
     for (uint32_t w : kIntfWords) l.add(kMdp + kIntfBase + kIntfStride * i + w);
   for (unsigned c = 0; c < kCtlCount; ++c)
     for (uint32_t w : kCtlWords) l.add(kMdp + kCtlBase + kCtlStride * c + w);
+  for (uint64_t b : ucsc::kBlocks)   // last: kUcscFirst
+    for (unsigned k = 0; k < kUcscWords; ++k) l.add(b + 4 * k);
   return l;
 }
 constexpr DpuList kDpu = dpuList();
+constexpr unsigned kUcscFirst = kDpu.n - ucsc::kBlockCount * kUcscWords;
 static_assert(kDpu.n < sizeof kDpu.off / sizeof kDpu.off[0], "the DPU word list");
 constexpr unsigned kDpuUbwcWords = 3;   // kDpu.off[0..2]: MDSS top, written with the clocks, before VBIF
 
@@ -296,6 +300,15 @@ struct Snapshot {
   uint32_t gdscr = 0, aon[kCcAonCount] = {}, gccAxi = 0, mdp = 0, vsync = 0, mdpLut = 0;
   uint32_t vbifClkOn = 0, vbif[kVbifWords] = {};
   uint32_t dpu[kDpu.n] = {}, intrEn = 0, intr2En = 0;
+  // The matrix's coefficients as the driver wrote them: Qualcomm's driver reads back the control word alone.
+  void setUcsc(const ucsc::Words &words)
+  {
+    for (unsigned b = 0; b < ucsc::kBlockCount; ++b) {
+      uint32_t *block = dpu + kUcscFirst + b * kUcscWords;
+      if (block[0] & ucsc::kOn)
+        for (unsigned k = 1; k < kUcscWords; ++k) block[k] = words.w[k];
+    }
+  }
   uint32_t dsiWord(unsigned l, uint32_t off) const { return dsi[l][dsiIndex(off)]; }
 };
 inline uint32_t phyWord(const PhyRegs &p, uint32_t off) { return p.cmn[wordIndex(kPhyCmnWords, off)]; }

@@ -152,8 +152,7 @@ struct A830GmuSlumberOps {
 
 struct A830GmuConfig {
     uint32_t chip_id;            /* GENERAL_10: A830_GMU_CHIPID (0x08000100) */
-    uint32_t ahb_fence_range;    /* AHB_FENCE_RANGE_0: A830_AHB_FENCE_RANGE_KGSL (lower bound 0x8A0, 1.3 #12; the Linux 0x8C0
-                                    form is the P2 alternative) */
+    uint32_t ahb_fence_range;    /* AHB_FENCE_RANGE_0: A830_AHB_FENCE_RANGE_VALUE */
     uint32_t idle_level;         /* RPMH_POWER_STATE the GMU idles at: A830_GMU_RPMH_POWER_STATE_ACTIVE (IFPC off, P0/P1)
                                     or _IFPC (P2) */
     uint32_t diag;               /* pagani-gpu-diag: B6 read back and recorded */

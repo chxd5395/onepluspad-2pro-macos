@@ -177,6 +177,10 @@ static void testModes()
   Lit deaf(0);
   deaf.deaf = true;
   CHECK(timing::change(deaf, kCtl, kModes[0], kModes[1]) && !deaf.regs[dsiReg(0, kDsiTimingDb)]);
+  // Nothing of the refused mode stays in the registers, which a wake starts the engines with, or in what the hosts took meanwhile.
+  auto before = deaf.regs;
+  Lit::words(before, kModes[0]);
+  CHECK(deaf.regs == before && deaf.scans(kModes[0]) && deaf.votes.back().first == scanoutKbps(kModes[0]));
 }
 
 static void testStill()

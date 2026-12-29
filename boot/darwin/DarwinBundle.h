@@ -13,7 +13,14 @@ enum {
     DARWIN_MLB_LEN = 17,
     DARWIN_ROM_LEN = 6,
     DARWIN_ADT_EXTRA_BYTES = 8192,
+    // XNU pexpert/pexpert/arm64/boot.h kBootVideoDepth*; pexpert/pexpert/pexpert.h knows no scale above kPEScaleFactor2x.
+    DARWIN_VIDEO_DEPTH_MASK = 0xFFU,
+    DARWIN_VIDEO_SCALE_SHIFT = 16U,
+    DARWIN_VIDEO_SCALE_MAX = 2U,
 };
+
+// Packs framebuffer bit depth and UI scale into Boot_Video.v_depth (scale stored as display_scale - 1).
+UINT64 darwin_boot_video_depth(UINT32 depth_bits, UINT32 display_scale);
 
 // This tablet's identity from EFI/DARWIN/IDENTITY.BIN (v2 layout in DarwinBundle.c). Present is FALSE when the file is
 // missing or invalid; the device tree then keeps the build's placeholders.

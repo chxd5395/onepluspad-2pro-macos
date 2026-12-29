@@ -8,5 +8,7 @@
   <array>
     <string>kTCCServiceBluetoothAlways</string>
   </array>
+  <key>com.apple.private.iokit.powersource-control</key>
+  <true/>
 </dict>
 </plist>

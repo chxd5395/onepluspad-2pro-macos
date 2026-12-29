@@ -128,6 +128,7 @@ class DpSource {
   {
     DpQmpPhySettings settings;
     if (!lookupDpQmpPhy(rateKhz, {swing, preemphasis}, settings)) return fail("PHY settings");
+    if (!auxOn_ && !phyOn()) return false;   // off since the last link; the test display's AUX does not bring it back
     if (linkOn_ && link_.rateKhz == rateKhz && link_.lanes == lanes) {
       drive(settings);
       return true;

@@ -26,14 +26,14 @@
 //                     key with the display off, gpio95)
 //   the kernel        sm8750_sleep_alarm: the wake that pmset or an application scheduled (the root domain's wake-by-date setting)
 //   Sm8750Thermal      callPlatformFunction("sm8750-thermal-profile", mode): 1 Power Saver with Low Power Mode, 2 Balanced without
-//   Sm8750Gpu         callPlatformFunction("sm8750-gpu-ceiling", kHz, client): Power Saver's ceiling (342 MHz, Ubuntu's power-saver),
+//   Sm8750Gpu         callPlatformFunction("sm8750-gpu-ceiling", kHz, client): Power Saver's ceiling (607 MHz),
 //                     0 clears; Sm8750Gpu applies the lower of it and its own maximum. With Sm8750Gpu's slots client 1 (the lowest slot wins: Sm8750Thermal's
 //                     passive ceiling stays in force by itself); without them the shared slot (param2 null), never written over
 //                     Sm8750Thermal's passive ceiling (the breadcrumb read, a 5 s tick while ours is in, the put-back after a race)
 // Answers (platform functions on this service, any thread):
 //   "sm8750-policy-power-key"     param1 = the press in ms (ErhaiButtons, on the release of a short press): kIOReturnSuccess when
 //                                consumed (sleep now, or a display wake), kIOReturnUnsupported: send macOS the HID Power usage
-//   "sm8750-policy-keyboard-wake" param1 = bool *: ErhaiKeyboard may arm its gpio95 latch for a system sleep (0062 bit 16);
+//   "sm8750-policy-keyboard-wake" param1 = bool *: a key of the cover may end a system sleep (0062 bit 16);
 //                                param2 = bool *: gpio95 may wake the display now
 // Properties: sm8750-policy, -close (sleep/lock/none), -profile, -gpu-khz, -keyboard-wake, -keyboard-latch, -lpm, -changes, each
 // change a kIOMessageServicePropertyChange. sysctl machdep.sm8750_policy: the state, decisions and counters.

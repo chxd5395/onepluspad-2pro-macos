@@ -24,11 +24,9 @@ import re
 import runpy
 import shlex
 import shutil
-import struct
 import tempfile
 import urllib.request
 import uuid
-import zlib
 
 import isc_volumes
 import main
@@ -42,14 +40,17 @@ REPO = main.REPO
 DIR = 'EFI/erhai-installer'
 STATE = DIR + '/state.json'
 BACKUP = DIR + '/backup'
+RECORD = 'backup.json'
 SAVED = DIR + '/work'
 LOG = DIR + '/install.log'
 # Not the /run/esp a host's tools/install mounts through installer-server in the same session.
 ESP_MOUNT = '/run/setup-esp'
+UPDATE_DOWNLOADS = '/run/erhai/update-downloads'
 # The installer environment the boot menu entry starts, in a directory of its own (env_directory).
 ENV = ('Image', 'initramfs.img', 'erhai.dtb', 'cmdline')
 # Whatever an earlier installation left in RAM-only work that a resumed one still needs, kept beside the state.
-SAVED_FILES = ('identity/IDENTITY.BIN', 'sensors/erhai-sensors.pack', 'kept/unixnu.toml')
+PACK = 'sensors/erhai-sensors.pack'
+SAVED_FILES = ('identity/IDENTITY.BIN', PACK, 'kept/unixnu.toml')
 MIN_BATTERY = 30
 MODES = ('update', 'reinstall-macos', 'install', 'restore-android', 'update-installer')
 RELEASES_API = 'https://api.github.com/repos/yzddmr6/onepluspad-2pro-macos/releases'
@@ -73,7 +74,7 @@ def recipe(region, user=DESKTOP['DEFAULT_USER'], password=DESKTOP['DEFAULT_PASSW
     """The recipe (docs/BUILD.md, custom account and files) for REGION and the account, the default one unless given."""
     language, locale, zone = REGIONS[region]
     return (f'[settings]\nuser = {json.dumps(user)}\npassword = {json.dumps(password, ensure_ascii=False)}\n'
-            'auto_login = true\naccessibility_keyboard = true\nskip_setup = true\n'
+            'auto_login = true\nskip_setup = true\n'
             f'language = "{language}"\nlocale = "{locale}"\ntime_zone = "{zone}"\n')
 
 
@@ -167,20 +168,46 @@ class TabletInstaller(main.Installer):
         self.env_bytes = 0
         self.resumed = False
         self.esp_checked = False
+        self.backup_source = None   # the directory a backup comes to a fresh ESP from
         self.beside = None   # the system disk assembled beside the installed one: its layout and its place on the partition
-        work = Path(work or tempfile.mkdtemp(prefix='erhai-installer-', dir='/run'))
+        serial = fastboot.variable('serialno')
+        self._own_work = work is None
+        if work is None:
+            run_dir = shell.path('/run')
+            run_dir.mkdir(parents=True, exist_ok=True)
+            work = Path(tempfile.mkdtemp(prefix='erhai-installer-', dir=run_dir))
+        else:
+            work = Path(work)
         args = argparse.Namespace(
-            serial=fastboot.variable('serialno'), fastboot='local', bundle=None, installer_image=None, port=None,
+            serial=serial, fastboot='local', bundle=None, installer_image=None, port=None,
             layout=layout, action=mode, work=work, erase_android=True, execute=True, android_backup=None, backup=None,
             next_boot=None, reinstall_system=False, keep_android_linux=mode == 'reinstall-macos',
             android_gib=(sizes or {}).get('android'), linux_gib=(sizes or {}).get('linux'))
-        super().__init__(args, fastboot, shell, board_toml=board_toml, gop_toml=gop_toml)
-        self.work.mkdir(parents=True, exist_ok=True)
+        try:
+            super().__init__(args, fastboot, shell, board_toml=board_toml, gop_toml=gop_toml)
+            self.work.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            if self._own_work:
+                shutil.rmtree(work, ignore_errors=True)
+            raise
+
+    def cleanup(self):
+        if self._own_work:
+            shutil.rmtree(self.work, ignore_errors=True)
 
     # The local backend in place of the host's link and bundle.
 
+    def boot_identity(self, words):
+        """Started from the boot menu, some versions of ABL leave oplusboot.prjname out of /chosen/bootargs. The serial number
+        is still there, and the model is the GPT's."""
+        projects = [w.removeprefix('oplusboot.prjname=') for w in words if w.startswith('oplusboot.prjname=')]
+        if projects or 'androidboot.' in self.path('/proc/cmdline').read_text():
+            return super().boot_identity(words)
+        need(any(s in words for s in ('oplusboot.serialno=' + self.args.serial, 'androidboot.serialno=' + self.args.serial)),
+             'Serial port belongs to a different tablet')
+        return None
+
     def connect(self, timeout=None):
-        need(self.fb.variable('current-slot') == 'a', 'Only active slot A is supported')
         # This kernel's own arguments and ABL's identity arguments, which a boot menu start has only in a copy.
         words = self.path('/proc/cmdline').read_text().strip() + ' ' + self.path(ABL_CMDLINE).read_text().strip()
         raw = self.channel.run('installer-device inspect')
@@ -287,7 +314,7 @@ class TabletInstaller(main.Installer):
         try:
             with self.esp() as root:
                 found = {}
-                for key, rel in (('state', STATE), ('backup', BACKUP + '/backup.json'), ('version', 'EFI/DARWIN/VERSION')):
+                for key, rel in (('state', STATE), ('backup', f'{BACKUP}/{RECORD}'), ('version', 'EFI/DARWIN/VERSION')):
                     if (root / rel).is_file():
                         try:
                             found[key] = json.loads((root / rel).read_text())
@@ -339,15 +366,6 @@ class TabletInstaller(main.Installer):
             self.esp_checked = False
             self.channel.run('blockdev --setro ' + CFG['disk'])
 
-    @staticmethod
-    def inspect_boot(path):
-        """(whole, hooked): whether the boot_a image at PATH is one, not what a power cut left of its replacement, and what
-        inspect_hooked_boot finds in it."""
-        try:
-            return True, runpy.run_path(str(main.HOOK_TOOL))['inspect_hooked_boot'](Path(path).read_bytes())
-        except (ValueError, struct.error, zlib.error):
-            return False, None
-
     def installed_layout(self):
         """The layout installed now, from the GPT and boot_a, or None when macOS is not installed."""
         if self.existing not in ('macos', 'linux-macos'):
@@ -355,10 +373,10 @@ class TabletInstaller(main.Installer):
         boot = self.work / 'live-boot_a.img'
         if not boot.is_file():
             self.channel.download('/dev/disk/by-partlabel/boot_a', boot)
-        whole, hooked = self.inspect_boot(boot)
-        android = hooked['have_android'] if hooked else False
-        if not whole:
-            # The ESP was written before boot_a: its state or its menu says what boot_a was to hold.
+        _, hooked = self.inspect_boot(boot)
+        android = bool(hooked and hooked['have_android'])
+        if not hooked:
+            # Half written, or Android's own full package replaced it: the ESP's state or its menu says what boot_a is to hold.
             esp = self.read_esp()
             state = esp.get('state') or {}
             android = 'android' in (LAYOUT_SYSTEMS.get(state.get('layout')) or esp.get('systems', ()))
@@ -383,61 +401,66 @@ class TabletInstaller(main.Installer):
 
     # Files on the ESP.
 
-    def put(self, root, rel, source):
-        """Copy SOURCE to REL on the mounted ESP beside the target, then rename it over the target, and read it back."""
+    def _stage_put(self, root, rel, write_to, digest):
+        """Write to REL on the mounted ESP beside the target, rename it over the target, and verify its SHA-256."""
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         staged = target.with_name(target.name + '.NEW')
-        with Path(source).open('rb') as src, staged.open('wb') as dst:
-            shutil.copyfileobj(src, dst, 4 << 20)
+        with staged.open('wb') as dst:
+            write_to(dst)
             dst.flush()
             os.fsync(dst.fileno())
         staged.replace(target)
-        need(main.digest(target) == main.digest(source), f'{rel} reads back differently')
+        need(main.digest(target) == digest, f'{rel} reads back differently')
+
+    def put(self, root, rel, source):
+        """Copy SOURCE to REL on the mounted ESP beside the target, then rename it over the target, and read it back."""
+        def copy_to(dst):
+            with Path(source).open('rb') as src:
+                shutil.copyfileobj(src, dst, 4 << 20)
+        self._stage_put(root, rel, copy_to, main.digest(source))
 
     def put_bytes(self, root, rel, data):
-        source = self.work / 'staged'
-        source.write_bytes(data)
-        self.put(root, rel, source)
-        source.unlink()
+        self._stage_put(root, rel, lambda dst: dst.write(data), hashlib.sha256(data).hexdigest())
 
     def save_state(self):
         if self.state.get('esp'):
             with self.esp(write=True) as root:
                 self.put_bytes(root, STATE, json.dumps(self.state, indent=2).encode() + b'\n')
 
-    def saved_work(self, root):
-        """Put what this installation keeps in RAM-only work beside its state, or back into work when resuming."""
-        for rel in SAVED_FILES:
-            here, there = self.work / rel, root / SAVED / rel
-            if here.is_file() and not there.is_file():
-                self.put(root, f'{SAVED}/{rel}', here)
-            elif there.is_file() and not here.is_file():
-                here.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(there, here)
-
     def esp_backup(self, root):
-        """Keep the first backup an installation made on this tablet: the one restore-android goes back to. A fresh ESP gets
-        back the one it held."""
-        if (root / BACKUP / 'backup.json').is_file():
-            return
-        first = self.work / 'esp-backup'
-        source = first if first.is_dir() else self.work / 'backup'
-        for path in sorted(p for p in source.rglob('*') if p.is_file()):
-            rel = path.relative_to(source).as_posix()
-            if rel.startswith('current/') and (source / 'android' / path.name).is_file() and \
-                    main.digest(path) == main.digest(source / 'android' / path.name):
-                continue
-            self.put(root, f'{BACKUP}/{rel}', path)
+        """Keep the first backup an installation made on this tablet, the one restore-android goes back to, until Android itself
+        is installed again. backup.json is its last file: a directory without it is no backup."""
+        source, kept = self.backup_source, root / BACKUP
+        if source and not ((kept / RECORD).is_file() and (kept / RECORD).read_bytes() == (source / RECORD).read_bytes()):
+            (kept / RECORD).unlink(missing_ok=True)
+            self.channel.run('sync')
+            shutil.rmtree(kept, ignore_errors=True)
+            for path in sorted(p for p in source.rglob('*') if p.is_file() and p.name != RECORD):
+                if path.parent.name != 'current' or not (source / 'android' / path.name).is_file() or \
+                        main.digest(path) != main.digest(source / 'android' / path.name):
+                    self.put(root, f'{BACKUP}/{path.relative_to(source).as_posix()}', path)
+            self.channel.run('sync')
+            self.put(root, f'{BACKUP}/{RECORD}', source / RECORD)
+        self.keep_bootloader(root)
+
+    def keep_bootloader(self, root):
+        """Add the bootloader's partitions to a backup made without them."""
+        kept, info = root / BACKUP, self.boot_info()
+        names = [n for n in main.BOOTLOADER if n in info and not (kept / 'bootloader' / (n + '.img')).is_file()]
+        if names and (kept / RECORD).is_file():
+            self.save(names, info, self.work / 'bootloader')
+            for name in names:
+                self.put(root, f'{BACKUP}/bootloader/{name}.img', self.work / 'bootloader' / (name + '.img'))
 
     def load_backup(self):
         """The ESP's backup, copied into work/esp-backup: (directory, record)."""
         target = self.work / 'esp-backup'
         shutil.rmtree(target, ignore_errors=True)
         with self.esp() as root:
-            need((root / BACKUP / 'backup.json').is_file(), 'The ESP holds no backup of the original Android')
+            need((root / BACKUP / RECORD).is_file(), 'The ESP holds no backup of the original Android')
             shutil.copytree(root / BACKUP, target)
-        record = json.loads((target / 'backup.json').read_text())
+        record = json.loads((target / RECORD).read_text())
         for name in main.TRIPLET:
             # A stock tablet's current triplet is its original one, kept once.
             current = target / 'current' / (name + '.img')
@@ -545,27 +568,21 @@ class TabletInstaller(main.Installer):
             LAYOUT_SYSTEMS[self.args.layout], board_config=self.board_toml), self.state.get('debug_channel', False))
         self.put_bytes(root, main.MENU, main.menu_config.set_installer(text, self.environment).encode())
 
-    # The backup, as the host makes it, from the ESP when an earlier installation left one there.
-
-    def no_android_backup(self, current, android):
+    def no_android_backup(self, refusal):
+        if refusal:
+            raise refusal
         print('WARNING No original Android boot is on this tablet; restore-android stays unavailable', flush=True)
-        return None
 
     def prepare_backup(self, esp):
-        """The host's backup, from the ESP's when an earlier installation left one, or from boot_a while it is not
-        hooked: nothing writes boot_a before the end, so an unhooked one is still the one the tablet came with."""
+        """The host's backup. The ESP's from an earlier installation stays the one to keep, unless Android was installed again."""
+        kept = None
         if esp.get('android'):
-            target, _ = self.load_backup()
-            self.args.android_backup = target / 'android'
-        elif self.existing != 'stock':
-            raw = self.work / 'unhooked/boot_a.img'
-            raw.parent.mkdir(exist_ok=True)
-            for name in main.TRIPLET:
-                self.channel.download('/dev/disk/by-partlabel/' + name, raw.with_name(name + '.img'))
-            if self.inspect_boot(raw) == (True, None):
-                self.check_original_boot(raw.read_bytes())
-                self.args.android_backup = raw.parent
-        return self.backup(self.boot_info())
+            self.earlier_backup, kept = self.load_backup()
+        made = self.backup(self.boot_info())
+        record = json.loads((made / RECORD).read_text())
+        renewed = record['android_source'] == 'current-stock-layout' and kept and record['android'] != kept['android']
+        self.backup_source = self.earlier_backup if kept and not renewed else made
+        return record
 
     # The transactions.
 
@@ -630,6 +647,7 @@ class TabletInstaller(main.Installer):
                 self.state.update(region=self.region, account=bool(self.account))
                 self.save_state()
         else:
+            self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep)
             new = self.table if keep else plan(self.table, self.args.layout, 0, android_gib=self.args.android_gib,
                                                linux_gib=self.args.linux_gib)
             new.parts = [replace(p, guid=str(uuid.uuid4()).upper()) if not p.guid else p for p in new.parts]
@@ -638,8 +656,7 @@ class TabletInstaller(main.Installer):
                 self.keep_installed_files(self.work / 'kept')
             self.sensor_pack()
             self.identity_file()
-            backup_dir = self.prepare_backup(esp)
-            record = json.loads((backup_dir / 'backup.json').read_text())
+            record = self.prepare_backup(esp)
             if 'android' in LAYOUT_SYSTEMS[self.args.layout] and record['android_source']:
                 self.check_aux_boot(record['current'], record)
             self.state = dict(mode=self.mode, serial=self.args.serial, layout=self.args.layout, region=self.region,
@@ -681,7 +698,14 @@ class TabletInstaller(main.Installer):
             for directory in ('EFI/DARWIN', 'EFI/UniXNU', DIR):
                 (root / directory).mkdir(parents=True, exist_ok=True)
             self.esp_backup(root)
-            self.saved_work(root)
+            if not self.resumed:
+                # A reinstall reuses the ESP. Its last run's work must not become this run's resume data, but for the sensor pack:
+                # that is the tablet's, and this run may not have been able to build one.
+                for rel in SAVED_FILES:
+                    if (self.work / rel).is_file():
+                        self.put(root, f'{SAVED}/{rel}', self.work / rel)
+                    elif rel != PACK:
+                        (root / SAVED / rel).unlink(missing_ok=True)
             self.state['esp'] = True
             self.put_bytes(root, STATE, json.dumps(self.state, indent=2).encode() + b'\n')
 
@@ -697,8 +721,8 @@ class TabletInstaller(main.Installer):
             self.channel.run('blockdev --setrw ' + CFG['disk'])
             self.assembled = self.assembly()['assemble'](
                 device=CFG['disk'] + str(table.part(MACOS_NAME).number), layout=self.args.layout, recipe=recipe_path,
-                downloads=self.downloads(), progress=self.transferred, model=self.model['name'],
-                prebuilt_source=assets())
+                downloads=self.downloads(), progress=self.transferred, out=self.work / 'out',
+                model=self.model['name'], product=self.product or self.model['product'], prebuilt_source=assets())
         finally:
             recipe_path.unlink(missing_ok=True)
         print('Assembly: ' + json.dumps(self.assembled.get('stats')), flush=True)
@@ -707,7 +731,10 @@ class TabletInstaller(main.Installer):
     def write_esp_files(self, table, keep):
         tree = Path(self.assembled['esp'])
         with self.esp(write=True, table=table) as root:
-            self.saved_work(root)
+            for rel in SAVED_FILES:
+                if (root / SAVED / rel).is_file():
+                    (self.work / rel).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(root / SAVED / rel, self.work / rel)
             if keep:
                 # The ESP the installed macOS used, but for the installer's own directory.
                 for entry in sorted(root.iterdir()):
@@ -746,8 +773,6 @@ class TabletInstaller(main.Installer):
             print('this release does not change boot_a; not written', flush=True)
             return
         backup = self.work / 'backup/android/boot_a.img'
-        if not backup.is_file() and (self.work / 'esp-backup/android/boot_a.img').is_file():
-            backup = self.work / 'esp-backup/android/boot_a.img'
         if not backup.is_file() and self.has_esp():
             with self.esp() as root:
                 if (root / BACKUP / 'android/boot_a.img').is_file():
@@ -835,31 +860,43 @@ class TabletInstaller(main.Installer):
             self.events.step('boot')
         if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
             self.write_boot(False)
+        with self.esp(write=True) as root:
+            self.keep_bootloader(root)
         super().update()
+        shutil.rmtree(self.path(UPDATE_DOWNLOADS), ignore_errors=True)
 
     def downloads(self):
         path = self.work / 'downloads'
         path.mkdir(exist_ok=True)
         return path
 
+    def product_from(self, esp):
+        """The tablet's name; what the installation recorded where this boot does not tell."""
+        record = json.loads((esp / 'EFI/DARWIN/VERSION').read_text())
+        return self.product or record.get('product') or self.model['product']
+
     def boot_components(self):
         """This version's files for the installed macOS."""
+        cache = self.path(UPDATE_DOWNLOADS)
+        cache.mkdir(parents=True, exist_ok=True)
         with self.esp() as root:
             return self.assembly()['update'](
-                esp=root, layout=self.args.layout, downloads=self.downloads(), progress=self.transferred,
-                model=self.model['name'], prebuilt_source=assets())['files']
+                esp=root, layout=self.args.layout, downloads=cache, progress=self.transferred,
+                out=self.work / 'out', model=self.model['name'], product=self.product_from(root), prebuilt_source=assets())['files']
 
     def assemble_beside(self, place):
         """This version's macOS assembled in PLACE, for the region the installation has, and the files that go with it."""
         region = self.work / 'recipe.toml'
         with self.esp() as root:
+            product = self.product_from(root)
             installed = root / main.SCAN / 'recipe.toml'
             if installed.is_file():
                 shutil.copyfile(installed, region)
         assembly = self.assembly()
         result = assembly['assemble_beside'](
             device=self.macos_device(), place=place, layout=self.args.layout, recipe=region if region.is_file() else None,
-            downloads=self.downloads(), progress=self.transferred, model=self.model['name'], prebuilt_source=assets())
+            downloads=self.downloads(), progress=self.transferred, out=self.work / 'out',
+            model=self.model['name'], product=product, prebuilt_source=assets())
         print('Assembly: ' + json.dumps(result['stats']), flush=True)
         self.beside = result['layout'], place['disk']
         return dict(result['files'], **{role: result['esp'] / rel for role, rel, _ in main.ESP_FILES
@@ -913,26 +950,23 @@ class TabletInstaller(main.Installer):
             raise
 
     def restore_android(self):
-        """The original Android triplet first, while the ESP holding the backup is still there; then the original GPT
-        and the erase of userdata and metadata, as the host does."""
         self.events.step('check')
         self.check_power()
         backup, record = self.load_backup()
-        original = self.original_table(backup, record)
+        original, images = self.original_table(backup, record), self.original_boot(backup, record)
         self.events.step('boot')
-        for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
-            self.fb.flash(name, backup / 'android' / (name + '.img'))
+        if images:
+            self.restore_boot(images)
         self.events.step('partition')
-        self.write_table(self.table, original, commands(self.table, original))
-        for name in ('userdata', 'metadata'):
-            self.fb.run('erase', name)
-        print('Original Android boot and GPT restored. Complete Android setup again.', flush=True)
-        self.fb.run('reboot')
+        self.restore_table(original)
 
     def run(self):
-        self.connect()
         try:
-            getattr(self, self.mode.replace('-', '_').replace('reinstall_macos', 'install'))()
+            self.connect()
+            try:
+                getattr(self, self.mode.replace('-', '_').replace('reinstall_macos', 'install'))()
+            finally:
+                # The installer's init keeps the disk read-only but while a transaction writes.
+                self.channel.run('blockdev --setro ' + CFG['disk'])
         finally:
-            # The installer's init keeps the disk read-only but while a transaction writes.
-            self.channel.run('blockdev --setro ' + CFG['disk'])
+            self.cleanup()

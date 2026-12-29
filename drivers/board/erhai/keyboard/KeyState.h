@@ -60,13 +60,13 @@ struct KeyState {
         }
     }
     void release() { *this = {}; }
-    bool applyKeyboard(const uint8_t *d, bool hallClosed) {
-        if (hallClosed) return false;
+    bool applyKeyboard(const uint8_t *d, bool ignored) {
+        if (ignored) return false;
         keyboard(d);
         return true;
     }
-    bool applyConsumer(const uint8_t *d, bool hallClosed) {
-        if (hallClosed) return false;
+    bool applyConsumer(const uint8_t *d, bool ignored) {
+        if (ignored) return false;
         consumer(d);
         return true;
     }
@@ -80,6 +80,21 @@ struct KeyState {
         for(unsigned i=0;i<2;++i){usage[1+2*i]=uint8_t(mediaAsConsumer[i]);usage[2+2*i]=mediaAsConsumer[i]>>8;}
     }
 };
+
+// Each HID child has its own last accepted reports. A release can fail for
+// one report while the other has already reached the device.
+struct KeyDelivery {
+    uint8_t keys[9], media[5];
+
+    template<class Send>
+    void publish(const uint8_t (&k)[9], const uint8_t (&m)[5], Send send) {
+        if (__builtin_memcmp(k, keys, sizeof(k)) && send(k, sizeof(k)))
+            __builtin_memcpy(keys, k, sizeof(k));
+        if (__builtin_memcmp(m, media, sizeof(m)) && send(m, sizeof(m)))
+            __builtin_memcpy(media, m, sizeof(m));
+    }
+};
+
 // Parse a hex byte sequence "<cmd> <payload...>" for dev-only cover report injection:
 // cmd 1 (8-byte boot keyboard report), cmd 2 (4-byte consumer report) or cmd 3 (the detached cover's touch report, 30 bytes with its ID).
 inline bool parseInjectReport(const char *s, size_t n, uint8_t (&raw)[30]) {

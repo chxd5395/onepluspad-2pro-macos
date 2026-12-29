@@ -22,6 +22,8 @@ struct Model {
   unsigned unitAttentions = 1;      // TEST UNIT READYs answered CHECK CONDITION
   bool linked = false, queued = false;
   unsigned failedCalls = 0;
+  bool writeBooster = true;         // the device has it
+  std::map<uint8_t, bool> flag;     // its flags
 
   uint32_t read32 (unsigned o) { return reg[o]; }
   void write32 (unsigned o, uint32_t v)
@@ -64,6 +66,11 @@ struct Model {
     if (op == 0x06 && idn == 1) { log.push_back ("devinit"); return true; }
     if (op == 0x05 && idn == 1) { *v = deviceInitPolls ? (--deviceInitPolls, 1U) : 0U; return true; }
     if (op == 0x03 && idn == 2) { *v = 0x11; return true; }
+    if (writeBooster && idn >= 0x0e && idn <= 0x10) {
+      if (op == 0x06) { assert (!flag[idn] && (idn == 0x0e || flag[0x0e])); flag[idn] = true; }
+      *v = flag[idn];
+      return true;
+    }
     return false;
   }
   int scsi (uint8_t lun, const uint8_t *cdb, unsigned, uint32_t *status)
@@ -101,6 +108,17 @@ void testOrderAndRestore ()
   assert (stopped && m.attr[kAttrAdapt] == 1 && m.attr[kAttrTxGear] == 5 && m.peerAttr[0x15a8] == 7);
   const std::vector<std::string> want = { "hce0", "hce1", "pre", "startup", "pwrmode", "queue", "nop", "devinit", "tur", "tur" };
   assert (m.log == want);
+  assert (m.flag[0x0e] && m.flag[0x0f] && m.flag[0x10]);
+}
+
+void testWriteBooster ()
+{
+  Model m = booted ();
+  m.flag[0x0e] = true;                       // the boot firmware's: not set again
+  assert (enableWriteBooster (m) == 3 && m.flag[0x0f] && m.flag[0x10]);
+  Model without = booted ();
+  without.writeBooster = false;
+  assert (enableWriteBooster (without) == 0);
 }
 
 void testFailures ()
@@ -169,6 +187,7 @@ void testLinkRestore ()
 int main ()
 {
   testOrderAndRestore ();
+  testWriteBooster ();
   testFailures ();
   testAttempts ();
   testLinkRestore ();

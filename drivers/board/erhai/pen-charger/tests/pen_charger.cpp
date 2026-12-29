@@ -431,7 +431,70 @@ void bringUpToRunning(MockRig &rig, Session &s, PenHboostState &hb, uint64_t &no
     assert(rig.order() == "C1 A1 O0 L0 E0 E1 ");
     assert(d == 0u);
     d = s.step(now, hb, false);
-    assert(d == Session::kIdle);
+    assert(d == kScanDipDelayMs);
+
+    // Scan goes low once for 50 ms, then stays up.
+    now += kScanDipDelayMs;
+    assert(s.step(now, hb, false) == kHwResetPulseMs && !rig.scan);
+    now += kHwResetPulseMs;
+    assert(s.step(now, hb, false) == Session::kIdle && rig.scan);
+    assert(rig.order() == "C1 A1 O0 L0 E0 E1 C0 C1 ");
+}
+
+void testScanFollowsTheDisplay()
+{
+    MockRig rig;
+    Session s(rig.hw(), kBoardConfig);
+    PenHboostState hb = {};
+    uint64_t now = 1000;
+    s.setDisplay(true);
+    assert(rig.events.empty());
+    bringUpToRunning(rig, s, hb, now);
+    rig.events.clear();
+
+    s.setDisplay(true);
+    assert(rig.events.empty());
+    s.setDisplay(false);
+    assert(s.step(now, hb, false) == Session::kIdle);
+    s.setDisplay(true);
+    assert(rig.order() == "C0 C1 " && s.status().scan);
+
+    // Started in the dark: the line rises with the display, and nothing moves it before.
+    s.beginSuspend(now, hb);
+    now += 5;
+    hb.doneSeq = rig.nextSeq;
+    hb.status = PenHboostStatus::Ok;
+    s.step(now, hb, false);
+    assert(s.status().phase == Phase::Suspended);
+    s.setDisplay(false);
+    s.resume();
+    s.step(now, hb, false);
+    hb.doneSeq = rig.nextSeq;
+    for (uint32_t wait : {0u, kWakeLeadMs, kWakeWaitMs, kHwResetPulseMs, kHwResetPulseMs, 0u, kScanDipDelayMs, kHwResetPulseMs})
+        s.step(now += wait, hb, false);
+    assert(s.status().phase == Phase::Running && !rig.scan);
+    s.setDisplay(true);
+    assert(rig.scan);
+}
+
+void testNoScanDipUnderAnAttachedPen()
+{
+    MockRig rig;
+    Session s(rig.hw(), kBoardConfig);
+    PenHboostState hb = {};
+    uint64_t now = 1000;
+    hb.ready = true;
+    s.step(now, hb, false);
+    hb.doneSeq = rig.nextSeq;
+    hb.status = PenHboostStatus::Ok;
+    for (uint32_t wait : {0u, kWakeLeadMs, kWakeWaitMs, kHwResetPulseMs, kHwResetPulseMs}) s.step(now += wait, hb, false);
+    assert(s.status().phase == Phase::Running);
+    rig.set16(kRegIrqStatus, kIrqRxAttach);
+    s.step(now, hb, true);
+    hb.doneSeq = rig.nextSeq;
+    rig.events.clear();
+    assert(s.step(now + kScanDipDelayMs, hb, false) == Session::kIdle);
+    assert(rig.scan && rig.events.empty());
 }
 
 void testColdBootRetriesAndOrder()
@@ -510,7 +573,7 @@ void testColdBootRetriesAndOrder()
     now += kHwResetPulseMs;
     assert(s.step(now, hb, false) == 0u);
     assert(s.status().phase == Phase::Running && s.status().ready && rig.irqArmed && !rig.offState);
-    assert(s.step(now, hb, false) == Session::kIdle);
+    assert(s.step(now, hb, false) == kScanDipDelayMs);
 }
 
 void testInitBackoffFailedAndPdRecovery()
@@ -1119,7 +1182,7 @@ void testAttachThenSuspendWithBridgeAndBackoffReuse()
     assert(s.step(now, bridge.snapshot(), false) == kHwResetPulseMs);
     now += kHwResetPulseMs;
     assert(s.step(now, bridge.snapshot(), false) == 0u);
-    assert(s.step(now, bridge.snapshot(), false) == Session::kIdle);
+    assert(s.step(now, bridge.snapshot(), false) == kScanDipDelayMs);
 
     // Pen attaches -> bridge sends code=160 (seq1).
     rig.set16(kRegIrqStatus, kIrqRxAttach);
@@ -1270,6 +1333,8 @@ void testSuspendDuringInFlightHboostInitDropsRail()
 
 int main()
 {
+    testScanFollowsTheDisplay();
+    testNoScanDipUnderAnAttachedPen();
     testBoardConfigAndTimedI2cWire();
     testAskCodecs();
     testColdBootRetriesAndOrder();

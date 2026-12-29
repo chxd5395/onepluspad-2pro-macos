@@ -48,6 +48,25 @@ test_tlmm_wakeup_present_gating(void)
 }
 
 static void
+test_keyboard_line(void)
+{
+	assert(sm8750_pdc_pin_to_intid(sm8750_tlmm_gpio_to_pdc_pin(SM8750_PDC_KBD_GPIO)) == SM8750_PDC_KBD_INTID);
+
+	/* qcom-pdc.c PDC_EDGE_FALLING 0b010; the pin's own trigger type survives the way in and out of a suspend. */
+	const uint32_t idle = sm8750_pdc_irq_cfg_disarm(SM8750_PDC_EDGE_FALLING, true);
+	const uint32_t armed = sm8750_pdc_irq_cfg_arm(idle, SM8750_PDC_EDGE_FALLING, true);
+	assert(armed == (2u | SM8750_PDC_IRQ_ENABLE));
+	assert(sm8750_pdc_irq_cfg_disarm(armed, true) == idle && (idle & SM8750_PDC_IRQ_ENABLE) == 0u);
+
+	/* What the keyboard driver leaves (latching falling edges, not enabled): arming only opens the way to the PDC, so the latch
+	 * keeps a key pressed before the freeze. */
+	const uint32_t parked = SM8750_TLMM_WAKEUP_PRESENT | SM8750_TLMM_INTR_RAW_STS | SM8750_TLMM_INTR_DET_FALLING |
+	    SM8750_TLMM_INTR_POL_HIGH | SM8750_TLMM_TARGET_KPSS;
+	assert(sm8750_tlmm_intr_cfg_arm(parked, false) == (parked | SM8750_TLMM_WAKEUP_ENABLE));
+	assert(sm8750_tlmm_intr_cfg_disarm(parked | SM8750_TLMM_WAKEUP_ENABLE) == parked);
+}
+
+static void
 test_rtc_wraparound_and_spmi_dispatch(void)
 {
 	const uint8_t b1[4] = { 0xffu, 0x00u, 0x00u, 0x00u };
@@ -79,6 +98,7 @@ main(void)
 {
 	test_pdc_ranges_and_spicfg();
 	test_tlmm_wakeup_present_gating();
+	test_keyboard_line();
 	test_rtc_wraparound_and_spmi_dispatch();
 	puts("test_pdc_wake: OK");
 	return 0;

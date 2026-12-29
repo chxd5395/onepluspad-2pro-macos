@@ -134,7 +134,8 @@ constexpr unsigned kDpRelRecords = 16;
 
 struct DpStats {
   // receive
-  uint32_t rxEntries = 0, rxFrames = 0, rxEapol = 0, rxBytes = 0, rxNotDone = 0, rxBadCookie = 0, rxErrors = 0, rxNullData = 0,
+  uint64_t rxBytes = 0;
+  uint32_t rxEntries = 0, rxFrames = 0, rxEapol = 0, rxNotDone = 0, rxBadCookie = 0, rxErrors = 0, rxNullData = 0,
            rxMulti = 0, rxNotEthernet = 0, rxTooLong = 0, rxLinkDesc = 0, rxRecycled = 0, rxRecycleFull = 0,
            rxCoalesced = 0, rxLinkDescReturned = 0;
   uint32_t excEntries = 0, relEntries = 0, relRecycled = 0, relOther = 0, relDelivered = 0;
@@ -150,7 +151,8 @@ struct DpStats {
   uint32_t groupRead = 0, groupMissed = 0, groupMissedKey = 0;   // the access point's group frames; the last missed one's key index
   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
   // transmit
-  uint32_t txFrames = 0, txDirectFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0,
+  uint64_t txBytes = 0;
+  uint32_t txFrames = 0, txDirectFrames = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0,
            txCompletions = 0, txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
   uint32_t lastTxReason = 0, lastTxSource = 0;
 };

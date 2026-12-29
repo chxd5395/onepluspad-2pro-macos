@@ -9,7 +9,7 @@
 //   sm8750-dpu-pcc-encode=0               matrices as macOS sends them (default: from linear light to the encoded values)
 //   sm8750-dpu-pcc-negative=1             negative coefficients as two's complement S3.15 (default: clamped to 0)
 //   sm8750-dpu-pcc-test=R,G,B             a diagonal in thousandths written as the PCC's values after the start (e.g. 1000,1000,500)
-//   native-gop-display-night-shift=1      the location-9 matrix and correction through the active DSPPs
+//   native-gop-display-night-shift=1      the location-9 matrix in the panel pipes' UCSC, the correction in the DSPPs' PCC
 //   sm8750-dpu-panel=1                    the panel's light sleep with display sleep (NativeGopDisplay calls Sm8750DpuPanel). On a
 //                                        command-mode panel (DpuCommandPanel.h) this driver is always ready for it
 //   sm8750-dpu-panel-engines=0            DCS only: the timing engines keep running
@@ -243,6 +243,8 @@ bool premap()
     if (!pageVa(pa)) return false;
   for (unsigned c = 0; c < kCtlCount; ++c)
     if (!pageVa(ctlReg(c, 0))) return false;
+  for (uint64_t block : ucsc::kBlocks)
+    if (!pageVa(block)) return false;
   return true;
 }
 
@@ -283,7 +285,7 @@ bool gAsleep, gEnginesStopped, gPanelBroken, gPanelUnsafe, gPccBroken;
 panel::Fetch gPanelFetch;
 #endif
 uint32_t gSleeps, gPccApplies, gPccFailures;
-unsigned gNightShiftEnabled;   // the DSPPs whose PCC the last change left on
+bool gNightShiftOn;   // the last change left the UCSC's matrix on
 pcc::Matrix gPccBase = pcc::identity(), gPccLast = pcc::identity();
 bool gPccLastValid;
 pcc::PanelPcc gNightShiftBase, gNightShiftLast;
@@ -482,32 +484,27 @@ void nightShiftUpdateLocked(bool replay, const char *why)
   const pcc::Apply &a = update.result;
   ++gPccApplies;
   if (a.ok) {
-    unsigned enMask = 0, first = 0;
-    for (unsigned d = 0; d < kDsppCount; ++d) {
-      if (!((a.dspps >> d) & 1u)) continue;
-      if (!((a.dspps >> first) & 1u)) first = d;
-      enMask |= (a.enable[d] & 1u) << d;
-    }
+    unsigned enMask = 0;
+    for (unsigned d = 0; d < kDsppCount; ++d) enMask |= (a.enable[d] & 1u) << d;
     if (changed) {
-      const auto &p = a.readback[first];
-      // Ascending offsets +0x10..+0x30, grouped by input R/G/B.
+      const uint32_t (&w)[kUcscWords] = update.pipes.readback;
+      const bool on = w[0] & ucsc::kOn;
       char line[96];
-      snprintf(line, sizeof line, "%05x %05x %05x | %05x %05x %05x | %05x %05x %05x",
-               p[0][0], p[1][0], p[2][0], p[0][1], p[1][1], p[2][1], p[0][2], p[1][2], p[2][2]);
-      gService->setProperty("sm8750-dpu-night-shift-pcc", line);
+      snprintf(line, sizeof line, "%08x %08x %08x %08x %08x %08x %08x", w[0], w[1], w[2], w[3], w[4], w[5], w[6]);
+      gService->setProperty("sm8750-dpu-night-shift-ucsc", line);
       // True Tone fades in hundreds of steps: only the switch between on and off is worth a line.
-      if (enMask != gNightShiftEnabled)
-        note("night shift: PCC read back apply %u, %s, dspps %x, en %x, %d us; DSPP%u %s", gPccApplies, why, a.dspps, enMask, a.latchUs,
-             first, line);
-      gNightShiftEnabled = enMask;
+      if (on != gNightShiftOn)
+        note("night shift: UCSC read back apply %u, %s, pipe flush %08x, PCC en %x, %d us; %s", gPccApplies, why, update.pipes.flush,
+             enMask, a.latchUs, line);
+      gNightShiftOn = on;
     } else if (replay) {
-      note("night shift: %s, %s; dspps %x read back (en %x), one CTL flush latched in %d us, apply %u",
-           why, state.neutral() ? "base" : "matrix and correction", a.dspps, enMask, a.latchUs, gPccApplies);
+      note("night shift: %s, %s; pipe flush %08x, dspps %x read back (en %x), one CTL flush latched in %d us, apply %u",
+           why, state.neutral() ? "base" : "matrix and correction", update.pipes.flush, a.dspps, enMask, a.latchUs, gPccApplies);
     }
   } else {
     ++gPccFailures;
     gPccBroken = !update.restored || gPccFailures >= 3;
-    note("night shift: %s failed: %s; previous PCC restore %s%s", why, a.why, update.restored ? "verified" : "failed",
+    note("night shift: %s failed: %s; previous colour restore %s%s", why, a.why, update.restored ? "verified" : "failed",
          gPccBroken ? "; disabled for this boot" : "");
   }
 }
@@ -1048,7 +1045,7 @@ void sleepProbeMeasure(const char *kind, uint32_t seq)
   const auto m = sleep_scanout::measureRateGate(rd, [](uint32_t ms) { IOSleep(ms); }, nowUs, sleepClockOpen, 200u);
   char body[160];
   sleep_scanout::formatRate(body, sizeof body, m);
-  note("display-scan (%s #%u): %s", kind, seq, body);
+  note("display-scan (%s #%u): %s, mode %u Hz", kind, seq, body, flipRefresh());
 }
 
 void sleepProbeLoop(void *, wait_result_t)
@@ -1346,6 +1343,7 @@ void coldSleep(unsigned seq)
     }
     return;
   }
+  gColdSnap->setUcsc(gNightShiftLast.ucsc);
   const cold::Report off = cold::powerOff(gColdIo, *gColdSnap);
   if (!off.ok) {
     const cold::Report undo = cold::powerOn(gColdIo, *gColdSnap, off.reached);

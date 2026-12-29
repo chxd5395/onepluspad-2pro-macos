@@ -43,6 +43,7 @@ void externalBandwidth(const Sm8750DpuTiming &timing);      // Sm8750Dpu.cpp; no
 // Serializes timing and PCC transactions with flips.
 IOLock *flipTransactionLock();
 void flipInvalidateCleanEpochs();   // caller holds flipTransactionLock()
+uint32_t flipRefresh();             // Hz, of the mode the panel was last set to
 uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the interrupt handler
 
 // The panel worker calls these as a pair after the flip ladder has finished.

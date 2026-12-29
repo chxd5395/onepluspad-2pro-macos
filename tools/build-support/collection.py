@@ -474,6 +474,8 @@ def main():
         descriptors = [json.loads(path.read_text()) for path in specs]
         readback(candidate, {s['bundle'] for s in descriptors if 'objects' in s},
                  {s['bundle'] for s in descriptors if 'objects' not in s})
+        subprocess.run([sys.executable, KC_DIR / 'kc-hooks.py', candidate, kernel.with_name('xnu') / 'security/mac_policy.h'],
+                       check=True)
         candidate.with_suffix('.natives.json').replace(target.with_suffix('.natives.json'))
         candidate.replace(target)
     print(target)

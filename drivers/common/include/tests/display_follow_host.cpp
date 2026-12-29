@@ -100,6 +100,40 @@ testAlreadyPublishedBeforePower()
 	assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
 }
 
+// The keyboard cover's hall sensor: a number of a service found by its name, 0 with the cover closed.
+void
+testNamedService()
+{
+	host_iokit::reset();
+	const char *const key = "erhai-keyboard-hall";
+	IOService *display = makeDisplay(true, nullptr, 0);
+	host_iokit::publishService(display);
+	Harness h;
+	sm8750display::Follow follow{"sm8750-keyboard", key};
+	assert(follow.start(&Harness::onPower, &h));
+	assert(!follow.found() && !follow.dark() && h.powerCalls == 0);
+
+	// Not read yet: not closed.
+	auto *keyboard = new IOService("sm8750-keyboard");
+	host_iokit::publishService(keyboard);
+	assert(follow.found() && follow.state() == sm8750display::kUnknown && !follow.dark() && h.powerCalls == 0);
+
+	keyboard->setProp(key, new OSNumber(0));
+	keyboard->messagePropertyChange(sm8750display::kPowerKey);
+	assert(!follow.dark());
+	keyboard->messagePropertyChange(key);
+	assert(follow.dark() && h.powerCalls == 1 && h.lastState == sm8750display::kOff);
+	keyboard->setProp(key, new OSNumber(1));
+	keyboard->messagePropertyChange(key);
+	assert(!follow.dark() && h.powerCalls == 2 && h.lastState == sm8750display::kOn);
+
+	follow.stop();
+	assert(keyboard->interestCount() == 0);
+	keyboard->release();
+	display->release();
+	assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
+}
+
 void
 testLatePublishAndPanelPreference()
 {
@@ -240,6 +274,7 @@ int
 main()
 {
 	testAlreadyPublishedBeforePower();
+	testNamedService();
 	testLatePublishAndPanelPreference();
 	testSupersededAdoptAndStopRace();
 	testTwoArgCompatibilityAndFailureCleanup();

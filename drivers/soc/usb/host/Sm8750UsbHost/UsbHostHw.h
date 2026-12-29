@@ -46,6 +46,8 @@ constexpr uint32_t kGuctl1 = 0xc11c, kGuctl1ResumeOpmodeHsHost = 1u << 10;
 // RAM clock gating entry times out (Synopsys STAR 4846132), so Linux turns the clock gating off on that version for a core that can
 // be a host (LNX dwc3 core.c, dwc3_core_setup_global_control).
 constexpr uint32_t kDwc31Version190a = 0x3139302a, kDwc31Version200a = 0x3230302a;
+// DWC3_LLUCTL(n) for port n = 0 (SM8750 has one USB3 port) and FORCE_GEN1 (linux-sm8750 @ e87020348141 drivers/usb/dwc3/core.h:183,679).
+constexpr uint32_t kLluCtl = 0xd024, kLluCtlForceGen1 = 1u << 10;
 constexpr uint32_t kIpDwc3 = 0x5533, kIpDwc31 = 0x3331, kIpDwc32 = 0x3332;   // GSNPSID[31:16]
 
 }  // namespace sm8750usbhost

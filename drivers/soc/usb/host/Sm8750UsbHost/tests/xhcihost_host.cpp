@@ -26,10 +26,12 @@ struct Model {
   // DWC3
   uint32_t gsnpsid = 0x33310000, gversion = 0x3230302a;   // DWC_usb31 2.00a: no GCTL soft reset by Linux's rule
   uint32_t gctl = kPrtcapDevice << kGctlPrtcapShift, gsts = 0, guctl1 = 0x00040000, gusb2 = kGusb2PhySusphy | kGusb2PhyEnblslpm | 0x1400,
-           gusb3 = kGusb3PipeSusphy | 0x0100000, gevntsiz = 0x1000, dctl = kDctlRunStop, dsts = 0;
+           gusb3 = kGusb3PipeSusphy | 0x0100000, lluctl = 0x00000005 /* arbitrary non-zero bits with FORCE_GEN1 clear */, gevntsiz = 0x1000, dctl = kDctlRunStop, dsts = 0;
   int csftrstReads = 0, haltReads = 0;
   bool deviceCanHalt = true;
+  bool allowLluCtl = true;
   bool pipeClock = true;   // false: DCTL.CSFTRST never clears (no PIPE clock)
+  uint32_t postResetLluExtra = 0;
   bool usb3Phy = false;    // it runs, and gives the PIPE clock when the UTMI clock is not in its place
   uint32_t qsGeneral = 0, qsHs = kQsUtmiOtgVbusValid | kQsSwSessvldSel | 0x10, qsSs = kQsLane0PwrPresent;
   // xHCI: running, as Apple's driver leaves it
@@ -68,9 +70,10 @@ struct Model {
     if (pa == kDwc3 + kGuctl1) return guctl1;
     if (pa == kDwc3 + kGusb2PhyCfg) return gusb2;
     if (pa == kDwc3 + kGusb3PipeCtl) return gusb3;
+    if (pa == kDwc3 + kLluCtl) { if (!allowLluCtl || !needsForceGen1(gsnpsid, true)) violation("LLUCTL read unexpectedly"); return lluctl; }
     if (pa == kDwc3 + kGevntSiz) return gevntsiz;
     if (pa == kDwc3 + kDctl) {
-      if ((dctl & kDctlCsftrst) && pipeClock && (usb3Phy || utmiAsPipeBits(qsGeneral)) && --csftrstReads <= 0) dctl &= ~kDctlCsftrst;
+      if ((dctl & kDctlCsftrst) && pipeClock && (usb3Phy || utmiAsPipeBits(qsGeneral)) && --csftrstReads <= 0) { dctl &= ~kDctlCsftrst; lluctl |= postResetLluExtra; }
       return dctl;
     }
     if (pa == kDwc3 + kDsts) {
@@ -124,6 +127,7 @@ struct Model {
     if (pa == kDwc3 + kGuctl1) { guctl1 = v; return; }
     if (pa == kDwc3 + kGusb2PhyCfg) { gusb2 = v; return; }
     if (pa == kDwc3 + kGusb3PipeCtl) { gusb3 = v; return; }
+    if (pa == kDwc3 + kLluCtl) { if (!allowLluCtl || !needsForceGen1(gsnpsid, true)) violation("LLUCTL written unexpectedly"); lluctl = v; return; }
     if (pa == kDwc3 + kGevntSiz) { gevntsiz = v; return; }
     if (pa == kDwc3 + kDctl) {
       if (v & kDctlUlstChngReqMask) violation("DCTL stored with a link state change request");
@@ -174,13 +178,22 @@ void testSwitch()
   // The firmware's device mode (RUN_STOP set, override on, SUSPHY set): to host.
   Model m;
   TestHal h{m};
-  const SwitchResult sw = hostSwitch(h, false);
+  const SwitchResult sw = hostSwitch(h, false, true);
   CHECK(sw.ok);
   CHECK(sw.wasRunning && sw.devHalted && sw.csftrst && !sw.gctlReset && sw.overrideCleared && sw.hostMode);
   CHECK(prtcap(m.gctl) == kPrtcapHost && (m.gsts & 3) == 1);
   CHECK((m.gctl & kGctlDsblClkGtng) && sw.clockGatingOff && (sw.now.gctl & kGctlDsblClkGtng));   // DWC_usb31 2.00a: STAR 4846132
   CHECK(!(m.gusb2 & (kGusb2PhySusphy | kGusb2PhyEnblslpm)) && (m.gusb2 & 0x1400) && !(m.gusb3 & kGusb3PipeSusphy));
   CHECK(m.guctl1 == (0x00040000 | kGuctl1ResumeOpmodeHsHost));
+  CHECK(sw.forceGen1 && m.lluctl == (0x00000005 | kLluCtlForceGen1) && (sw.now.lluctl & kLluCtlForceGen1));
+  {
+    int lluIdx = -1, hostIdx = -1;
+    for (int i = 0; i < (int)m.stores.size(); ++i) {
+      if (lluIdx < 0 && m.stores[i].first == kDwc3 + kLluCtl && (m.stores[i].second & kLluCtlForceGen1)) lluIdx = i;
+      if (hostIdx < 0 && m.stores[i].first == kDwc3 + kGctl && prtcap(m.stores[i].second) == kPrtcapHost) hostIdx = i;
+    }
+    CHECK(lluIdx >= 0 && hostIdx >= 0 && lluIdx < hostIdx);
+  }
   CHECK(!(m.qsHs & kOverrideHs) && (m.qsHs & 0x10) && !(m.qsSs & kOverrideSs));
   CHECK(utmiAsPipeBits(m.qsGeneral) && !(m.qsGeneral & kQsPipeUtmiClkDis));
   CHECK(m.gevntsiz & kGevntSizIntMask);
@@ -204,6 +217,7 @@ void testSwitch()
   CHECK(b.ok && b.overrideRestored && !b.gctlReset);
   CHECK(prtcap(m.gctl) == kPrtcapDevice && m.gusb2 == sw.found.gusb2 && m.gusb3 == sw.found.gusb3);
   CHECK(m.guctl1 == sw.found.guctl1 && m.guctl1 == 0x00040000);
+  CHECK(m.lluctl == 0x00000005 && b.now.lluctl == 0x00000005);
   CHECK(!(m.gctl & kGctlDsblClkGtng) && !(b.now.gctl & kGctlDsblClkGtng));   // as found
   {   // the clock gating comes back only after PRTCAPDIR reads device
     int device = -1, gating = -1;
@@ -237,6 +251,43 @@ void testSwitch()
   CHECK(backToDevice(ho, so).gctlReset);
   CHECK(needsGctlSoftReset(0x5533290a, 0) && needsGctlSoftReset(0x33310000, 0x3138302a) && !needsGctlSoftReset(0x33310000, 0x3139302a) &&
         !needsGctlSoftReset(0x33320000, 0));
+  CHECK(!needsForceGen1(0x33310000) && !needsForceGen1(0x33310000, false) && needsForceGen1(0x33310000, true) &&
+        !needsForceGen1(0x5533290a, true) && !needsForceGen1(0x33320000, true));
+  for (uint32_t ip : {0x5533290au, 0x33320000u}) {
+    Model other;
+    other.gsnpsid = ip;
+    TestHal ho2{other};
+    const SwitchResult so2 = hostSwitch(ho2, false, true);
+    CHECK(so2.ok && !so2.forceGen1 && other.lluctl == 0x00000005 && backToDevice(ho2, so2).ok && clean(other));
+  }
+  {
+    Model off;
+    off.allowLluCtl = false;
+    TestHal hoff{off};
+    const SwitchResult soff = hostSwitch(hoff, false, false);
+    CHECK(soff.ok && !soff.forceGen1 && off.lluctl == 0x00000005 && backToDevice(hoff, soff).ok && clean(off));
+  }
+  {
+    // Bit 10 already set: do not rewrite during switch, do not clear on return to device.
+    Model pre;
+    pre.lluctl = 0x00000005 | kLluCtlForceGen1;
+    TestHal hpre{pre};
+    const SwitchResult spre = hostSwitch(hpre, false, true);
+    CHECK(spre.ok && !spre.forceGen1);
+    for (auto &st : pre.stores) CHECK(st.first != kDwc3 + kLluCtl);
+    const BackResult bpre = backToDevice(hpre, spre);
+    CHECK(bpre.ok && (pre.lluctl & kLluCtlForceGen1));
+  }
+  {
+    // Post-reset LLUCTL bits modified by CSFTRST must survive backToDevice() (only FORCE_GEN1 cleared).
+    Model rst;
+    rst.postResetLluExtra = 0x00000020u;
+    TestHal hrst{rst};
+    const SwitchResult srst = hostSwitch(hrst, false, true);
+    CHECK(srst.ok && srst.forceGen1 && (rst.lluctl & 0x20u) && (rst.lluctl & kLluCtlForceGen1));
+    const BackResult brst = backToDevice(hrst, srst);
+    CHECK(brst.ok && rst.lluctl == (0x00000005u | 0x20u) && brst.now.lluctl == rst.lluctl);
+  }
   // UTMI-as-PIPE already selected: no glue store for it.
   Model u;
   u.qsGeneral = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw;

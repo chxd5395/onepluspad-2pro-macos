@@ -33,9 +33,12 @@ def check_release(records):
                          f'pins/kernel-build.lock.toml says {pinned["root_code_sha256"]}: with a new macOS, change them together')
 
 
-def version_record(version, records, disk_bytes, project_image=None):
-    """EFI/DARWIN/VERSION of a system disk of DISK_BYTES whose inventory is RECORDS, and of the project image beside it."""
+def version_record(version, records, disk_bytes, project_image=None, product=None):
+    """EFI/DARWIN/VERSION of a system disk of DISK_BYTES whose inventory is RECORDS, of the project image beside it, and the
+    tablet's name."""
     record = dict(version=version, macos=release()['macos'], disk_bytes=disk_bytes, root_code_sha256=system_code(records))
     if project_image is not None:
         record['project_sha256'] = hashlib.sha256(project_image).hexdigest()
+    if product is not None:
+        record['product'] = product
     return record

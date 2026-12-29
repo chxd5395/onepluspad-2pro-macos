@@ -932,6 +932,12 @@ static void testCheckSurface()
   q = req(nullptr);
   q.size = 8;
   CHECK(checkSurface(q).result == kSm8750DpuFlipVersionMismatch);
+  // Offered again: only what passes by itself; a frame of the wrong size stays one.
+  for (uint32_t result = 0; result < kSm8750DpuFlipResults; ++result) {
+    const bool passes = result == kSm8750DpuFlipSlots || result == kSm8750DpuFlipLatch;
+    CHECK(sm8750DpuFlipPasses(kSm8750DpuExternal, result) == passes);
+    CHECK(sm8750DpuFlipPasses(kSm8750DpuPanel, result) == (passes || result == kSm8750DpuFlipPaused));
+  }
   CHECK(std::strcmp(sm8750DpuFlipResultName(kSm8750DpuFlipPaused), "paused") == 0 && std::strcmp(sm8750DpuFlipResultName(99), "?") == 0);
 }
 
@@ -962,7 +968,7 @@ static void testCompressed()
     const uint64_t b = kMdp + kPipes[i].base;
     const auto is = [&](uint32_t off, uint32_t v) { return r.dpu.rd(b + off) == v; };
     CHECK(is(kSrc0Addr, slot + 0x26000) && is(kSrc2Addr, slot) && is(kYStride0, 13568) && is(kYStride1, 256));
-    CHECK(is(kSrcFormat, 0x800236ffu) && is(kUnpack, 0x03010002) && (r.dpu.rd(b + kOpMode) & 7) == 1 && is(kUbwcStatic, 0xc0000000u));
+    CHECK(is(kSrcFormat, 0x800276ffu) && is(kUnpack, 0x03010002) && (r.dpu.rd(b + kOpMode) & 7) == 1 && is(kUbwcStatic, 0xc0000000u));
     CHECK(is(kFetchConfig, 0x000c0087) && is(kCdpCntl, 0xf) && is(kCreqLut0, 0x44556677) && is(kCreqLut1, 0x00112233));
     CHECK(is(kSrcXy, i * (kPanelWidth / 4)));
   }
@@ -1220,6 +1226,17 @@ static void testVblankOffDelay()
     if (r.dpu.writes[i].first == avr1) ended = i;
   }
   CHECK(flushed && flushed < ended);
+
+  // Input ends the still picture before any flip, at the next frame's start and not before.
+  r.hw.advance(6 * 8333);
+  CHECK(!r.f.vblank.enabled && r.dpu.regs[avr1] == 1);
+  CHECK(r.f.expect() && r.f.vblank.enabled);     // the caller turns the interrupt on
+  CHECK(r.dpu.regs[avr1] == 1 && r.f.leaving);   // the long frame is not cut short
+  CHECK(!r.f.frameStarted() && !r.dpu.regs[avr1] && !r.dpu.regs[avr2]);
+  CHECK(!r.f.expect());                          // on already, and the frames count anew
+  uint32_t frames = 1;
+  while (!r.f.frameStarted() && frames < 1000) ++frames;
+  CHECK(frames == kSm8750DpuVsyncOffFrames && r.dpu.regs[avr1] == 1 && r.dpu.regs[avr2] == 1);
 }
 
 // No CPU can copy a compressed frame: it is shown without a cursor the pipe does not take. A plain one is refused and copied.

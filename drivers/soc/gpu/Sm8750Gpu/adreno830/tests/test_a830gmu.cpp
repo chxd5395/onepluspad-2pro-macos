@@ -291,7 +291,7 @@ int main()
         initial();
         A830Gmu gmu;
         A830GmuConfig config;A830GmuDefaultConfig(&config);
-        CHECK(config.chip_id==0x08000100 && config.ahb_fence_range==0x80C808A0 && config.idle_level==0 && config.hfi_irq==336 &&
+        CHECK(config.chip_id==0x08000100 && config.ahb_fence_range==0x80C808C0 && config.idle_level==0 && config.hfi_irq==336 &&
               config.gmu_irq==337 && config.log_bytes==0x4000);
         uint32_t result=7;
         CHECK(gmu.coldBoot(&result)==kIOReturnNotReady && result==0);
@@ -332,7 +332,7 @@ int main()
         CHECK(m.resets==1 && hook>b2);
         /* B6, exactly this sequence of writes (physical addresses from ARCHITECTURE 4.7.3), with no read among them. */
         const struct {uint64_t phys;uint32_t value;} b6[]={
-            {RPMH,0xF},{FALNEXT,1},{FAL,1},{INIT,0},{BOOT_CONFIG,2},{QTBL_ADDR,0x60008000},{QTBL_INFO,1},{FENCE_RANGE,0x80C808A0},
+            {RPMH,0xF},{FALNEXT,1},{FAL,1},{INIT,0},{BOOT_CONFIG,2},{QTBL_ADDR,0x60008000},{QTBL_INFO,1},{FENCE_RANGE,0x80C808C0},
             {CM3_CFG,0x4052},{0x3D0F00C,0x00071E20},{0x3D0F010,0x00071E20},{0x3D0F014,0x00071E20},{0x3D0F018,0x00071E20},
             {GBIF_CX_CONFIG,0x20023000},{MRC_QOS,0x33},{GBIF_HALT,1u<<3},{GENERAL9,0},{GENERAL10,0x08000100},{GENERAL8,0x60004003},
             {SYSBUS,1},{ICACHE,1},{DCACHE,1}};

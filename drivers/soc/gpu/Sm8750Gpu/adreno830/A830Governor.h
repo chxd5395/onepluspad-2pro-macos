@@ -8,7 +8,10 @@
  *   the display: a frame worked on from since to done needs the clock that makes it for the first refresh any clock makes. A load whose
  *     frames take 9 ms shows at 60 Hz with the GPU 60 % busy, so the first rule alone leaves it there.
  * A video's frames come at every other refresh and leave the GPU idle for longer than one: no clock shows more of them, so each may take a
- * whole refresh, whenever it began.
+ * whole refresh, whenever it began. An animation that misses every other refresh looks the same, so this takes more than SlowFrames of them
+ * that were asked to be in time. A frame of the interface in between counts against it, but does not end it.
+ * Work with no display behind it has nothing to be in time for, and what waits for it is the CPU: at BusyTarget the GPU would be three
+ * quarters of that wait, so it gets the clock that makes it less than half.
  * Adreno 830 efficiency shaping:
  *   - PeakGateKhz (900 MHz, NOM) gates single-window BusyFull spikes so brief bursts do not jump straight into the 967-1100 MHz
  *     TURBO voltage cliff; sustained load (>= PeakHoldWindows) or urgent display frame deadlines unlock full peak OPPs.
@@ -20,7 +23,7 @@ class A830Governor {
 public:
     enum : uint32_t {
         BusyTarget=750,                                /* permille: above it fewer seconds of a 120 Hz load reach 115 fps */
-        BusySlow=450,                                  /* of the slow frames': below half, where the same work fits in one refresh */
+        BusyAlone=450,                                 /* without a display */
         BusyFull=900,                                  /* the window says nothing about how much more there is */
         FrameMargin=1100,
         Windows=6,                                     /* outlasts the pause that counts as idle: what a load asked for is there when it resumes */
@@ -28,7 +31,7 @@ public:
         PeakHoldWindows=2,                             /* sustained heavy windows (32 ms) before work-driven ramp passes PeakGateKhz */
         PeakTailWindows=2,                             /* max tail windows (32 ms) held above PeakGateKhz after a heavy burst */
         LateFrames=8,                                  /* in a row, for all the clock did */
-        SlowFrames=8,                                  /* in a row, two refreshes apart or more */
+        SlowFrames=8,                                  /* two refreshes apart or more, less two for each that is not */
         Resume144Khz=734000,                           /* L9 (SVS_L1): 4M-cycle desktop frame inside a 144 Hz (6.94 ms) refresh */
         Resume120Khz=660000,                           /* L8 (SVS_L0, bus 6): 4M-cycle desktop frame inside a 120 Hz (8.33 ms) refresh */
         Resume90Khz=607000,                            /* L7 (SVS, bus 6): 90 Hz (11.11 ms) refresh */
@@ -36,6 +39,7 @@ public:
         ResumeKhz=Resume120Khz,                        /* default 120 Hz panel resume floor */
     };
     static constexpr uint64_t GiveUpNs=1000000000;
+    static constexpr uint64_t AloneNs=70000000;        /* no frame done for this long: longer than from one to the next at 15 a second */
 
     /* A window closed. */
     void window(uint64_t now,uint32_t khz,uint32_t busy_permille)
@@ -48,9 +52,8 @@ public:
             for(Ask &ask:asks_)ask.frame=0;
         }
         __atomic_store_n(&deaf_,now<deaf_until_,__ATOMIC_RELEASE);
-        const bool slow=busy_permille<500 && __atomic_load_n(&slow_,__ATOMIC_ACQUIRE)>=SlowFrames;
-        __atomic_store_n(&unhurried_,slow,__ATOMIC_RELEASE);
-        const uint32_t target=slow?BusySlow:BusyTarget;
+        __atomic_store_n(&unhurried_,busy_permille<500,__ATOMIC_RELEASE);
+        const uint32_t target=now>__atomic_load_n(&shown_,__ATOMIC_ACQUIRE)+AloneNs?BusyAlone:BusyTarget;
         uint32_t work=busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target);
         if(busy_permille>=BusyFull || work>PeakGateKhz) {
             if(high_streak_<PeakHoldWindows)++high_streak_;
@@ -63,16 +66,22 @@ public:
         next_=(next_+1u)%Windows;
         if(filled_<Windows)++filled_;
     }
-    /* A frame the display wanted by due, or else a period later. From one thread at a time, any. */
+    /* A frame of any display, or of a video that is encoded. From any thread. */
+    void shown(uint64_t done)
+    {
+        if(done>__atomic_load_n(&shown_,__ATOMIC_ACQUIRE))__atomic_store_n(&shown_,done,__ATOMIC_RELEASE);
+    }
+    /* A frame the display wanted by due, or else a period later; khz 0: worked on at two clocks. From one thread at a time, any. */
     void frame(uint32_t khz,uint32_t top_khz,uint64_t since,uint64_t done,uint64_t due,uint64_t period)
     {
         if(done<=since || !period)return;
-        __atomic_store_n(&period_ns_,period,__ATOMIC_RELEASE);
         const bool apart=since-last_>=period*3/2;
         last_=since;
-        const uint32_t slow=apart?__atomic_load_n(&slow_,__ATOMIC_ACQUIRE)+1:0;
-        __atomic_store_n(&slow_,slow<SlowFrames?slow:uint32_t(SlowFrames),__ATOMIC_RELEASE);
-        if(slow>=SlowFrames && __atomic_load_n(&unhurried_,__ATOMIC_ACQUIRE) && due<since+period)due=since+period;
+        if(!apart)slow_-=slow_<2?slow_:2;
+        else if(slow_<2*SlowFrames)++slow_;
+        if(!khz)return;
+        __atomic_store_n(&period_ns_,period,__ATOMIC_RELEASE);
+        if(apart && slow_>SlowFrames && due<since+period && __atomic_load_n(&unhurried_,__ATOMIC_ACQUIRE))due=since+period;
         const uint64_t cycles=khz*(done-since),soonest=since+cycles/top_khz+1;
         uint64_t by=__atomic_load_n(&deaf_,__ATOMIC_ACQUIRE)?due+period:due;
         if(by<soonest)by+=(soonest-by+period-1)/period*period;
@@ -152,9 +161,10 @@ private:
     uint32_t frame_=0;                                 /* the most a frame asked for since the last window */
     uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */
     uint64_t last_=0;                                  /* when the last frame began */
+    uint64_t shown_=0;                                 /* when the last frame of any display was done */
     uint64_t period_ns_=0;                             /* latest display refresh period reported by frame() */
-    uint32_t slow_=0;                                  /* frames in a row far apart, up to SlowFrames */
-    bool unhurried_=false;                             /* they are, and the GPU idles for more than a refresh between them */
+    uint32_t slow_=0;                                  /* SlowFrames */
+    bool unhurried_=false;                             /* the GPU was busy for less than half of the last window */
     bool deaf_=false;                                  /* it did not: they get a refresh more for now */
     uint64_t deaf_until_=0;
 };

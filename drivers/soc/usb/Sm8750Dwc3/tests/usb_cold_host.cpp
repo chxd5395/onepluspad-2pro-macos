@@ -959,26 +959,31 @@ static void testWatch()
 {
   Watch w;
   w.arm(15000, 1000);
-  CHECK(w.armed && w.step(15999, false) == WatchDo::nothing);
-  CHECK(w.step(16000, false) == WatchDo::coldStart && w.waitMs == 30000);
+  CHECK(w.armed && w.step(15999, false, true) == WatchDo::nothing);
+  CHECK(w.step(16000, false, true) == WatchDo::coldStart && w.waitMs == 30000);
   w.colds = 1;
   w.restarted(17000);
-  CHECK(w.step(46999, false) == WatchDo::nothing && w.step(47000, false) == WatchDo::coldStart && w.waitMs == 60000);
+  CHECK(w.step(46999, false, true) == WatchDo::nothing && w.step(47000, false, true) == WatchDo::coldStart && w.waitMs == 60000);
   w.colds = 2;
-  CHECK(w.step(107000, false) == WatchDo::coldStart);
+  CHECK(w.step(107000, false, true) == WatchDo::coldStart);
   w.colds = 3;
-  CHECK(w.step(10000000, false) == WatchDo::giveUp && !w.armed && w.step(20000000, false) == WatchDo::nothing);
+  CHECK(w.step(10000000, false, true) == WatchDo::giveUp && !w.armed && w.step(20000000, false, true) == WatchDo::nothing);
   Watch h;   // a host seen ends it for good, even if later the link goes quiet
   h.arm(15000, 0);
-  CHECK(h.step(100, true) == WatchDo::nothing && !h.armed && h.hostSeen);
+  CHECK(h.step(100, true, true) == WatchDo::nothing && !h.armed && h.hostSeen);
   h.arm(15000, 200);
-  CHECK(!h.armed && h.step(1000000, false) == WatchDo::nothing);
+  CHECK(!h.armed && h.step(1000000, false, true) == WatchDo::nothing);
   Watch off;   // sm8750-usb-cold-wait=0
   off.arm(0, 0);
-  CHECK(!off.armed && off.step(1000000, false) == WatchDo::nothing);
+  CHECK(!off.armed && off.step(1000000, false, true) == WatchDo::nothing);
   Watch cap;
-  cap.arm(200000, 0);
-  CHECK(cap.step(200000, false) == WatchDo::coldStart && cap.waitMs == kWatchMaxMs);
+  cap.arm(200000, 1000);
+  CHECK(cap.step(201000, false, true) == WatchDo::coldStart && cap.waitMs == kWatchMaxMs);
+  Watch empty;   // an empty port or a peripheral: nobody to wait for, no timer; the wait starts with the computer
+  empty.arm(15000, 1000);
+  CHECK(empty.step(10000000, false, false) == WatchDo::nothing && empty.armed && !empty.dueMs() && empty.waitMs == 15000);
+  CHECK(empty.step(10000100, false, true) == WatchDo::nothing && empty.dueMs() == 10015100);
+  CHECK(empty.step(10015100, false, true) == WatchDo::coldStart);
 }
 
 static void testWhyText()

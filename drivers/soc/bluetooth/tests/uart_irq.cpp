@@ -90,6 +90,109 @@ static void testGeniSIrqNarrowAndFlush()
   assert(!hasSaved && se.seIrqEn == 0u && se.sIrqEn == kPolledSIrqEn);
 }
 
+static void testTxIrqs()
+{
+  using namespace geni;
+  uint32_t mEn = kMCommonIrqs | kMCmdDone, sEn = kSCommonIrqs | kSRxFifoLast | kSRxFifoWatermark;
+  const uint32_t originalM = mEn, originalS = sEn;
+  const uint32_t originalWm = 7;
+  uint32_t watermark = originalWm, outputs = 0, mStatus = kMCmdDone | kMTxFifoWatermark, sStatus = kSRxFifoLast;
+  uint32_t rxStatus = 0, txStatus = 16;
+  auto rd = [&](uint32_t r) -> uint32_t {
+    switch (r) {
+    case kMIrqEn: return mEn;
+    case kSIrqEn: return sEn;
+    case kTxWatermark: return watermark;
+    case kMIrqStatus: return mStatus;
+    case kTxFifoStatus: return txStatus;
+    case kRxFifoStatus: return rxStatus;
+    case kSeIrqEn: return outputs;
+    default: assert(false); return 0;
+    }
+  };
+  bool room = false;
+  auto wr = [&](uint32_t r, uint32_t v) {
+    switch (r) {
+    case kMIrqEn: mEn = v; break;
+    case kSIrqEn: sEn = v; break;
+    case kTxWatermark: watermark = v; break;
+    case kSeIrqEn: outputs = v; break;
+    case kMIrqClear: mStatus &= ~v; if (room) txStatus = 15; break;
+    case kSIrqClear: sStatus &= ~v; break;
+    default: assert(false);
+    }
+  };
+  auto saved = ErhaiBtGeniIrqOps::armTx(rd, wr, false, true);
+  // Only the watermark is cleared; DONE remains latched for the port owner.
+  assert(mEn == kMTxFifoWatermark && watermark == 2 && mStatus == kMCmdDone);
+  assert(sEn == ErhaiBtGeniIrqOps::kBitRxIrqs && sStatus == 0 && outputs == kSeIrqGeni);
+  ErhaiBtGeniIrqOps::maskInIsr(rd, wr);
+  assert(outputs == 0);
+  ErhaiBtGeniIrqOps::disarmTx(rd, wr, saved);
+  assert(mEn == originalM && sEn == originalS && watermark == originalWm && outputs == 0);
+
+  // A full raw owner excludes secondary output; a pending DONE is never cleared when arming.
+  rxStatus = 1;
+  sStatus = kSRxFifoLast;
+  saved = ErhaiBtGeniIrqOps::armTx(rd, wr, true, false);
+  assert(mEn == kMCmdDone && mStatus == kMCmdDone && outputs == (kSeIrqGeni & ~ErhaiBtGeniIrqOps::kBitSeSIrqOut));
+  assert(sEn == originalS && sStatus == kSRxFifoLast && watermark == originalWm);
+  ErhaiBtGeniIrqOps::disarmTx(rd, wr, saved);
+  assert(mEn == originalM && sEn == originalS && outputs == 0);
+
+  ErhaiBtWakeGate gate;
+  const uint64_t deadline = 123456;
+  unsigned armed = 0, asserted = 0, blocked = 0, cleared = 0;
+  unsigned capacity = 1;
+  bool doneAtAssert = false, rxArmed = false;
+  auto run = [&](bool done, bool space) {
+    return ErhaiBtGeniIrqOps::waitTx(
+        gate, done, 16, true, space, deadline, rd,
+        [&](const RxStatus &rs) { return rxBytes(rs) <= capacity; },
+        [&](bool finish, bool rx) {
+          ++armed;
+          rxArmed = rx;
+          saved = ErhaiBtGeniIrqOps::armTx(rd, wr, finish, rx);
+          return true;
+        },
+        [&](uint64_t us) {
+          assert(us == deadline);
+          ++asserted;
+          if (doneAtAssert) mStatus |= kMCmdDone;
+          return true;
+        },
+        [&] { ++blocked; }, [&] { ++cleared; }, [&] { ErhaiBtGeniIrqOps::disarmTx(rd, wr, saved); });
+  };
+
+  // A stale watermark clears while room appears; production FIFO readiness recheck prevents sleep.
+  room = true;
+  txStatus = 16;
+  rxStatus = 0;
+  mStatus = kMTxFifoWatermark;
+  assert(!run(false, true) && armed == 1 && asserted == 0 && blocked == 0 && txStatus == 15);
+  assert(mEn == originalM && sEn == originalS && watermark == originalWm && outputs == 0);
+
+  // Existing full word with only one byte of raw capacity: arm TX only and genuinely wait.
+  room = false;
+  txStatus = 16;
+  rxStatus = 1;
+  mStatus = 0;
+  assert(run(false, true) && armed == 2 && !rxArmed && asserted == 1 && blocked == 1);
+
+  // LAST with exactly one valid byte fits; a partial final word is ready without blocking.
+  rxStatus = 1 | kRxLast | (1u << kRxLastValidShift);
+  assert(!run(false, true) && armed == 2 && blocked == 1);
+
+  // DONE before arm, and DONE during assert, both avoid blocking; clear the registered wait only in the latter case.
+  rxStatus = 0;
+  mStatus = kMCmdDone;
+  assert(!run(true, true) && armed == 2);
+  mStatus = 0;
+  doneAtAssert = true;
+  assert(!run(true, true) && armed == 3 && rxArmed && asserted == 2 && blocked == 1 && cleared == 1);
+  assert(mStatus == kMCmdDone && mEn == originalM && sEn == originalS && outputs == 0);
+}
+
 static void testWakeGateRaceFree()
 {
   ErhaiBtWakeGate gate;
@@ -172,6 +275,7 @@ static void testWakeGateRaceFree()
 int main()
 {
   testGeniSIrqNarrowAndFlush();
+  testTxIrqs();
   testWakeGateRaceFree();
   std::puts("uart_irq: GENI S_IRQ narrowing and race-free wake gate PASS");
   return 0;

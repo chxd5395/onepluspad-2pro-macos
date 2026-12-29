@@ -8,6 +8,7 @@ bool setupPins(IOService *owner);
 bool detected();
 void armDetect();
 void disarmDetect();
+void parkDetect(bool wakes);
 bool consumeDetectIrq();
 unsigned detectIrqCount();
 void armHall();

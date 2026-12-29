@@ -88,6 +88,8 @@ struct FakeAsyncPort {
   uint32_t readOcs (unsigned s) const { return ocs[s]; }
   void wakeDirect (unsigned s, int status, uint32_t, bool) { woken[s] = true; wakeStatus[s] = status; }
   void scheduleDelivery (unsigned) { ++deliveries; }
+  void prepareDeliveryWait () {}
+  void deliveryWait () {}
   void armTimeout (uint64_t) {}
   void cancelTimeout () {}
   void lockTimeout () {}

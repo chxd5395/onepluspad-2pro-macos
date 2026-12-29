@@ -33,6 +33,16 @@ test_pon_known_and_kbd_latch_wake(void)
 	    true, 1u, true, SM8750_TLMM_RAW_STATUS, false, 0u);
 	assert((b.src & SM8750_SRC_KEYBOARD) != 0u);
 	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 1u, false, 0u) == SM8750_PM_WAKE_KEYBOARD);
+	assert(sm8750_pm_wake_key(&b, 1u));
+
+	/* 4. The cover closed during the sleep: its keys touch the screen, neither the latch nor the interrupt wakes. */
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 1u, false, 0u) == 0);
+	assert(!sm8750_pm_wake_key(&b, 0u));
+
+	/* 5. The driver refused (no RAW_STATUS: no cover, or one that did not go to sleep): no source at all. */
+	sm8750_pm_wake_arm(&b, SM8750_SRC_KEYBOARD, true, true, 0u, true, 1u, true, 0u, false, 0u);
+	assert(b.src == 0u && !sm8750_pm_wake_key(&b, 1u));
+	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 1u, false, 0u) == 0);
 }
 
 static void

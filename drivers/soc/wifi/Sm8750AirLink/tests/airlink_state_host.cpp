@@ -142,11 +142,6 @@ void testCapabilitiesAndChannelsInfo()
     assert((bitmap & kAppleChanFlagActive) != 0u);
     assert((bitmap & (expectedCh <= 14u ? kAppleChanFlag2GHz : kAppleChanFlag5GHz)) != 0u);
   }
-  assert(channelToFreqMhz(6u) == 2437u);
-  assert(channelToFreqMhz(44u) == 5220u);
-  assert(channelToFreqMhz(149u) == 5745u);
-  assert(channelToFreqMhz(0u) == 0u);
-  assert(channelToFreqMhz(200u) == 0u);
 
   // Shadow Infra helpers: getCHANNEL (IOC 4), getOP_MODE (IOC 15), getSUPPORTED_CHANNELS (IOC 27)
   uint8_t chData[16]{};
@@ -331,7 +326,7 @@ void testAwdlControlIoctlsAndSyncTemplate()
   assert(cfg.secondary_channel == 44u);
   assert(cfg.sync_enabled == 1u);
   assert(cfg.presence_mode == 4u);
-  assert(cfg.bw_mhz == 80u);
+  assert(cfg.slot_count == 0u);
   assert(memcmp(cfg.self_mac, selfMac, 6u) == 0);
   assert(memcmp(cfg.bssid, kDefaultAwdlBssid, 6u) == 0);
 
@@ -393,8 +388,8 @@ void testAwdlControlIoctlsAndSyncTemplate()
          fullPsf[28] == 0x08u && fullPsf[29] == 0x10u && fullPsf[30] == kAwdlSubtypePsf);
   // TLV 0x04 SyncParams: type=0x04, len=55, awExtLen=16, presenceMode=4, chanSeq count=15 enc=0
   assert(fullPsf[40] == 0x04u && fullPsf[41] == 55u && fullPsf[42] == 0u);
-  assert(fullPsf[40 + 0x03u] == 149u && fullPsf[40 + 0x0eu] == 16u && fullPsf[40 + 0x1eu] == 4u);
-  assert(fullPsf[40 + 0x24u] == 15u && fullPsf[40 + 0x25u] == 0u && fullPsf[40 + 0x2au] == 149u);
+  assert(fullPsf[40 + 0x0eu] == 16u && fullPsf[40 + 0x1eu] == 4u);
+  assert(fullPsf[40 + 0x24u] == 15u && fullPsf[40 + 0x25u] == 0u);
   // TLV 0x05 ElectionParams v1
   assert(fullPsf[40 + kAwdlSyncParamsTlvBytes] == 0x05u && fullPsf[40 + kAwdlSyncParamsTlvBytes + 1u] == 21u);
   assert(memcmp(fullPsf + 40 + kAwdlSyncParamsTlvBytes + 8u, topMaster, 6u) == 0);
@@ -455,19 +450,13 @@ void testAwdlControlIoctlsAndSyncTemplate()
   assert(buildAwdlActionFrame(s, selfMac, parsedDst, kAwdlSubtypeMif, fullIn, sizeof(fullIn), fullPsf, sizeof(fullPsf)) ==
          sizeof(fullIn));
   assert(buildAwdlActionFrame(s, selfMac, parsedDst, kAwdlSubtypeMif, fullIn, sizeof(fullIn), fullPsf, 64u) == 0u);
-  // presenceMode == 0x100 must clamp to non-zero 4 (never 0) and channel/masterAddr fallbacks must work.
+  // presenceMode == 0x100 must clamp to non-zero 4 (never 0) and the masterAddr fallback must work.
   State fb{};
   fb.presenceMode = 0x100u;
-  fb.masterChannel = 0u;
-  fb.secondaryMasterChannel = 44u;
   assert(buildAwdlActionFrame(fb, selfMac, kBroadcastMac, kAwdlSubtypePsf, nullptr, 0u, fullPsf, sizeof(fullPsf)) ==
          kAwdlActionCoreBytes);
-  assert(fullPsf[40 + 0x1eu] == 4u && fullPsf[40 + 0x06u] == 44u);
+  assert(fullPsf[40 + 0x1eu] == 4u);
   assert(memcmp(fullPsf + 40 + 0x18u, selfMac, 6u) == 0);
-  fb.secondaryMasterChannel = 0u;
-  assert(buildAwdlActionFrame(fb, selfMac, kBroadcastMac, kAwdlSubtypePsf, nullptr, 0u, fullPsf, sizeof(fullPsf)) ==
-         kAwdlActionCoreBytes);
-  assert(fullPsf[40 + 0x06u] == 149u);
 
   // Opaque handlers validate non-null and set version=1 on GET
   uint32_t opaqueBuf[4]{};
@@ -628,31 +617,28 @@ void testEthernetAndActionRxHelpers()
   const size_t n = formatSummary(st, summary, sizeof(summary));
   assert(n > 0u && n < sizeof(summary));
 
-  // Operating channel selection: prefer 5 GHz from channel sequence, then 5 GHz master/secondary
+  // The schedule goes to the radio as the system gave it; a channel this card does not offer is a slot left to Wi-Fi.
   State cs{};
   cs.masterChannel = 6u;
   cs.secondaryMasterChannel = 149u;
-  assert(selectOperatingChannel(cs) == 149u);
   uint8_t seqWire[kChanSeqBytes]{};
   storeU32(seqWire, 0x00u, 1u);
   seqWire[0x05u] = 16u;
+  const uint8_t schedule[16] = {6, 0, 149, 0, 0, 0, 0, 100, 6, 0, 149, 0, 0, 0, 0, 0};
   for (unsigned i = 0u; i < 16u; ++i) {
-    const uint32_t ch = (i == 8u) ? 6u : (0xd000u | 44u);  // chanspec encoding: low byte = 44
-    storeU32(seqWire, 0x0cu + i * 12u + 4u, ch);
+    storeU32(seqWire, 0x0cu + i * 12u + 4u, schedule[i] >= 36u ? 0xd000u | schedule[i] : schedule[i]);
   }
   assert(handleSetChanSeq(cs, seqWire));
-  assert(selectOperatingChannel(cs) == 44u);
   sm8750_wifi_awdl_config rcfg{};
   const uint8_t selfMac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
   cs.syncEnabled = 1u;
   buildRadioConfig(cs, selfMac, true, rcfg);
-  assert(rcfg.master_channel == 44u && rcfg.bw_mhz == 80u);
-  // All-2.4 GHz sequence falls back cleanly to 2.4 GHz
-  for (unsigned i = 0u; i < 16u; ++i) storeU32(seqWire, 0x0cu + i * 12u + 4u, 6u);
+  assert(rcfg.master_channel == 6u && rcfg.secondary_channel == 149u && rcfg.slot_count == 16u);
+  for (unsigned i = 0u; i < 16u; ++i) assert(rcfg.slots[i] == (schedule[i] == 100u ? 0u : schedule[i]));
+  seqWire[0x05u] = SM8750_WIFI_AWDL_MAX_SLOTS + 1u;
   assert(handleSetChanSeq(cs, seqWire));
-  assert(selectOperatingChannel(cs) == 6u);
   buildRadioConfig(cs, selfMac, true, rcfg);
-  assert(rcfg.master_channel == 6u && rcfg.bw_mhz == 20u);
+  assert(rcfg.slot_count == 0u);
 }
 
 void testDatapathEventTransitions()

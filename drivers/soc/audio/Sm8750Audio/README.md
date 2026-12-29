@@ -5,6 +5,7 @@ The parts ErhaiAudio and ErhaiAudioOutput build from (`drivers/soc/audio/compile
 | File | What |
 |---|---|
 | `Sm8750AudioDevice.cpp`, `AudioPcm.h` | the Speaker, the Mic and the external display as IOAudio2Devices for the HAL, and the PCM transports they run on |
+| `AudioInputTap.h` | the Mic's second type of user client, which only reads its ring |
 | `AudioControl.h`, `AudioControlNotification.h`, `AudioLevelDictionary.h`, `AudioCapture.h`, `AudioTiming.h` | the devices' controls, level maps, the Mic's gain map and the batching |
 | `Sm8750Gpr.{h,c}` | the GPR packet codec |
 | `Sm8750AudioReach.{h,c}` | the APM/PRM packets: graphs, clocks, memory map, write/read, answers |

@@ -311,14 +311,6 @@ inline bool supportsWide5GHz(uint32_t ch)
   return (ch >= 36u && ch <= 48u) || (ch >= 149u && ch <= 161u);
 }
 
-inline uint32_t channelToFreqMhz(uint32_t ch)
-{
-  if (ch >= 1u && ch <= 13u) return 2407u + ch * 5u;
-  if (ch == 14u) return 2484u;
-  if (ch >= 36u && ch <= 165u) return 5000u + ch * 5u;
-  return 0u;
-}
-
 // Allowed Apple80211 commands on Sm8750AirLinkController (isCommandProhibited returns !isCommandAllowed).
 inline bool isCommandAllowed(int cmd)
 {
@@ -1049,64 +1041,12 @@ inline bool handleSetOobRequest(State &s, const void *arg, uint8_t dstMacOut[6],
   return true;
 }
 
-// Select the active operating channel for WCN7860's single-channel AWDL VDEV:
-// 1. Parse apple80211_awdl_sync_channel_sequence (IOC 128, 26C91 verified:
-//    +0x05 length [1..32], +0x0c + i*12 + 4 low byte = 802.11 channel number)
-//    and pick the most frequent valid 5 GHz channel (>= 36), else most frequent 2.4 GHz channel.
-// 2. Otherwise prefer whichever of masterChannel / secondaryMasterChannel is 5 GHz (>= 36),
-//    else masterChannel, else secondaryMasterChannel, else default 149.
 inline bool isActiveChannel(uint32_t ch)
 {
   for (uint8_t valid : kActiveChannels) {
     if (ch == valid) return true;
   }
   return false;
-}
-
-inline uint32_t selectOperatingChannel(const State &s)
-{
-  if (s.chanSeqSet) {
-    const uint8_t len = s.chanSeq[0x05u];
-    if (len >= 1u && len <= 32u) {
-      uint8_t best5Ch = 0u, best5Cnt = 0u;
-      uint8_t best2Ch = 0u, best2Cnt = 0u;
-      uint8_t seenCh[32]{};
-      uint8_t seenCnt[32]{};
-      uint8_t uniq = 0u;
-      for (uint8_t i = 0u; i < len; ++i) {
-        uint32_t raw = 0u;
-        loadU32(s.chanSeq, 0x0cu + static_cast<size_t>(i) * 12u + 4u, raw);
-        const uint8_t ch = static_cast<uint8_t>(raw & 0xffu);
-        if (!isActiveChannel(ch)) continue;
-        uint8_t idx = uniq;
-        for (uint8_t j = 0u; j < uniq; ++j) {
-          if (seenCh[j] == ch) { idx = j; break; }
-        }
-        if (idx == uniq && uniq < 32u) {
-          seenCh[uniq] = ch;
-          seenCnt[uniq] = 0u;
-          ++uniq;
-        }
-        if (idx < uniq) {
-          ++seenCnt[idx];
-          if (ch >= 36u) {
-            if (seenCnt[idx] > best5Cnt) { best5Cnt = seenCnt[idx]; best5Ch = ch; }
-          } else {
-            if (seenCnt[idx] > best2Cnt) { best2Cnt = seenCnt[idx]; best2Ch = ch; }
-          }
-        }
-      }
-      if (best5Ch != 0u) return best5Ch;
-      if (best2Ch != 0u) return best2Ch;
-    }
-  }
-  if (s.masterChannel >= 36u && isActiveChannel(s.masterChannel)) return s.masterChannel;
-  if (s.secondaryMasterChannel >= 36u && isActiveChannel(s.secondaryMasterChannel)) {
-    return s.secondaryMasterChannel;
-  }
-  if (isActiveChannel(s.masterChannel)) return s.masterChannel;
-  if (isActiveChannel(s.secondaryMasterChannel)) return s.secondaryMasterChannel;
-  return 149u;
 }
 
 // Assemble a complete 802.11 Vendor AWDL Action frame (PSF subtype 0x00 or MIF subtype 0x03)
@@ -1152,16 +1092,14 @@ inline uint32_t buildAwdlActionFrame(const State &s, const uint8_t selfMac[6], c
   ah[6] = subtype;
   ah[7] = 0x00u;
 
-  // 3. 58-byte TLV 0x04 (Synchronization Parameters + 16-slot simple channel sequence).
-  const uint8_t ch = static_cast<uint8_t>(selectOperatingChannel(s));
+  // 3. 58-byte TLV 0x04 (Synchronization Parameters + 16-slot simple channel sequence). Its channels, like its times, are the
+  // radio's: WifiAwdlBridge fills them in as the frame goes out.
   const uint8_t *masterAddr = isNonZeroMac(s.syncStateBssid)
                                   ? s.syncStateBssid
                                   : (isNonZeroMac(s.electionTopMaster) ? s.electionTopMaster : selfMac);
   uint8_t *sp = out + kMinAwdlActionBytes;
   sp[0x00u] = 0x04u;
   storeU16(sp, 0x01u, static_cast<uint16_t>(kAwdlSyncParamsTlvBytes - 3u));
-  sp[0x03u] = ch;                                // nextAwChannel
-  sp[0x06u] = ch;                                // masterChannel
   sp[0x07u] = 0u;                                // guardTime
   storeU16(sp, 0x08u, 16u);                      // awPeriod (16 TU)
   storeU16(sp, 0x0au, SM8750_WIFI_AWDL_PSF_INTERVAL_TU);   // afPeriod
@@ -1180,7 +1118,6 @@ inline uint32_t buildAwdlActionFrame(const State &s, const uint8_t selfMac[6], c
   sp[0x26u] = 0u;                                // chanSeq.duplicateCount
   sp[0x27u] = 3u;                                // chanSeq.stepCount (4 EAWs)
   storeU16(sp, 0x28u, 0xffffu);                  // chanSeq.fillChannel
-  for (unsigned i = 0u; i < 16u; ++i) sp[0x2au + i] = ch;
 
   // 4. 24-byte TLV 0x05 (Election Parameters v1).
   uint8_t *ep = sp + kAwdlSyncParamsTlvBytes;
@@ -1259,9 +1196,16 @@ inline void buildRadioConfig(const State &s, const uint8_t selfMac[6], bool acti
 {
   memset(&cfg, 0, sizeof(cfg));
   cfg.enabled = (active && s.syncEnabled != 0u) ? 1u : 0u;
-  const uint32_t opCh = selectOperatingChannel(s);
-  cfg.master_channel = opCh;
-  cfg.secondary_channel = (opCh == s.secondaryMasterChannel) ? s.masterChannel : s.secondaryMasterChannel;
+  const auto offered = [](uint32_t ch) { return isActiveChannel(ch) ? ch : 0u; };
+  cfg.master_channel = offered(s.masterChannel);
+  cfg.secondary_channel = offered(s.secondaryMasterChannel);
+  // apple80211_awdl_sync_channel_sequence (IOC 128, 26C91): +0x05 the count, +0x0c + 12 i + 4 a slot's channel in the low byte.
+  if (s.chanSeqSet && s.chanSeq[0x05u] <= SM8750_WIFI_AWDL_MAX_SLOTS) {
+    cfg.slot_count = s.chanSeq[0x05u];
+    for (uint8_t i = 0u; i < cfg.slot_count; ++i) {
+      cfg.slots[i] = static_cast<uint8_t>(offered(s.chanSeq[0x0cu + static_cast<size_t>(i) * 12u + 4u]));
+    }
+  }
   cfg.sync_enabled = s.syncEnabled ? 1u : 0u;
   cfg.presence_mode = s.presenceMode;
   if (selfMac) memcpy(cfg.self_mac, selfMac, 6u);
@@ -1270,7 +1214,6 @@ inline void buildRadioConfig(const State &s, const uint8_t selfMac[6], bool acti
   } else {
     memcpy(cfg.bssid, kDefaultAwdlBssid, 6u);
   }
-  cfg.bw_mhz = supportsWide5GHz(opCh) ? 80u : 20u;
 }
 
 // Parse Skywalk TX Ethernet II frame [dstMac:6][srcMac:6][etherType_be16][payload].

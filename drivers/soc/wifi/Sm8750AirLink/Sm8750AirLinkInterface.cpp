@@ -203,6 +203,7 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   }
 
   setProperty("IOBuiltin", true);
+  setProperty("HiddenInterface", true);  // configd makes no network service of it
 
   loop_ = loop;
   loop_->retain();
@@ -716,14 +717,8 @@ IOReturn Sm8750AirLinkInterface::setAWDL_ELECTION_METRIC(apple80211_awdl_electio
 IOReturn Sm8750AirLinkInterface::setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
     apple80211_awdl_sync_channel_sequence *arg)
 {
-  const uint32_t prevCh = sm8750_airlink::selectOperatingChannel(state_);
   if (!sm8750_airlink::handleSetChanSeq(state_, arg)) return kIOReturnBadArgument;
-  const uint32_t nextCh = sm8750_airlink::selectOperatingChannel(state_);
-  pushSyncFrame();
-  pushMifFrame();
-  if (nextCh != prevCh) {
-    pushRadioConfig(true);
-  }
+  pushRadioConfig(true);
   return kIOReturnSuccess;
 }
 
@@ -771,10 +766,7 @@ IOReturn Sm8750AirLinkInterface::setAWDL_OOB_REQUEST(apple80211_awdl_oob_request
     const uint32_t flen = sm8750_airlink::buildAwdlActionFrame(
         state_, mac_.octet, dstMac, sm8750_airlink::kAwdlSubtypeMif,
         payload, payloadLen, actionTxScratch_, sizeof(actionTxScratch_));
-    if (flen > 0u) {
-      const uint32_t freqMhz = sm8750_airlink::channelToFreqMhz(sm8750_airlink::selectOperatingChannel(state_));
-      (void)sm8750_wifi_awdl_send_action(actionTxScratch_, flen, freqMhz);
-    }
+    if (flen > 0u) (void)sm8750_wifi_awdl_send_action(actionTxScratch_, flen);
   }
   return kIOReturnSuccess;
 }

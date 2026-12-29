@@ -126,7 +126,7 @@ static void attributeTests()
   CHECK(containsBytes(plistBuf, plistLen, "ExtendedPixelsBottom"));
   CHECK(containsBytes(plistBuf, plistLen, "ExtendedPixelsRight"));
 
-  // 854x480 ends half way into its last 4 KiB page.
+  // 854x480 and 1920x1090 end half way into their last 4 KiB page, and CoreVideo puts the first plane 4096 bytes behind the start.
   const native::Layout l480 = makeLinearLayout(854, 480, 864, 480, 8, vtwire::cc("avc1"));
   CHECK(l480.stride * l480.scanlines * 3u / 2u == 645120u && l480.bytes == 647168u);
   vtwire::Plist plist480;
@@ -134,7 +134,19 @@ static void attributeTests()
   uint8_t plistBuf480[512] = {};
   const uint32_t plistLen480 = root480 >= 0 ? plist480.write(root480, plistBuf480, sizeof plistBuf480) : 0;
   CHECK(root480 >= 0 && plist480.ok() && containsBytes(plistBuf480, plistLen480, "IOSurfaceAllocSize"));
-  CHECK(containsBplistInteger(plistBuf480, plistLen480, l480.bytes));
+  CHECK(containsBplistInteger(plistBuf480, plistLen480, 4096u + l480.bytes));
+  const vt::Surface s480 = makeMatchingSurface(l480, 4096u, 4096u + l480.bytes);
+  CHECK(vt::zeroCopyPlan(l480, s480, 0, vsmmu::kZeroCopyBytes).ok());
+
+  const native::Layout l1090 = makeLinearLayout(1920, 1090, 1920, 1104, 8, vtwire::cc("vp09"));
+  CHECK(l1090.stride * l1090.scanlines * 3u / 2u == 3225600u && l1090.bytes == 3227648u);
+  vtwire::Plist plist1090;
+  const int root1090 = vt::pixelBufferAttributes(plist1090, 1920, 1090, 1920, 1104, vtwire::cc("420v"), 8);
+  uint8_t plistBuf1090[512] = {};
+  const uint32_t plistLen1090 = root1090 >= 0 ? plist1090.write(root1090, plistBuf1090, sizeof plistBuf1090) : 0;
+  CHECK(root1090 >= 0 && plist1090.ok() && containsBplistInteger(plistBuf1090, plistLen1090, 4096u + l1090.bytes));
+  const vt::Surface s1090 = makeMatchingSurface(l1090, 4096u, 4096u + l1090.bytes);
+  CHECK(vt::zeroCopyPlan(l1090, s1090, 0, vsmmu::kZeroCopyBytes).ok());
 
   vtwire::Plist plistNoExt;
   const int root2 = vt::pixelBufferAttributes(plistNoExt, 2560, 1440, 2560, 1440, vtwire::cc("x420"), 10);

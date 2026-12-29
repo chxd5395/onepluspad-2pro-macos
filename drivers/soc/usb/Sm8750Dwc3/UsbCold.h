@@ -982,32 +982,34 @@ template <class H> void simulate(H &h, uint32_t mask)
 }
 
 // ------------------------------------------------------------------------------------------------------------- the link watch
-// After RUN_STOP: no bus reset from a host for waitMs: a cold start (the inherited state looked right but was not, or the last cold
-// start left something off). The wait doubles after each one; at most kColdTries cold starts per boot (counted by the caller in
-// colds). A host seen once ends the watch for the boot.
+// After RUN_STOP: no bus reset for waitMs from a partner that may be a host (session): a cold start (the inherited state looked right
+// but was not, or the last cold start left something off). The wait doubles after each one; at most kColdTries cold starts per boot
+// (counted by the caller in colds). A host seen once ends the watch for the boot.
 enum class WatchDo : uint8_t { nothing, coldStart, giveUp };
 struct Watch {
   uint32_t waitMs = 0;   // 0: no watch
   unsigned colds = 0;
   bool armed = false, hostSeen = false;
-  uint64_t sinceMs = 0;
+  uint64_t sinceMs = 0;   // 0: nobody to wait for
   void arm(uint32_t ms, uint64_t nowMs)
   {
     waitMs = ms;
     armed = ms != 0 && !hostSeen;
     sinceMs = nowMs;
   }
-  uint64_t dueMs() const { return armed ? sinceMs + waitMs : 0; }
+  uint64_t dueMs() const { return armed && sinceMs ? sinceMs + waitMs : 0; }
   void restarted(uint64_t nowMs) { sinceMs = nowMs; }
   void disarm() { armed = false; }
-  WatchDo step(uint64_t nowMs, bool host)
+  WatchDo step(uint64_t nowMs, bool host, bool session)
   {
     if (host) {
       hostSeen = true;
       armed = false;
       return WatchDo::nothing;
     }
-    if (!armed || nowMs - sinceMs < waitMs) return WatchDo::nothing;
+    if (!session) sinceMs = 0;
+    else if (!sinceMs) sinceMs = nowMs;
+    if (!armed || !session || nowMs - sinceMs < waitMs) return WatchDo::nothing;
     if (colds >= kColdTries) {
       armed = false;
       return WatchDo::giveUp;

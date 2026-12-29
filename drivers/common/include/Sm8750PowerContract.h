@@ -12,7 +12,7 @@
 //      the wake. mach_absolute_time() does not advance across it (as on a Mac), so the driver's timeouts and deadlines are
 //      not consumed by the time asleep; hardware that changed meanwhile (cover, USB-C, charger) must be read again on wake.
 //   4. The kernel itself polls the wake sources (power key, cover opening, keyboard status line, USB-C, a timer): a driver
-//      arms nothing, except ErhaiKeyboard's gpio95 latch (below). The power key press that woke the tablet is held by the
+//      arms nothing, except ErhaiKeyboard's wake line (below). The power key press that woke the tablet is held by the
 //      kernel until released, so ErhaiButtons sees no press.
 //   5. setPowerState(kOn) for every driver, then kIOMessageSystemHasPoweredOn; a full wake (display on).
 //
@@ -161,10 +161,10 @@ cancelSystemSleep(const char *who, const char *why)
 	return root->callPlatformFunction("sm8750-sleep-cancel", false, const_cast<char *>(who), const_cast<char *>(why), nullptr, nullptr);
 }
 
-// The keyboard's wake line (ErhaiKeyboard): before acknowledging kOff with the cover open, set TLMM gpio95 INTR_CFG to latch
-// rising edges (raw status, bit 4; detection edge, polarity high; enable bit 0 clear: nothing reaches the GIC) and clear its
-// INTR_STATUS; the kernel then wakes on the latch (sm8750-sleep-wake bit 16). Clear INTR_STATUS again in kOn. Never gpio97.
-constexpr uint32_t kKeyboardWakeGpio = 95;
+// The keyboard's wake line (ErhaiKeyboard; board.toml [sleep] kbd_gpio): a cover that is asleep with its supply on pulls it low at a
+// key. Before acknowledging kOff the driver leaves its TLMM INTR_CFG latching falling edges (raw status, bit 4, set; enable, bit 0,
+// clear) if a key may end this sleep, and with bit 4 clear if not. With bit 4 set, the cover open and sm8750-sleep-wake bit 16, the
+// kernel routes the line through the PDC for the suspend and wakes on an edge; it takes the line off the PDC again before kOn.
 
 } // namespace sm8750power
 

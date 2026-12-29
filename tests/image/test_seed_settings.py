@@ -111,15 +111,6 @@ class NativeDefaults(unittest.TestCase):
         for auto in (True, False):
             self.assertNotIn('Library/Preferences/com.apple.MobileBluetooth.debug.plist', seeded(auto_login=auto))
 
-    def test_bluetooth_gatt_mtu_is_set_at_each_boot(self):
-        links = (Path(__file__).resolve().parents[2] / 'image/project-links.sh').read_text()
-        self.assertIn('/usr/bin/defaults write "$bt" GATT -dict-add MTU -int 512', links)
-
-    def test_airdrop_pairing_codes_are_off_unless_the_user_set_them(self):
-        links = (Path(__file__).resolve().parents[2] / 'image/project-links.sh').read_text()
-        self.assertIn('/usr/bin/defaults read "$airdrop" PINPairingAirDrop >/dev/null 2>&1 ||\n'
-                      '    { /usr/bin/defaults write "$airdrop" PINPairingAirDrop -bool false', links)
-
     def test_seeded_account_allows_software_securetoken(self):
         entries = seeded(auto_login=True)
         auth = entries[ACCOUNT][0]['authentication_authority']
@@ -130,7 +121,7 @@ class NativeDefaults(unittest.TestCase):
 class ScreenLock(unittest.TestCase):
     def assertForcesNothing(self, entries):
         self.assertFalse([p for p in entries if '/dslocal/nodes/Default/computers/' in p])
-        self.assertLessEqual(set(entries.get(seed.LOGIN, ({},))[0]), {'autoLoginUser', 'accessibilitySettings'})
+        self.assertLessEqual(set(entries.get(seed.LOGIN, ({},))[0]), {'autoLoginUser'})
         self.assertFalse([p for p, (v, *_) in entries.items() if isinstance(v, dict) and 'mcx_settings' in v])
         self.assertFalse([p for p, (v, *_) in entries.items() if isinstance(v, dict) and 'mcx_flags' in v])
 

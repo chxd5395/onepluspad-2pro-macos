@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:59:36 +0800
+Subject: [PATCH] vm: log a compressed page that does not decode
+
+Only the program that uses the page notices: it is terminated. The line says
+which segment it was and whether that came back from storage, which tells
+memory from storage as the cause.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index c2f712b..2ae9132 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -5855,6 +5855,9 @@ bypass_busy_check:
+ 				    (uint8_t *)dst, c_size, c_codec, (void *)scratch_buf, &inline_popcount)) {
+ 					vm_memtag_enable_checking();
+ 					retval = DECOMPRESS_FAILED_ALGO_ERROR;
++					printf("vm: a compressed page does not decode: segment %u slot %u, %u bytes, codec %u, %s, CPU %d\n",
++					    c_seg->c_mysegno, c_indx, c_size, c_codec,
++					    c_seg->c_swappedin_ts ? "read back from storage" : "never swapped out", my_cpu_no);
+ 				} else {
+ 					vm_memtag_enable_checking();
+ 					assert(inline_popcount == C_SLOT_NO_POPCOUNT);

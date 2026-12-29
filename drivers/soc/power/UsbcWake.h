@@ -13,19 +13,45 @@ namespace erhaipower {
 
 // The port as UCSI last confirmed it, in one word ErhaiPower's worker alone writes (UsbcPort, on IOResources as kResource): bits 1:0
 // the state, bits 31:2 the detaches, each a port read empty after a partner or after not knowing. Known: a committed connector status
-// stands (no failure, link change or change indication since). Sm8750Dwc3 ends its session at a detach, as Linux's dwc3-qcom does
-// when the role leaves device; a refresh or a repeated status changes nothing.
+// stands (no failure, link change or change indication since). A refresh or a repeated status changes nothing.
 struct UsbcPresence {
     static constexpr const char *kResource = "ErhaiUsbcPresence";
-    static constexpr uint32_t kUnknown = 0, kEmpty = 1, kPartner = 2;
+    static constexpr uint32_t kUnknown = 0, kEmpty = 1, kHost = 2, kPeripheral = 3;   // kHost: a computer or a charger
 
-    static uint32_t next(uint32_t word, bool known, bool connected)
+    // UCSI's connector partner type: 2 a UFP, 4 a powered cable and a UFP.
+    static bool peripheral(unsigned partnerType) { return partnerType == 2 || partnerType == 4; }
+    static uint32_t next(uint32_t word, bool known, bool connected, unsigned partnerType)
     {
-        const uint32_t state = !known ? kUnknown : connected ? kPartner : kEmpty;
+        const uint32_t state = !known ? kUnknown : !connected ? kEmpty : peripheral(partnerType) ? kPeripheral : kHost;
         return ((word & ~3u) + (state == kEmpty && (word & 3u) != kEmpty ? 4u : 0u)) | state;
     }
     static uint32_t detaches(uint32_t word) { return word >> 2; }
-    static bool empty(uint32_t word) { return (word & 3u) == kEmpty; }
+};
+
+// Sm8750Dwc3's VBUS/session override: on for a computer or a charger only. On an empty port the D+ pull-up it enables feeds an
+// unpowered partner's VBUS past vSafe0V (0.8 V, USB Type-C), and the port never sees it as a sink. A status lost later leaves the
+// override, as Linux leaves the role, but on a port that was empty: with no status for kWaitUs, at boot or later, there is no UCSI to
+// see the computer that is plugged in, and the debug channel must not need one.
+struct UsbcSession {
+    static constexpr uint64_t kWaitUs = 15000000;   // UsbCold.h kWatchDefaultS
+    uint32_t last = UsbcPresence::kUnknown;
+    bool on = false;
+    uint64_t until = 0;
+
+    bool follow(uint32_t word, uint64_t nowUs)
+    {
+        const uint32_t state = word & 3u;
+        if (state != UsbcPresence::kUnknown) {
+            last = state;
+            on = state == UsbcPresence::kHost;
+            until = 0;
+        } else if (!on && last != UsbcPresence::kPeripheral) {
+            if (!until) until = nowUs + kWaitUs;
+            on = nowUs >= until;
+        }
+        return on;
+    }
+    uint64_t dueUs() const { return on ? 0 : until; }   // when follow() changes by the clock alone; 0: never
 };
 
 struct UsbcPort {

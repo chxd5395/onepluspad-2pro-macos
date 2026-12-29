@@ -488,7 +488,7 @@ class PrCheckTests(unittest.TestCase):
             res = self.run_check(repo, '--base', 'main', '--no-tests')
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-            # Case 4: untimed assert_wait( in drivers/ non-test C/C++/header fails.
+            # Case 4: untimed assert_wait( in drivers/ non-test C/C++/header is left to the review.
             run_git(repo, 'checkout', '-q', 'main')
             run_git(repo, 'checkout', '-q', '-b', 'bad-wait')
             (legacy_dir / 'ErhaiWait.cpp').write_text(
@@ -499,8 +499,8 @@ class PrCheckTests(unittest.TestCase):
             run_git(repo, 'add', '.')
             run_git(repo, 'commit', '-q', '-m', 'drivers/legacy: add untimed wait')
             res = self.run_check(repo, '--base', 'main', '--no-tests')
-            self.assertEqual(res.returncode, 1)
-            self.assertIn('FAIL arch ', res.stdout)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('CHECK arch ', res.stdout)
             self.assertIn('untimed assert_wait()', res.stdout)
 
             # Case 5: newly added Piano* / piano-* file or directory under drivers/ or userland/ fails.

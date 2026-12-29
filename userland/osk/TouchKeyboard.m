@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The desktop's on-screen keyboard. The system runs it as an input method of the palette kind, which works beside the user's own
-// input method and hears whenever the focus enters or leaves a client: it rises where text can go, and types as a HID keyboard.
-// Whether there is a real keyboard, and the login window and lock screen, are erhai-osk's business.
+// The on-screen keyboard, one in each login session and one at the login window, started by launchd. It types as a HID keyboard.
+// On a desktop it is an input method of the palette kind as well, which works beside the user's own and hears whenever the focus
+// enters or leaves a client. Whether there is a real keyboard, or a locked screen, is erhai-osk's business: it sets the mode.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <InputMethodKit/InputMethodKit.h>
 #import <IOKit/hid/IOHIDKeys.h>
 #import <IOKit/hidsystem/IOHIDUserDevice.h>
 #import <QuartzCore/QuartzCore.h>
+#include <fcntl.h>
 #include <mach/mach_time.h>
+#include <notify.h>
+#include "OskPolicy.h"
+#import "ScreenshotKeys.h"
 #include "TouchKeys.h"
 
 // From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
@@ -20,6 +24,39 @@ static const NSTimeInterval kCapsLockHold = 0.1;
 // Tells when a finger comes down in another process.
 + (id)addBackgroundTouchMonitorWithHandler:(void (^)(void))handler;
 @end
+
+// Exported by HIToolbox. TISEnableInputSource asks the user for an input method that is not the system's; option 2 enables it
+// directly (macOS 27.3, TSMEnableInputSourceWithOptions).
+extern OSStatus TISEnableInputSourceWithOptions(TISInputSourceRef source, uint32_t options);
+
+// SkyLight's.
+extern int SLSMainConnectionID(void);
+extern uint64_t SLSSpaceCreate(int connection, int one, int zero);
+extern CGError SLSSpaceSetAbsoluteLevel(int connection, uint64_t space, int level);
+extern CGError SLSShowSpaces(int connection, CFArrayRef spaces);
+extern CGError SLSSpaceAddWindowsAndRemoveFromSpaces(int connection, uint64_t space, CFArrayRef windows, int kinds);
+
+// The lock screen is in a space at absolute level 300 (loginwindow, kSLSSpaceAbsoluteLevelScreenLock), before every window of
+// the desktop's, whatever that window's own level.
+static void putAboveLockScreen(NSArray<NSWindow *> *windows) {
+    const int connection = SLSMainConnectionID();
+    const uint64_t space = SLSSpaceCreate(connection, 1, 0);
+    SLSSpaceSetAbsoluteLevel(connection, space, 400);
+    SLSShowSpaces(connection, (__bridge CFArrayRef)@[@(space)]);
+    SLSSpaceAddWindowsAndRemoveFromSpaces(connection, space, (__bridge CFArrayRef)[windows valueForKey:@"windowNumber"], 7);
+}
+
+static OSStatus selectAsInputMethod(void) {
+    CFDictionaryRef ours = (__bridge CFDictionaryRef)@{(__bridge id)kTISPropertyBundleID: @TOUCH_KEYBOARD_ID};
+    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList(ours, true));
+    if (!sources.count) {
+        TISRegisterInputSource((__bridge CFURLRef)[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP]);
+        sources = CFBridgingRelease(TISCreateInputSourceList(ours, true));
+    }
+    TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
+    const OSStatus error = source ? TISEnableInputSourceWithOptions(source, 2) : paramErr;
+    return error ? error : TISSelectInputSource(source);
+}
 
 // What each key says on the current keyboard layout, with these modifiers of HIToolbox down.
 static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
@@ -40,6 +77,7 @@ static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
 }
 
 @interface KeyView : NSView
+@property TouchPart part;
 - (void)touches:(NSEvent *)event;
 - (void)forgetFingers;
 @end
@@ -122,7 +160,7 @@ static Keyboard *keyboard;
 
 - (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
     const NSSize size = self.bounds.size;
-    const unsigned key = touch_hit((float)p.x, (float)p.y, (float)size.width, (float)size.height);
+    const unsigned key = touch_hit((float)p.x, (float)p.y, self.part, (float)size.width, (float)size.height);
     [self lift:finger at:time];
     if (key == kTouchKeyCount) return;
     fingers[finger] = @(key);
@@ -159,7 +197,8 @@ static Keyboard *keyboard;
     [NSColor.unemphasizedSelectedContentBackgroundColor setFill];
     NSRectFill(dirty);
     for (unsigned key = 0; key < kTouchKeyCount; ++key) {
-        const TouchRect r = touch_rect(key, width, height);
+        const TouchRect r = touch_rect(key, self.part, width, height);
+        if (!r.w) continue;
         const NSRect cap = NSInsetRect(NSMakeRect(r.x, r.y, r.w, r.h), unit * 0.05, unit * 0.05);
         if (!NSIntersectsRect(cap, dirty)) continue;
         const BOOL on = [keyboard isOn:key];
@@ -190,65 +229,95 @@ static Keyboard *keyboard;
 @implementation Keyboard {
     IMKServer *server;
     IOHIDUserDeviceRef device;
-    id elsewhere;
+    id fingers, mice;  // the monitors of presses in other applications
+    int modeToken, seenToken;
     TouchState state;
     NSTimeInterval since[kTouchKeyCount];
     BOOL capsLock;
     NSArray<NSString *> *legends;
 
     NSStatusItem *item;
-    NSPanel *panel;
-    KeyView *keys;
+    // The whole keyboard or its left half, and the right half.
+    NSArray<NSPanel *> *panels;
+    NSArray<KeyView *> *views;
+    BOOL split;  // wanted; in portrait it is whole all the same
     BOOL shown, atTop;
 
+    ErhaiOskRise rise;
     __weak id focus;  // the controller of the client that has it
-    BOOL takesText;   // that client does
     NSRect caret;     // where, empty when the client does not tell
-    BOOL locked;
-    enum { kNoChoice, kRaise, kLower } choice;  // the user's, until the focus changes
+    unsigned looks;   // still to come after a finger
 }
 
 - (instancetype)init {
     self = [super init];
+    const BOOL desktop = getuid() != 0;  // launchd runs the login window's as root
+    if (desktop) {
+        server = [[IMKServer alloc] initWithName:@TOUCH_KEYBOARD_ID "_Connection" bundleIdentifier:@TOUCH_KEYBOARD_ID];
+        const OSStatus error = selectAsInputMethod();
+        if (error) {
+            // Without a device erhai-osk takes the system's keyboard, and launchd tries again.
+            NSLog(@"not an input method: %d", (int)error);
+            exit(1);
+        }
+    }
     [self publish];
-    panel = [[NSPanel alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                         backing:NSBackingStoreBuffered defer:NO];
-    panel.level = kCGAssistiveTechHighWindowLevel;
-    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
-                               NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
-    panel.hidesOnDeactivate = NO;
-    panel.animationBehavior = NSWindowAnimationBehaviorNone;
-    panel.opaque = NO;
-    panel.backgroundColor = NSColor.clearColor;
-    panel.contentView.wantsLayer = YES;
-    keys = [[KeyView alloc] initWithFrame:panel.contentView.bounds];
-    [panel.contentView addSubview:keys];
+    panels = @[[self newPanel], [self newPanel]];
+    views = @[panels[0].contentView.subviews[0], panels[1].contentView.subviews[0]];
+    putAboveLockScreen(panels);
+    split = [NSUserDefaults.standardUserDefaults boolForKey:@"split"];
 
-    NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
-    item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    item.button.image = [NSImage imageWithSystemSymbolName:@"keyboard" accessibilityDescription:name];
-    item.button.toolTip = name;
-    item.button.target = self;
-    item.button.action = @selector(toggle);
+    if (desktop) {
+        NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+        item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+        item.button.image = [NSImage imageWithSystemSymbolName:@"keyboard" accessibilityDescription:name];
+        item.button.toolTip = name;
+        item.button.target = self;
+        item.button.action = @selector(toggle);
+    }
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenChanged)
                                                name:NSApplicationDidChangeScreenParametersNotification object:nil];
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
     [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceWillSleepNotification object:nil];
     [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
-    [self listen:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged with:@selector(relabel)];
-    [self listen:@"com.apple.screenIsLocked" with:@selector(lock)];
-    [self listen:@"com.apple.screenIsUnlocked" with:@selector(unlock)];
+    [workspace addObserver:self selector:@selector(tellSeen) name:NSWorkspaceScreensDidWakeNotification object:nil];
+    // AppKit holds these back from an application that is not active, and this one never is.
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(relabel)
+                                                          name:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged object:nil
+                                            suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     [self relabel];
-    elsewhere = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
-    server = [[IMKServer alloc] initWithName:@TOUCH_KEYBOARD_ID "_Connection" bundleIdentifier:@TOUCH_KEYBOARD_ID];
+    fingers = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
+    // A pen comes as a mouse. A press while the focus is being looked at is what an application makes of the finger.
+    mice = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^(NSEvent *event) {
+        if (event.subtype == NSEventSubtypeTabletPoint) [self touchedElsewhere];
+        else if (!self->looks) erhai_osk_pressed(&self->rise, true);
+    }];
+    if (desktop) watchScreenshotKeys(^{ [self takeScreenshot]; });
+    notify_register_check([NSString stringWithFormat:@ERHAI_OSK_SEEN_FORMAT, getuid()].UTF8String, &seenToken);
+    notify_register_dispatch([NSString stringWithFormat:@ERHAI_OSK_MODE_FORMAT, getuid()].UTF8String, &modeToken, dispatch_get_main_queue(), ^(int token) {
+        (void)token;
+        [self readMode];
+    });
+    [self readMode];
     return self;
 }
 
-// AppKit holds these back from an application that is not active, and this one never is.
-- (void)listen:(NSString *)name with:(SEL)selector {
-    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:selector name:name object:nil
-                                            suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+
+- (NSPanel *)newPanel {
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                                  backing:NSBackingStoreBuffered defer:NO];
+    panel.level = kCGAssistiveTechHighWindowLevel;
+    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
+                               NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
+    panel.hidesOnDeactivate = NO;
+    panel.canBecomeVisibleWithoutLogin = YES;
+    panel.animationBehavior = NSWindowAnimationBehaviorNone;
+    panel.opaque = NO;
+    panel.backgroundColor = NSColor.clearColor;
+    panel.contentView.wantsLayer = YES;
+    [panel.contentView addSubview:[[KeyView alloc] initWithFrame:panel.contentView.bounds]];
+    return panel;
 }
 
 #pragma mark Keys
@@ -297,13 +366,19 @@ static Keyboard *keyboard;
 
 - (void)lift:(unsigned)key at:(NSTimeInterval)time {
     const NSTimeInterval held = time - since[key];
+    // The time after which AppKit's press gesture takes a press for more than a click.
+    const BOOL tapped = held < NSEvent.doubleClickInterval;
     if (kTouchKeys[key].usage == kTouchHide) {
-        choice = kLower;
+        if (tapped) {
+            rise.up = false;
+        } else {
+            split = !split;
+            [NSUserDefaults.standardUserDefaults setBool:split forKey:@"split"];
+            [self letGo];
+        }
         [self settleAfter:0];
         return;
     }
-    // The time after which AppKit's press gesture takes a press for more than a click.
-    const BOOL tapped = held < NSEvent.doubleClickInterval;
     if (kTouchKeys[key].usage == kTouchCapsLock && held < kCapsLockHold)
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((kCapsLockHold - held) * NSEC_PER_SEC)), dispatch_get_main_queue(),
                        ^{ [self up:key tapped:tapped]; });
@@ -317,8 +392,19 @@ static Keyboard *keyboard;
     [self redraw:key from:before];
 }
 
+// As a real keyboard would: what the shortcut does stays the user's to set.
+- (void)takeScreenshot {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (!session || [session[@"CGSSessionScreenIsLocked"] boolValue]) return;  // there they are erhai-osk's
+    [self letGo];
+    TouchReport reports[4];
+    touch_shortcut(0x0a, 0x20, reports);  // left Shift and Command, and 3
+    for (unsigned i = 0; i < 4; ++i)
+        IOHIDUserDeviceHandleReportWithTimeStamp(device, mach_absolute_time(), (const uint8_t *)&reports[i], sizeof(TouchReport));
+}
+
 - (void)letGo {
-    [keys forgetFingers];
+    for (KeyView *view in views) [view forgetFingers];
     [self send:touch_release(&state)];
     [self relabel];
 }
@@ -328,15 +414,17 @@ static Keyboard *keyboard;
         [self relabel];
         return;
     }
-    const TouchRect r = touch_rect(key, (float)keys.bounds.size.width, (float)keys.bounds.size.height);
-    [keys setNeedsDisplayInRect:NSMakeRect(r.x, r.y, r.w, r.h)];
+    for (KeyView *view in views) {
+        const TouchRect r = touch_rect(key, view.part, (float)view.bounds.size.width, (float)view.bounds.size.height);
+        [view setNeedsDisplayInRect:NSMakeRect(r.x, r.y, r.w, r.h)];
+    }
 }
 
 - (void)relabel {
     const uint8_t down = state.now.modifiers;
     // Bits 1 and 5, 2 and 6: the left and right shift and option.
     legends = legendsWith((down & 0x22 ? shiftKey : 0) | (down & 0x44 ? optionKey : 0) | (capsLock ? alphaLock : 0));
-    keys.needsDisplay = YES;
+    for (KeyView *view in views) view.needsDisplay = YES;
 }
 
 - (BOOL)isOn:(unsigned)key {
@@ -354,15 +442,28 @@ static Keyboard *keyboard;
 // one a script launches a running application with, makes AppKit look. A tap ends before the press gesture takes it for more than
 // a click, most of them long before that.
 - (void)touchedElsewhere {
-    for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)])
+    erhai_osk_pressed(&rise, false);
+    if (rise.up != shown) [self settleAfter:0];
+    if (rise.mode != ERHAI_OSK_AUTO) return;
+    IMKInputController *controller = focus;
+    const BOOL asks = !rise.up && rise.text;
+    const NSRange before = asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0);
+    for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)]) {
+        ++looks;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            --self->looks;
             const pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
             NSAppleEventDescriptor *nothing = [NSAppleEventDescriptor
                 appleEventWithEventClass:kASAppleScriptSuite eventID:kASLaunchEvent
                         targetDescriptor:[NSAppleEventDescriptor descriptorWithProcessIdentifier:front]
                                 returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
             [nothing sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract timeout:0 error:nil];
+            if (!asks || self->rise.up || self->focus != controller) return;
+            const NSRange now = controller.client.selectedRange;
+            erhai_osk_looked(&self->rise, now.length, !NSEqualRanges(now, before), !controller.client.length);
+            if (self->rise.up) [self settleAfter:0];
         });
+    }
 }
 
 - (void)enter:(id)controller client:(id<IMKTextInput>)client {
@@ -370,13 +471,12 @@ static Keyboard *keyboard;
     // The client is still busy with the focus change it reports.
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->focus != controller) return;
-        // Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to select a file by its name.
-        self->takesText = client.length != INT_MAX &&
-                          ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"];
         self->caret = NSZeroRect;
         [client attributesForCharacterIndex:0 lineHeightRectangle:&self->caret];
-        self->choice = kNoChoice;
-        [self settleAfter:0];
+        // Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to select a file by its name.
+        erhai_osk_focused(&self->rise, client.length != INT_MAX &&
+                          ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"]);
+        [self settleAfter:self->rise.up ? 0 : kNextField];
     });
 }
 
@@ -384,25 +484,38 @@ static Keyboard *keyboard;
     // The next client may enter before this one leaves.
     if (focus != controller) return;
     focus = nil;
-    takesText = NO;
     caret = NSZeroRect;
-    [self settleAfter:kNextField];
+    erhai_osk_focused(&rise, false);
+    [self settleAfter:rise.up ? 0 : kNextField];
 }
 
 - (void)toggle {
-    choice = shown ? kLower : kRaise;
+    rise.up = !rise.up;
     [self settleAfter:0];
 }
 
-- (void)lock {
-    locked = YES;
+- (void)readMode {
+    uint64_t asked = 0;
+    notify_get_state(modeToken, &asked);
+    erhai_osk_set_mode(&rise, (enum ErhaiOskMode)(asked & ERHAI_OSK_MODE_BITS));
     [self letGo];
     [self settleAfter:0];
+    // The slide up, and the lock screen's own coming.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self tellSeen]; });
 }
 
-- (void)unlock {
-    locked = NO;
-    [self settleAfter:0];
+// To erhai-osk, which takes the system's keyboard for one that does not show: the window list is in order from the front.
+- (void)tellSeen {
+    uint64_t asked = 0;
+    notify_get_state(modeToken, &asked);
+    if (rise.mode != ERHAI_OSK_ALWAYS || rise.mode != (asked & ERHAI_OSK_MODE_BITS)) return;
+    for (NSDictionary *window in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID))) {
+        if ([window[(__bridge id)kCGWindowOwnerName] isEqual:@"loginwindow"]) return;
+        if ([window[(__bridge id)kCGWindowNumber] integerValue] != panels[0].windowNumber) continue;
+        notify_set_state(seenToken, asked);
+        notify_post([NSString stringWithFormat:@ERHAI_OSK_SEEN_FORMAT, getuid()].UTF8String);
+        return;
+    }
 }
 
 - (void)screenChanged {
@@ -414,46 +527,62 @@ static Keyboard *keyboard;
     NSScreen *screen = nil;
     for (NSScreen *s in NSScreen.screens)
         if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
-    const BOOL raise = screen && !locked && (choice == kNoChoice ? takesText : choice == kRaise);
+    const BOOL raise = screen && rise.up;
     if (raise) {
         NSRect place = screen.frame;
-        place.size.height = touch_height((float)place.size.width, (float)place.size.height);
-        // A caret may have no width, and then intersects nothing.
-        atTop = !NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place);
+        const CGFloat across = place.size.width, tall = place.size.height;
+        const BOOL halves = split && across > tall;
+        place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
+        // Not over the password, which is in the lower half. A caret may have no width, and then intersects nothing.
+        atTop = rise.mode == ERHAI_OSK_ALWAYS ||
+                (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place));
         if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
-        [panel setFrame:place display:YES];
+        views[0].part = halves ? kTouchLeftHalf : kTouchWhole;
+        views[1].part = kTouchRightHalf;
+        if (halves) place.size.width = tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;
+        [panels[0] setFrame:place display:YES];
+        place.size.width = tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
+        place.origin.x = NSMaxX(screen.frame) - place.size.width;
+        [panels[1] setFrame:place display:YES];
+        if (shown && !halves) [panels[1] orderOut:nil];
+        else if (shown) [panels[1] orderFrontRegardless];
     }
     if (raise == shown) return;
     shown = raise;
 
-    CALayer *layer = keys.layer;
-    const CGFloat below = layer.superlayer.contentsAreFlipped ? panel.frame.size.height : -panel.frame.size.height;
-    const CGFloat away = atTop ? -below : below;
-    CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
-    slide.fromValue = [layer animationForKey:@"slide"] ? [layer.presentationLayer valueForKeyPath:slide.keyPath] : @(shown ? away : 0);
-    slide.toValue = @(shown ? 0 : away);
-    slide.duration = NSAnimationContext.currentContext.duration;
-    slide.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-    slide.beginTime = [layer convertTime:CACurrentMediaTime() fromLayer:nil] + delay;
-    slide.fillMode = kCAFillModeBoth;
-    slide.removedOnCompletion = shown;
-    slide.delegate = self;
-    [layer addAnimation:slide forKey:@"slide"];
-    // Before the slide is there, the window would show the keyboard already up.
-    if (shown) [panel orderFrontRegardless];
+    for (KeyView *view in views) {
+        CALayer *layer = view.layer;
+        const CGFloat height = view.frame.size.height, below = layer.superlayer.contentsAreFlipped ? height : -height;
+        const CGFloat away = atTop ? -below : below;
+        CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+        slide.fromValue = [layer animationForKey:@"slide"] ? [layer.presentationLayer valueForKeyPath:slide.keyPath] : @(shown ? away : 0);
+        slide.toValue = @(shown ? 0 : away);
+        slide.duration = NSAnimationContext.currentContext.duration;
+        slide.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        slide.beginTime = [layer convertTime:CACurrentMediaTime() fromLayer:nil] + delay;
+        slide.fillMode = kCAFillModeBoth;
+        slide.removedOnCompletion = shown;
+        slide.delegate = self;
+        [layer addAnimation:slide forKey:@"slide"];
+        // Before the slide is there, the window would show the keyboard already up.
+        if (shown && (view == views[0] || views[0].part == kTouchLeftHalf)) [view.window orderFrontRegardless];
+    }
 }
 
 - (void)animationDidStop:(CAAnimation *)slide finished:(BOOL)finished {
     (void)finished;
     // Only the slide down stays when it is over.
     if (slide.removedOnCompletion || shown) return;
-    [panel orderOut:nil];
-    [keys.layer removeAnimationForKey:@"slide"];
+    for (KeyView *view in views) {
+        [view.window orderOut:nil];
+        [view.layer removeAnimationForKey:@"slide"];
+    }
     [self letGo];
 }
 @end
 
-// Where the running keyboard has its keys, in points from the top left corner of the main display, for a test to touch them.
+// Where the running keyboard has its keys, in points from the top left corner of the main display, for a test to touch them. The
+// halves are two windows.
 static int printLayout(void) {
     CGDirectDisplayID displays[8];
     uint32_t count = 0;
@@ -465,21 +594,25 @@ static int printLayout(void) {
                CGDisplayRotation(displays[i]));
     }
     NSArray *plain = legendsWith(0), *shifted = legendsWith(shiftKey);
+    unsigned found = 0;
+    CGRect at[2] = {CGRectZero, CGRectZero};
     for (NSDictionary *window in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID))) {
         const pid_t owner = [window[(__bridge id)kCGWindowOwnerPID] intValue];
-        if ([window[(__bridge id)kCGWindowLayer] intValue] != kCGAssistiveTechHighWindowLevel ||
-            ![[NSRunningApplication runningApplicationWithProcessIdentifier:owner].bundleIdentifier isEqual:@TOUCH_KEYBOARD_ID])
-            continue;
-        CGRect at = CGRectZero;
-        CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge id)kCGWindowBounds], &at);
-        printf("keyboard %g %g %g %g\n", at.origin.x, at.origin.y, at.size.width, at.size.height);
+        if (found < 2 && [window[(__bridge id)kCGWindowLayer] intValue] == kCGAssistiveTechHighWindowLevel &&
+            [[NSRunningApplication runningApplicationWithProcessIdentifier:owner].bundleIdentifier isEqual:@TOUCH_KEYBOARD_ID])
+            CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge id)kCGWindowBounds], &at[found++]);
+    }
+    for (unsigned i = 0; i < found; ++i) {
+        const TouchPart part = found == 1 ? kTouchWhole : at[i].origin.x < at[1 - i].origin.x ? kTouchLeftHalf : kTouchRightHalf;
+        printf("keyboard %g %g %g %g\n", at[i].origin.x, at[i].origin.y, at[i].size.width, at[i].size.height);
         for (unsigned key = 0; key < kTouchKeyCount; ++key) {
-            const TouchRect r = touch_rect(key, (float)at.size.width, (float)at.size.height);
-            printf("key %#x %.1f %.1f %s %s\n", kTouchKeys[key].usage, at.origin.x + r.x + r.w / 2, at.origin.y + r.y + r.h / 2,
+            const TouchRect r = touch_rect(key, part, (float)at[i].size.width, (float)at[i].size.height);
+            if (!r.w) continue;
+            printf("key %#x %.1f %.1f %s %s\n", kTouchKeys[key].usage, at[i].origin.x + r.x + r.w / 2, at[i].origin.y + r.y + r.h / 2,
                    [plain[key] UTF8String], [shifted[key] UTF8String]);
         }
-        return 0;
     }
+    if (found) return 0;
     puts("keyboard hidden");
     return 1;
 }
@@ -487,6 +620,9 @@ static int printLayout(void) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 2 && !strcmp(argv[1], "--layout")) return printLayout();
+        // launchd starts it, and the text input system may have before: the second waits here, to take over when the first ends.
+        NSString *lock = [NSTemporaryDirectory() stringByAppendingPathComponent:@TOUCH_KEYBOARD_ID];
+        open(lock.fileSystemRepresentation, O_CREAT | O_EXLOCK | O_CLOEXEC, 0600);
         [NSApplication sharedApplication];
         keyboard = [Keyboard new];
         [NSApp run];

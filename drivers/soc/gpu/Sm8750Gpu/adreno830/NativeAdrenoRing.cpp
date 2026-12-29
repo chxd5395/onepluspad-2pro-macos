@@ -75,9 +75,12 @@ IOReturn NativeAdrenoRing::poison()
  * ring (the device goes to recovery). The status is not cleared between tries, as in KGSL and Linux. */
 IOReturn NativeAdrenoRing::writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped)
 {
+    /* Each half on its own (gen8_fenced_write, a6xx_fenced_write): the first can wake GX and be lost, and the second arrive. */
+    if(words>1)if(const IOReturn status=writeFenced(reg,uint32_t(value),1,dropped))return status;
+    reg+=words-1;value>>=32*(words-1);
     ++wptr_.writes;
     for(uint32_t tries=0;;++tries) {
-        for(unsigned i=0;i<words;++i)if(io_.write32(io_.cookie,reg+i,uint32_t(value>>(32*i))))return poison();
+        if(io_.write32(io_.cookie,reg,uint32_t(value)))return poison();
         if(!io_.fence_status)return kIOReturnSuccess;
         uint32_t status=0;
         if(io_.barrier(io_.cookie) || io_.fence_status(io_.fence_cookie,0,&status))return poison();

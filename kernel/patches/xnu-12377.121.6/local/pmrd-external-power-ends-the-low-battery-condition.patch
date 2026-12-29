@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:59:25 +0800
+Subject: [PATCH] pmrd: external power ends the low battery condition
+
+A power emergency sets lowBatteryCondition, asks for sleep, and only the end of
+that sleep clears the condition. If the sleep did not complete, every request to
+turn the display on was refused from then on, also with a charger connected: the
+tablet stayed dark until a forced restart. The condition now ends when external
+power arrives as well.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 2f56053..b32e8b6 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -9086,6 +9086,11 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+ 		acAdaptorConnected = (0 != (msg & kIOPMSetValue));
+ 		msg &= ~(kIOPMSetACAdaptorConnected | kIOPMSetValue);
+ 
++		if (acAdaptorConnected) {
++			// Its other end is the sleep it asks for, which may not have come.
++			lowBatteryCondition = false;
++		}
++
+ 		// Tell CPU PM
+ 		informCPUStateChange(kInformAC, !acAdaptorConnected);
+ 

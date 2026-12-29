@@ -361,8 +361,7 @@ class LocalFastboot:
             self.erase(args[1])
         elif 'flash' in args:
             self.flash(args[-2], args[-1])
-        elif args[0] != 'reboot':
-            # The setup server restarts the tablet once the user has seen the result.
+        elif args[0] != 'reboot':   # the setup server restarts the tablet once the user has seen the result
             raise ValueError('Not available on the tablet: fastboot ' + args[0])
         return ''
 

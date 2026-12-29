@@ -23,6 +23,9 @@ constexpr bool isMdssWord(uint64_t pa)
 }
 
 constexpr uint32_t kFormatFrameMask = 3u << 30, kFormatFrameUbwc = 2u << 30;   // SRC_FORMAT
+// SRC_FORMAT: ten bits a colour and two of alpha, whatever the fields of each channel say (dpu_hw_sspp.c, MSM_FORMAT_IS_DX). All
+// compressed frames have them (SurfacePixels.h), and the pingpong blocks' dither makes the panel's eight of them.
+constexpr uint32_t kFormatTenBit = 1u << 14;
 constexpr uint32_t kOpModeDecompress = 1;                                       // SRC_OP_MODE
 constexpr uint32_t kErrorClear = 1u << 31;                                      // UBWC_ERROR_STATUS
 // The unpack order is R, G, B, A, the only one the decoder knows.

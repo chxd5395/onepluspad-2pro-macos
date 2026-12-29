@@ -63,14 +63,12 @@ struct A830SmmuFault {
     uint8_t cb;
     uint8_t polled;                   /* 1: found by poll(), not by the interrupt */
     uint8_t sampled;                  /* 1: the interrupt read the ring's fences below before anything else (platform.fences) */
-    uint32_t completed,issued;        /* the completed fence and the last one issued then: the jobs in flight at the fault (M14 P0) */
+    uint8_t ring;                     /* software ring selected at IRQ entry */
+    uint32_t completed,issued;        /* separate reads, not proof of which job faulted */
 };
 enum : unsigned {A830SmmuFaultRing=32};
-/* One fault in a log line (the bottom half's sink, the first A830SmmuFaultLines of a boot of the GPU's bank and of the others', adreno830_status_diag_lines:
- * nothing in a log counts CB2's faults, so whether it has harmless ones is unknown and they must not use up the lines): the pf counts of the meter line
- * cannot tell a high address word lost from a mapping past its window or a page never mapped, FAR does, and without it a fault past 4 GiB would take
- * another boot. "gpu fault cb<n> far 0x<far> fsr 0x<fsr> syn 0x<fsynr0> 0x<fsynr1> sid 0x<sid>", at most 90 characters. */
-enum : unsigned {A830SmmuFaultLines=8,A830SmmuFaultLineBytes=92};
+/* First faults of a boot. Sm8750Gpu.cpp RingBytes includes the "gpu " prefix and the terminator. */
+enum : unsigned {A830SmmuFaultLines=8,A830SmmuFaultLineBytes=160};
 static inline void A830SmmuFaultLine(char *line,const A830SmmuFault &fault)
 {
     unsigned at=0;
@@ -93,6 +91,11 @@ static inline void A830SmmuFaultLine(char *line,const A830SmmuFault &fault)
     text(" fsr");hex(fault.fsr);
     text(" syn");hex(fault.fsynr0);hex(fault.fsynr1);
     text(" sid");hex(fault.sid);
+    if(fault.sampled) {
+        text(" ring");hex(fault.ring);
+        text(" completed");hex(fault.completed);
+        text(" issued");hex(fault.issued);
+    }
     line[at]=0;
 }
 /* Steps of 4.5.3/4.5.4 the failure record and the status page use. */
@@ -125,9 +128,8 @@ struct A830SmmuPlatform {
     void (*fault_notify)(void *cookie);
     /* CP_SMMU_APERTURE_ID for a bank (Sm8750ScmSetGpuSmmuAperture); x0 out. Null: grantAperture records "not run". */
     int (*aperture)(void *cookie,uint32_t context_bank,int64_t *x0);
-    /* Optional (M14 P0): the ring's completed fence (memptrs + 4) and the last fence issued, read lock-free at the top of contextIrq,
-     * so the bottom half can name the jobs that were in flight at the fault. Interrupt context: loads only. Null: faults carry none. */
-    void (*fences)(void *cookie,uint32_t *completed,uint32_t *issued);
+    /* Optional GPU bank sample at IRQ entry. Loads only. False until the ring is attached. */
+    bool (*fences)(void *cookie,A830SmmuFault &fault);
 };
 struct A830SmmuConfig {
     const ArmSmmu4KIo *io;            /* the whole 0x40000-byte window */
@@ -195,7 +197,7 @@ private:
     int streamIndex(const A830SmmuStream &stream) const;
     IOReturn tlbSyncAt(uint32_t cb_offset);
     IOReturn stopBank(unsigned cb);
-    void recordFault(Bank &bank,uint32_t fsr,bool polled,bool sampled=false,uint32_t completed=0,uint32_t issued=0);
+    void recordFault(Bank &bank,uint32_t fsr,A830SmmuFault &fault);
     bool pushFault(const A830SmmuFault &fault);
     void noteSticky(unsigned cb,uint32_t fsr);
     void stormGuard(Bank &bank,bool progress);
@@ -264,7 +266,7 @@ public:
     /* 4.12.3 (context = the Bank): FSR & 0xC00001FE == 0 returns; a bank not yet enabled only writes FSR back; otherwise FAR,
      * FSYNR0/1, the SID from CBFRSYNRA go to the fault ring, FSR is written back, RESUME = 1 if FSR.SS, smmu_faults += 1 and the
      * platform's fault_notify runs. 64 handlings in a row without progress clear SCTLR.CFIE, disable the SPI, set irq_off. Before
-     * any register read it takes the ring's fences (platform.fences, when bound) for the fault record (sampled). */
+     * any register read on the GPU bank it asks platform.fences, when bound, for an IRQ sample. */
     static void contextIrq(void *context);
     /* 4.12.3 (context = the A830Smmu; written, not attached in the first version): records sGFSR/sGFSYNR0-2/sGFAR, writes
      * back. */

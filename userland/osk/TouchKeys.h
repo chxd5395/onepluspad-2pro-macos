@@ -57,6 +57,13 @@ static inline bool touch_is_symbol(unsigned key) {
     return usage >= kTouchGlobe || (usage >= kTouchRight && usage <= kTouchUp);
 }
 
+// What one window shows: the whole keyboard, or the half within reach of one thumb.
+typedef enum { kTouchWhole, kTouchLeftHalf, kTouchRightHalf } TouchPart;
+// The quarters of each row that are the left half's: 6|7, T|Y, G|H, B|N, and within the space bar, which both have.
+static const uint8_t kTouchCut[kTouchRows] = {32, 30, 31, 33, 32};
+// Where in a row the part begins, and how wide it is with its widest row.
+static const uint8_t kTouchPartStart[] = {0, 0, 30}, kTouchPartQuarters[] = {kTouchRowQuarters, 33, 34};
+
 // Letter keys are square, on a screen so wide that the keyboard would take more than two fifths of its height lower.
 static inline float touch_height(float width, float screenHeight) {
     const float square = width * (4 * kTouchRows) / kTouchRowQuarters;
@@ -67,20 +74,27 @@ typedef struct {
     float x, y, w, h;
 } TouchRect;
 
-// From the top left corner of a keyboard of that size. The keys cover it without a gap: a touch between two legends still counts.
-static inline TouchRect touch_rect(unsigned key, float width, float height) {
-    unsigned before = 0;
-    for (unsigned i = key; i-- > 0 && kTouchKeys[i].row == kTouchKeys[key].row;) before += kTouchKeys[i].quarters;
-    const float x = width * before / kTouchRowQuarters, end = width * (before + kTouchKeys[key].quarters) / kTouchRowQuarters;
-    const float y = height * kTouchKeys[key].row / kTouchRows, bottom = height * (kTouchKeys[key].row + 1) / kTouchRows;
+// From the top left corner of a part of that size; without width when the key is the other half's. The keys cover their row
+// without a gap: a touch between two legends still counts.
+static inline TouchRect touch_rect(unsigned key, TouchPart part, float width, float height) {
+    const unsigned row = kTouchKeys[key].row, start = kTouchPartStart[part];
+    const unsigned low = part == kTouchRightHalf ? kTouchCut[row] : 0u, high = part == kTouchLeftHalf ? kTouchCut[row] : 0u + kTouchRowQuarters;
+    unsigned from = 0;
+    for (unsigned i = key; i-- > 0 && kTouchKeys[i].row == row;) from += kTouchKeys[i].quarters;
+    unsigned to = from + kTouchKeys[key].quarters;
+    if (from < low) from = low;
+    if (to > high) to = high;
+    if (from >= to) from = to = start;
+    const float x = width * (from - start) / kTouchPartQuarters[part], end = width * (to - start) / kTouchPartQuarters[part];
+    const float y = height * row / kTouchRows, bottom = height * (row + 1) / kTouchRows;
     const TouchRect r = {x, y, end - x, bottom - y};
     return r;
 }
 
-// The key at a point, kTouchKeyCount outside the keyboard.
-static inline unsigned touch_hit(float x, float y, float width, float height) {
+// The key at a point, kTouchKeyCount where there is none.
+static inline unsigned touch_hit(float x, float y, TouchPart part, float width, float height) {
     for (unsigned key = 0; key < kTouchKeyCount; ++key) {
-        const TouchRect r = touch_rect(key, width, height);
+        const TouchRect r = touch_rect(key, part, width, height);
         if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return key;
     }
     return kTouchKeyCount;
@@ -160,8 +174,13 @@ static inline TouchReports touch_down(TouchState *s, unsigned key) {
     if (s->taken) touch_unlatch(s, &out);
     if (modifier) {
         if (again) return out;
-        if (s->latched & modifier) s->spent |= modifier;
-        else s->spent &= ~modifier;
+        if (s->latched & modifier) {
+            s->spent |= modifier;
+            // A second press to the system as well: it counts them (Control twice for Dictation).
+            touch_set(s, &s->now.modifiers, modifier, false, &out);
+        } else {
+            s->spent &= ~modifier;
+        }
         s->latched &= ~modifier;
         touch_set(s, &s->now.modifiers, modifier, true, &out);
         return out;
@@ -188,6 +207,13 @@ static inline TouchReports touch_up(TouchState *s, unsigned key, bool tapped) {
         touch_set(s, &s->now.modifiers, modifier, false, &out);
     }
     return out;
+}
+
+// A shortcut: the modifiers down, the key down and up, the modifiers up.
+static inline void touch_shortcut(uint8_t modifiers, uint8_t usage, TouchReport out[4]) {
+    memset(out, 0, 4 * sizeof(out[0]));
+    out[0].modifiers = out[1].modifiers = out[2].modifiers = modifiers;
+    out[1].keys[usage / 8] = (uint8_t)(1u << usage % 8);
 }
 
 // Every key up, whatever still touches them.

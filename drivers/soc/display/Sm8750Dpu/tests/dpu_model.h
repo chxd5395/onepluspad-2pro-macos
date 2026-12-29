@@ -5,6 +5,7 @@
 //     VSYNC_PERIOD_F0 is a shadow taken at a CTL INTF flush;
 //   - the CTL: FLUSH bits latch at INTF1's frame start. A stopped CTL consumes a route change after SW_RESET and START.
 //   - the DSPPs' PCC words: shadows taken at a CTL DSPP flush (CTL_DSPP_n_FLUSH bit 4);
+//   - the pipes' UCSC words: shadows taken at a CTL flush of the pipe's bit; VIG0 and VIG1 scan;
 //   - each DSI controller's video TOTAL with its timing shadow (DB mode, flush) at one of the two candidate places (DbHw), latched at
 //     its INTF's frame start; a frame whose DSI and INTF totals differ, or a TOTAL that changes inside a frame, is a glitch and sets
 //     the INTF's underrun bit in DPU TOP0 (cleared by INTR_CLEAR);
@@ -49,6 +50,7 @@ struct Dpu {
   bool engineStuck[2] = {false, false}; // EN = 0 does not stop INTF1 / INTF2
   bool engineDead[2] = {false, false};  // EN = 1 does not start it
   bool flushStuck = false;              // CTL_FLUSH never latches
+  uint32_t flushHeld = 0;               // CTL_FLUSH bits that never clear
   uint64_t dropStore = 0;               // an accepted store whose hardware read-back does not change
   uint32_t dropValue = 0;
   unsigned dropCount = 0;
@@ -88,6 +90,7 @@ struct Dpu {
   uint32_t latchedMaster = kDsiIntfMaster;
   uint64_t ctlResetDoneNs = 0;
   uint32_t pccShadow[4][13] = {}, pccActive[4][13] = {};
+  uint32_t ucscActive[kPipeCount][2][kUcscWords] = {};
   uint32_t topStatus = 0;
   struct Half {
     bool displayOn = true, sleeping = false;
@@ -106,6 +109,7 @@ struct Dpu {
     regs[ctlReg(0, kCtlIntfActive)] = 0x6;
     regs[ctlReg(0, kCtlIntfMaster)] = 0x2;
     regs[ctlReg(0, kCtlLayerActive)] = 0x3;
+    regs[ctlReg(0, kCtlFetchActive)] = 0x30000;
     for (unsigned i = 1; i <= 2; ++i) {
       regs[intfReg(i, kIntfEn)] = 1;
       regs[intfReg(i, kIntfHsyncCtl)] = kHtotal << 16 | 16;
@@ -149,7 +153,12 @@ struct Dpu {
       for (unsigned d = 0; d < 4; ++d)
         if (dsppFlush[d] & kDsppFlushPcc)
           for (unsigned k = 0; k < 13; ++k) pccActive[d][k] = pccShadow[d][k];
-    ctlFlush = ctlIntfFlush = 0;
+    for (unsigned p = 0; p < kPipeCount; ++p)
+      if ((ctlFlush >> kPipes[p].flushBit) & 1u)
+        for (unsigned r = 0; r < 2; ++r)
+          for (unsigned k = 0; k < kUcscWords; ++k) ucscActive[p][r][k] = regs[ucscReg(p, r, k)];
+    ctlFlush &= flushHeld;
+    ctlIntfFlush = 0;
     for (unsigned &f : dsppFlush) f = 0;
   }
   void checkFrame(unsigned i)

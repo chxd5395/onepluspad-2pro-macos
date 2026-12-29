@@ -30,8 +30,8 @@ void testPlug()
 
   const Sm8750DpDisplay &s = r.m.shown;
   CHECK(std::string(s.vendor) == "TST" && std::string(s.name) == "UHD 60" && s.serial == 7 && s.widthMm == 600 && s.heightMm == 340);
-  CHECK(s.count == 3 && !s.current && s.modes[0].timing == dpuTiming(kTest2160p60) && s.modes[0].refresh == kTest2160p60.refresh16_16);
-  CHECK(s.modes[1].timing == dpuTiming(kTest1440p60) && s.modes[1].refresh == kTest1440p60.refresh16_16 && s.modes[2].timing.width == 1920);
+  CHECK(s.count == 3 && !s.current && s.modes[0].timing == dpuTiming(kRb2160p60) && s.modes[0].refresh == kRb2160p60.refresh16_16);
+  CHECK(s.modes[1].timing == dpuTiming(kRb1440p60) && s.modes[1].refresh == kRb1440p60.refresh16_16 && s.modes[2].timing.width == 1920);
   CHECK(s.modes[0].id == 1000 && s.modes[2].id == 1002);
 
   CHECK(r.run().empty());
@@ -109,7 +109,7 @@ void testWide()
     CHECK(m.id == 1000 + i && m.timing.width == (i == 2 ? 1920u : 3840u));
     r.d.mode = m.timing;
     r.run();
-    CHECK(r.m.scanned == r.d.mode && r.m.shown.current == i);
+    CHECK(r.m.scanned == m.timing && r.m.shown.current == i);
   }
   r.d.mode = wide;
   r.run();
@@ -124,7 +124,6 @@ void testWide()
   auto interlaced = kHd60;
   interlaced[17] |= 0x80;
   r.m.edid = makeEdid(interlaced, {block});
-  r.d.mode = {};
   r.port(true, false, 3);
   CHECK((r.run() == Log{"hold", "power", "start 5120", "plugged"}));
   CHECK(r.m.shown.count == 1 && r.m.scanned.width == 5120 && bus());
@@ -161,7 +160,7 @@ void testUncompressedStays()
       if (b.count == a.count) continue;
       able.d.mode = b.modes[a.count].timing;
       able.run();
-      CHECK(able.m.scannedDsc.slices && able.m.scanned == able.d.mode);
+      CHECK(able.m.scannedDsc.slices && able.m.scanned == b.modes[a.count].timing);
       able.d.mode = plain.d.mode = a.modes[a.current].timing;
       able.run();
       plain.m.linkLost = true;   // trained once more, too
@@ -176,6 +175,30 @@ void testUncompressedStays()
         if (at.first == DpBlock::Dp && at.second >= kLink && at.second != kLink + kLinkFlush && at.second != kLink + kLinkLevels && !pps)
           CHECK(value == plain.m.reg(at.first, at.second));
       }
+    }
+  }
+}
+
+// Both CTA picture aspects describe one 4K120 raster. A YCbCr 4:2:0-only block does not offer it in RGB.
+void testCta4k120()
+{
+  constexpr Block y420{2, 3, 7, 0, 0xe2, 0x0e, 118};
+  for (const auto &cta : {Block{2, 3, 6, 0, 0x41, 118}, Block{2, 3, 6, 0, 0x41, 120}, Block{2, 3, 7, 0, 0x42, 118, 120}, y420}) {
+    for (bool dsc : {false, true}) {
+      Rig r;
+      r.m.edid = makeEdid(kUhd60, {cta});
+      if (dsc) r.m.dsc = kDsc12;
+      r.port(true, false, 3);   // four lanes carry 4K60 uncompressed
+      CHECK(r.run() == kUp && !r.m.shown.current && r.m.scanned.pixelKhz == 594000 && !r.m.scannedDsc.slices);
+      if (!dsc || cta == y420) {
+        CHECK(r.m.shown.count == 1);
+        continue;
+      }
+      CHECK(r.m.shown.count == 2 && r.m.shown.modes[1].refresh == 120u << 16);
+      r.d.mode = r.m.shown.modes[1].timing;
+      r.run();
+      constexpr Sm8750DpuTiming uhd120{3840, 176, 88, 296, 2160, 8, 10, 72, 1188000, false, false};
+      CHECK(r.m.scanned == uhd120 && r.m.scannedDsc.slices == 4 && r.m.fecReady && r.m.dscOn);
     }
   }
 }
@@ -208,7 +231,6 @@ void testCompressed()
 
   // Without the sink's error correction, or on a cable that carries less, the display runs as it did, and offers what it did.
   for (const bool cable : {false, true}) {
-    r.d.mode = {};
     r.m.corrects = true;
     r.m.goodRate = kDpHbr3Khz;
     r.port(true);
@@ -274,7 +296,6 @@ void testModes()
   r.awake = true;
   CHECK((r.run() == Log{"hold", "power", "start 2560", "unplugged", "plugged"}) && r.m.shown.serial == 8 && r.m.shown.current == 1);
   // It does not outlive a plug.
-  r.d.mode = {};
   r.port(false);
   r.run();
   r.port(true);
@@ -481,7 +502,6 @@ void testModeAdmission()
   replug(4);
   CHECK(!r.m.lostEdid && r.out.status() == Hotplug::BadEdid && !r.m.announced);
   r.m.edid[127] ^= 1;
-  r.d.mode = {};
 
   r.m.goodLanes = 2;
   r.m.goodRate = kDpHbrKhz;
@@ -765,7 +785,6 @@ void testSound()
   r.port(false);
   CHECK(r.run() == Log{"sound none"} + kDown);
   r.m.off();
-  r.d.mode = {};
 
   // Four lanes of HBR; another display found after a sleep; a driver of the sound that comes late.
   r.m.goodRate = kDpHbr2Khz;
@@ -788,20 +807,113 @@ void testSound()
   CHECK(r.run() == Log{"sound ready"});
 }
 
+// Whichever way a pass ends, it answers the mode asked for before it, once, with what the display runs in.
+void testAnswers()
+{
+  const Sm8750DpuTiming none{}, uhd = dpuTiming(kRb2160p60), qhd = dpuTiming(kRb1440p60);
+  const auto answers = [&](Rig &r, const Log &log, const Sm8750DpuTiming &runs) {
+    r.m.log.clear();
+    r.m.passes = 0;
+    r.ask(qhd);
+    r.pass();
+    CHECK(r.m.log == log && r.m.passes == 1 && r.m.answered == r.d.asked && r.m.running == runs);
+  };
+  const auto plugged = [](Rig &r) {
+    r.port(true);
+    CHECK(r.run() == kUp);
+  };
+  {
+    Rig r;
+    answers(r, {}, none);   // no display
+    r.m.silent = true;
+    r.port(true);
+    answers(r, {"hold", "power", "power off", "release"}, none);   // one that says nothing
+    answers(r, {}, none);   // and still does not
+  }
+  {
+    Rig r;
+    r.m.holdFails = true;
+    r.port(true);
+    answers(r, {"hold"}, none);   // the display subsystem is not up
+    r.d.client = false;
+    answers(r, {}, none);         // no one to show it to
+  }
+  {
+    Rig r;
+    plugged(r);
+    answers(r, {"stop", "start 2560", "plugged"}, qhd);
+    answers(r, {}, qhd);
+    r.port(false);
+    answers(r, kDown, none);      // pulled
+  }
+  for (const bool system : {false, true}) {
+    Rig r;
+    plugged(r);
+    bool &awake = system ? r.awake : r.d.on;
+    awake = false;
+    answers(r, {"stop", "power off", "release", "plugged"}, qhd);   // it goes to sleep, and is to wake in the mode
+    r.m.off();
+    CHECK(r.m.shown.current == 1);
+    awake = true;
+    CHECK((r.run() == Log{"hold", "power", "start 2560", "plugged"}) && r.m.running == qhd);
+  }
+  {
+    Rig r;   // it wakes in the mode before when the one chosen asleep does not start
+    plugged(r);
+    r.d.on = false;
+    answers(r, {"stop", "power off", "release", "plugged"}, qhd);
+    r.d.on = true;
+    r.m.refused = 2560;
+    CHECK((r.run() == Log{"hold", "power", "start 2560", "start 3840", "unplugged", "plugged"}) && r.m.running == uhd &&
+          !r.m.shown.current);
+    CHECK(r.run().empty());
+  }
+  {
+    Rig r;   // refused: the mode before runs on, and the display is plugged in anew without the one it refused
+    plugged(r);
+    const uint32_t offered = r.m.shown.count;
+    r.m.refused = 2560;
+    answers(r, {"stop", "start 2560", "start 3840", "unplugged", "plugged"}, uhd);
+    CHECK(r.run().empty() && r.m.announced && r.m.shown.count == offered - 1);
+    for (uint32_t i = 0; i < r.m.shown.count; ++i) CHECK(!(r.m.shown.modes[i].timing == qhd));
+    r.port(true, true);
+    CHECK(r.run().empty());
+    r.m.startFails = true;        // nor does the one before start any more
+    answers(r, {"stop", "start 2560", "start 3840", "unplugged"}, none);
+  }
+  {
+    Rig r;   // cut short: the pass that follows runs it
+    plugged(r);
+    r.m.dropAt = r.m.transfers + 3;
+    answers(r, {"stop", "power off", "release", "plugged"}, qhd);
+    CHECK(r.m.stale);
+    CHECK((r.run() == Log{"hold", "power", "start 2560", "plugged"}) && r.m.running == qhd);
+  }
+}
+
+// The test display: DpTestSink.h's answers, and not one AUX transfer.
 void testOpenLink()
 {
-  for (const DpExternalTiming *timing : {&kTest1440p60, &kTest2160p60}) {
-    Rig r;
-    r.out.test = timing;
-    CHECK((r.run() == Log{"hold", "power", "start " + std::to_string(timing->horizontal.active), "plugged", "sound ready"}));
-    CHECK(!r.m.transfers && r.m.scanned == dpuTiming(*timing) && r.m.shown.count == 1 && r.out.status() == Hotplug::Active);
-    CHECK(r.run().empty());
-    r.d.on = false;
-    CHECK((r.run() == Log{"sound silent", "stop", "power off", "release"}));
-    r.m.off();
-    r.d.on = true;
-    CHECK(r.run().size() == 5);
-  }
+  const Log up{"hold", "power", "start 3840", "plugged", "sound ready"};
+  Rig r;
+  r.out.test = true;
+  r.port(true);
+  CHECK(r.run() == up && r.m.scanned == dpuTiming(kRb2160p60) && r.out.status() == Hotplug::Active);
+  const Sm8750DpDisplay &s = r.m.shown;
+  CHECK(std::string(s.vendor) == "TST" && std::string(s.name) == "DisplayPort" && s.audio && s.count == 2 && !s.current);
+  CHECK(s.modes[1].timing == dpuTiming(kRb1440p60));
+  r.d.mode = s.modes[1].timing;
+  CHECK((r.run() == Log{"sound silent", "stop", "start 2560", "plugged", "sound ready"}) && s.current == 1);
+  r.d.on = false;
+  CHECK((r.run() == Log{"sound silent", "stop", "power off", "release"}));
+  r.m.off();
+  r.d.on = true;
+  CHECK((r.run() == Log{"hold", "power", "start 2560", "plugged", "sound ready"}));
+  r.port(false);
+  CHECK(r.run() == Log{"sound none"} + kDown);
+  r.m.off();
+  r.port(true);
+  CHECK(r.run() == up && !r.m.transfers);
 }
 
 }  // namespace
@@ -811,6 +923,7 @@ int main()
   testPlug();
   testWide();
   testUncompressedStays();
+  testCta4k120();
   testCompressed();
   testSidesAndLanes();
   testModes();
@@ -826,6 +939,7 @@ int main()
   testBesideUsb3();
   testPulled();
   testSound();
+  testAnswers();
   testOpenLink();
   std::puts("Sm8750Dp D6 handoff host tests: passed");
 }

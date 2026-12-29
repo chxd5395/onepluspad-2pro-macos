@@ -139,6 +139,22 @@ static void asleep()
     CHECK((rig.ran==Tags{1,2}) && !rig.rings.failed());
 }
 
+/* The GMU took GX while the CP was idle on one ring, and the next job is on another. */
+static void collapsed()
+{
+    Rig rig;
+    Client a(rig,"a"),server(rig,"server",true);
+    const auto aq=a.queue(),sq=server.queue();
+    rig.collapse();
+    a.submit(aq.handle,{{a.ib(1)}});
+    rig.run();
+    CHECK(rig.ran==Tags{1} && rig.changes==1);
+    rig.collapse();
+    server.submit(sq.handle,{{server.ib(2)}});
+    rig.run();
+    CHECK((rig.ran==Tags{1,2}) && rig.changes==2 && !rig.rings.failed());
+}
+
 /* What the CP writes, 10 s ahead of the CPU, against the moment it wrote it. */
 static void clocks()
 {
@@ -261,7 +277,7 @@ static void switching()
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    shares();desktop();stuckSwitches();ticks();asleep();clocks();switching();
+    shares();desktop();stuckSwitches();ticks();asleep();collapsed();clocks();switching();
     HostShutdown();
     if(!failures)std::puts("a830 rings: ok");
     return failures!=0;

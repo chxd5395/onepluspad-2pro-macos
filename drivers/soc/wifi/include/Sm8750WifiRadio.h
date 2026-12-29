@@ -15,23 +15,25 @@
 extern "C" {
 #endif
 
-#define SM8750_WIFI_AWDL_VERSION 1u
+#define SM8750_WIFI_AWDL_VERSION 2u
 #define SM8750_WIFI_AWDL_MAX_ACTION 2048u
 #define SM8750_WIFI_AWDL_MAX_TEMPLATE 2048u
 #define SM8750_WIFI_AWDL_MAX_PAYLOAD 1500u
+#define SM8750_WIFI_AWDL_MAX_SLOTS 32u
 // The PSF period an AWDL master keeps, in TU (OWL, seemoo-lab/owl src/state.c PSF_INTERVAL_MASTER_TU): the afPeriod of our
 // Synchronization Parameters TLV and the interval the sync template is sent at.
 #define SM8750_WIFI_AWDL_PSF_INTERVAL_TU 110u
 
 struct sm8750_wifi_awdl_config {
   uint32_t enabled;            // 0 = tear down AWDL VDEV deterministically, 1 = bring up / update
-  uint32_t master_channel;     // Primary social/master channel (e.g. 6, 44, 149)
-  uint32_t secondary_channel;  // Secondary channel (0 if unused)
+  uint32_t master_channel;     // the two social channels as the system set them (e.g. 6 and 149), 0 if unset
+  uint32_t secondary_channel;
   uint32_t sync_enabled;       // AWDL sync enabled (IOC 117)
   uint32_t presence_mode;      // AWDL presence mode (IOC 136)
   uint8_t self_mac[6];         // Randomized local AWDL MAC (setMacAddress / VIRTUAL_IF_CREATE)
   uint8_t bssid[6];            // AWDL BSSID (default 00:25:00:ff:94:73)
-  uint8_t bw_mhz;              // 20, 40, or 80
+  uint8_t slot_count;          // the system's schedule, 0 if it has set none
+  uint8_t slots[SM8750_WIFI_AWDL_MAX_SLOTS];   // each slot's channel, 0: awdl0 leaves the slot to Wi-Fi
   uint8_t _pad[3];
 };
 
@@ -117,7 +119,7 @@ int sm8750_wifi_awdl_configure(const struct sm8750_wifi_awdl_config *cfg);
 int sm8750_wifi_awdl_set_sync_template(const uint8_t *frame, uint32_t length, uint32_t interval_ms);
 int sm8750_wifi_awdl_set_mif_template(const uint8_t *frame, uint32_t length, uint32_t interval_ms);
 int sm8750_wifi_awdl_add_peer(const uint8_t mac[6], uint32_t flags);
-int sm8750_wifi_awdl_send_action(const uint8_t *frame, uint32_t length, uint32_t freq_mhz);
+int sm8750_wifi_awdl_send_action(const uint8_t *frame, uint32_t length);
 int sm8750_wifi_awdl_send_data(const uint8_t dst_mac[6], uint16_t ether_type, const uint8_t *payload, uint32_t length);
 void sm8750_wifi_awdl_get_country(char cc[4]);
 int sm8750_wifi_awdl_get_sta_state(struct sm8750_wifi_sta_state *out);

@@ -79,7 +79,7 @@ static void testPresence()
     Sm8750ChargeContract c;
     sm8750_contract_init(&c);
     uint32_t word = 0;
-    const auto sample = [&] { word = UsbcPresence::next(word, c.status_valid, c.connected); };
+    const auto sample = [&] { word = UsbcPresence::next(word, c.status_valid, c.connected, c.status_raw[3] >> 5); };
     const auto relink = [&] {
         sm8750_contract_link(&c, 1);
         c.initialized = 1;
@@ -105,16 +105,17 @@ static void testPresence()
     const auto is = [&](uint32_t state, uint32_t detaches) {
         return (word & 3u) == state && UsbcPresence::detaches(word) == detaches;
     };
-    constexpr uint32_t partner = 1u << 19;  // connect status, not PD (committed without a source list)
+    constexpr uint32_t partner = 1u << 19 | 1u << 29;  // connected to a DFP, not PD (committed without a source list)
+    constexpr uint32_t device = 1u << 19 | 2u << 29, hub = 1u << 19 | 4u << 29;  // a UFP, a UFP behind a powered cable
 
     relink();
     check(is(UsbcPresence::kUnknown, 0), "no status yet: nothing known");
     status(partner);
-    check(is(UsbcPresence::kPartner, 0), "a partner");
+    check(is(UsbcPresence::kHost, 0), "a partner");
     status(partner);
-    check(is(UsbcPresence::kPartner, 0), "a refresh with the partner changes nothing");
+    check(is(UsbcPresence::kHost, 0), "a refresh with the partner changes nothing");
     status(0);
-    check(is(UsbcPresence::kEmpty, 1) && UsbcPresence::empty(word), "the port empty: one detach");
+    check(is(UsbcPresence::kEmpty, 1), "the port empty: one detach");
     status(0);
     check(is(UsbcPresence::kEmpty, 1), "a refresh of the empty port is no detach");
     frame(SM8750_CONTRACT_READ, 1u << 29, 0, false);
@@ -134,6 +135,10 @@ static void testPresence()
     status(partner);
     status(0);
     check(is(UsbcPresence::kEmpty, 3), "a partner, then empty: a detach");
+    status(device);
+    check(is(UsbcPresence::kPeripheral, 3), "a UFP is a peripheral");
+    status(hub);
+    check(is(UsbcPresence::kPeripheral, 3), "so is one behind a powered cable");
 }
 
 }  // namespace

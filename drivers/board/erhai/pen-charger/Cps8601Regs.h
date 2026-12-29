@@ -60,6 +60,8 @@ constexpr uint32_t kWakeLeadMs = 20u;
 constexpr uint32_t kWakeWaitMs = 2500u;
 // cps8601.c:321-327: stock cps_wls_hardware_reset() sw_en low/high pulse duration.
 constexpr uint32_t kHwResetPulseMs = 50u;
+// Linux cps8601_ready_work: scan goes low for that long, this much after the MCU restarted.
+constexpr uint32_t kScanDipDelayMs = 1250u;
 // cps8601.c:130,980-985: stock cps_wls_chipid_check() 5 attempts, 100 ms apart.
 constexpr unsigned kIdRetries = 5u;
 constexpr uint32_t kIdRetryMs = 100u;

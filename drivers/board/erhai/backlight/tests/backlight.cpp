@@ -30,6 +30,9 @@ struct FakeKtz8868 {
   unsigned failRemainingWrites = 0;
   unsigned failAllReadsForLamp = 2; // 0 or 1 to simulate permanent NACK
 
+  bool muxed = false;
+  void finishBurst() { muxed = false; }
+
   void seedOn(unsigned code, uint8_t sinks = 0x77u) {
     for (unsigned i = 0; i < 2; ++i) {
       regs[i][0x01] = 1u;
@@ -44,12 +47,14 @@ struct FakeKtz8868 {
   }
 
   bool read(unsigned i, uint8_t reg, uint8_t &val) {
+    muxed = true;
     if (i >= 2 || reg >= 0x16 || i == failAllReadsForLamp) return false;
     val = regs[i][reg];
     return true;
   }
 
   bool write(unsigned i, uint8_t reg, uint8_t val) {
+    muxed = true;
     if (i >= 2 || reg >= 0x16) return false;
     if (failRemainingWrites > 0) {
       --failRemainingWrites;
@@ -114,6 +119,7 @@ static void testDarkWakeStaysOffThenDisplayOnRestores()
   // Apply off for sleep first
   LampState rb[2]{};
   CHECK(applyLamps(hw, [&](unsigned) {}, 0u, false, 0x37u, rb));
+  CHECK(!hw.muxed);
   CHECK(rb[0].fullyOff() && rb[1].fullyOff());
 
   // 1. System wakes up dark (systemAwake=true, displayPower=false) -> lamps MUST remain off.
@@ -179,6 +185,7 @@ static void testRetryAndFailureReporting()
         [&](uint64_t, bool, unsigned, bool, const LampState[2]) {},
         rb);
     CHECK(ok);
+    CHECK(!hw.muxed);
     CHECK(rb[0].fullyOff() && rb[1].fullyOff());
   }
 
@@ -317,6 +324,7 @@ static void testRequestDeduplication()
           seq = e2e.seq;
         },
         [&](uint64_t seq, bool appliedOk, unsigned, bool, const LampState[2]) {
+          CHECK(!hw.muxed);  // both on a failed read and on the successful request that follows
           e2e.appliedSeq = seq;
           e2e.appliedOk = appliedOk;
         },

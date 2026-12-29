@@ -549,6 +549,30 @@ def list_socs(dtb):
         pos = end
 
 
+def place_ramoops(dtb, base):
+    """The Linux release's device tree with its ramoops region at BASE. The boot menu moves it for the Linux it starts
+    (LinuxFdtTransplant.h, linux_fdt_set_ramoops); `fastboot boot installer.img` does not pass the menu."""
+    off_struct, off_strings = struct.unpack_from('>2I', dtb, 8)
+    pos, end, path = off_struct, off_struct + struct.unpack_from('>I', dtb, 36)[0], []
+    while pos < end:
+        tag = struct.unpack_from('>I', dtb, pos)[0]
+        pos += 4
+        if tag == 1:
+            stop = dtb.index(b'\0', pos)
+            path.append(dtb[pos:stop].decode())
+            pos = align(stop + 1, 4)
+        elif tag == 2:
+            path.pop()
+        elif tag == 3:
+            length, name = struct.unpack_from('>2I', dtb, pos)
+            if path[:2] == ['', 'reserved-memory'] and len(path) == 3 and path[2].startswith('ramoops@') and \
+                    dtb.startswith(b'reg\0', off_strings + name):
+                need(length == 16, 'the ramoops region has no 64-bit address and size')
+                return dtb[:pos + 8] + struct.pack('>Q', base) + dtb[pos + 16:]
+            pos = align(pos + 8 + length, 4)
+    fail('the device tree reserves no ramoops region')
+
+
 def disable_reservations(dtb, names):
     """The device tree with status = "disabled" on the named children of /reserved-memory."""
     off_struct, off_strings = struct.unpack_from('>2I', dtb, 8)

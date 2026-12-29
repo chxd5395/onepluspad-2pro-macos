@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:51:07 +0800
+Subject: [PATCH] arm64: start the CPUs one at a time
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 4b4fffc..77eafc4 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -1163,9 +1163,8 @@ sm8750_pm_probe(void)
+ /* ---- the choice ---- */
+ 
+ /*
+- * bsdinit_task, before launchd: allow the PSCI states. The firmware can lose the wakeup of a CPU that is suspended within a
+- * millisecond or so of another one's first power-on: that CPU never runs again. Linux leaves at least 30 ms, stock Android waits
+- * until it has booted.
++ * bsdinit_task, before launchd: allow the PSCI states. Every CPU runs by then (processor_boot): the firmware can lose the wakeup
++ * of a CPU that is suspended while another one is powered on.
+  */
+ void
+ sm8750_cpuidle_start(void)
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085..7396c4c 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1346,10 +1346,6 @@ processor_boot(
+ 	} else {
+ 		processor->last_startup_reason = REASON_SYSTEM;
+ 
+-		/*
+-		 * We don't wait for startup to finish, so all CPUs can start
+-		 * in parallel.
+-		 */
+ 		processor_dostartup(processor, true);
+ 	}
+ 
+@@ -1357,6 +1353,14 @@ processor_boot(
+ 
+ 	lck_mtx_unlock(&processor_updown_lock);
+ 	lck_mtx_unlock(&cluster_powerdown_lock);
++
++	/*
++	 * SM8750: one CPU at a time, as Linux starts them. A CPU powered on while the firmware
++	 * still powers on another one may never wake from its first CPU_SUSPEND.
++	 */
++	if (processor != master_processor) {
++		processor_wait_for_start(processor, PROCESSOR_FIRST_BOOT);
++	}
+ }
+ 
+ /*

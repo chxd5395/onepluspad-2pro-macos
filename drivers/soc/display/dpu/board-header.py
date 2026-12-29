@@ -111,7 +111,6 @@ def generate(board):
         f'constexpr uint32_t kSmmuSlotBytes = {slot_bytes:#x}u;',
         f'constexpr uint32_t kProductId = {product_id:#x}u;',
         f'constexpr uint64_t kBuiltinProductId = {builtin_product_id:#x}ULL;',
-        f'constexpr char kProductName[] = {json.dumps(cfg["adt"]["product"]["string"]["product-name"])};',
         f'constexpr uint32_t kDscMinor = {dsc["version"][1]}u;',
         f'constexpr uint32_t kDscBpc = {dsc["bpc"]}u;',
         f'constexpr uint32_t kDscBpp = {dsc["bpp"]}u;',
